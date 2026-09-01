@@ -21,6 +21,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/log.h>
 #include <libavutil/opt.h>
 #include <libavutil/time.h>
 #include <libswscale/swscale.h>
@@ -31,6 +32,7 @@ extern "C" {
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -51,6 +53,23 @@ std::string av_err_str(int err) {
 
 bool is_rtsp_url(const std::string& url) {
     return url.rfind("rtsp://", 0) == 0 || url.rfind("rtsps://", 0) == 0;
+}
+
+// avformat_network_init/deinit 在多实例（几十路）下做引用计数，避免实例
+// 交替创建/销毁时网络初始化计数失衡（FFmpeg 4.x 中实际为 no-op，仍做防御）。
+std::mutex g_net_mtx;
+int g_net_refs = 0;
+void net_init() {
+    std::lock_guard<std::mutex> lk(g_net_mtx);
+    if (g_net_refs == 0) avformat_network_init();
+    g_net_refs++;
+}
+void net_deinit() {
+    std::lock_guard<std::mutex> lk(g_net_mtx);
+    if (g_net_refs > 0) {
+        g_net_refs--;
+        if (g_net_refs == 0) avformat_network_deinit();
+    }
 }
 
 }  // namespace
@@ -76,13 +95,24 @@ public:
         is_rtsp_ = is_rtsp_url(url_);
         const char* choice = getenv("PY_VIDEODEC_DECODER");
         decoder_choice_ = choice ? std::string(choice) : "auto";
+        const char* verb = getenv("PY_VIDEODEC_VERBOSE");
+        verbose_ = verb && (std::string(verb) == "1" || std::string(verb) == "true");
+        // 重连预算：由 timeout_reconnect 推导（50 -> 5 次，退避 1s 起封顶 5s）
+        max_reconnect_ = std::max(1, timeout_reconnect_ / 10);
+        reconnect_left_ = max_reconnect_;
+        backoff_us_ = 1000000;
 
-        avformat_network_init();
+        net_init();
         net_inited_ = true;
         last_frame_return_us_ = 0;
-        reconnect_left_ = 3;
 
-        open_stream_or_fail();  // 初始化失败抛 RuntimeError（与旧 py_videodec 一致）
+        try {
+            open_stream_or_fail();  // 初始化失败抛 RuntimeError（与旧 py_videodec 一致）
+        } catch (...) {
+            net_deinit();
+            net_inited_ = false;
+            throw;
+        }
     }
 
     ~RtspDecoder() {
@@ -90,6 +120,7 @@ public:
     }
 
     void release() {
+        std::lock_guard<std::mutex> lk(mtx_);
         if (released_) return;
         released_ = true;
         if (sws_) { sws_freeContext(sws_); sws_ = nullptr; }
@@ -98,16 +129,20 @@ public:
         if (pkt_) { av_packet_free(&pkt_); pkt_ = nullptr; }
         if (frame_) { av_frame_free(&frame_); frame_ = nullptr; }
         bgr_buf_.clear();
-        if (net_inited_) { avformat_network_deinit(); net_inited_ = false; }
+        if (net_inited_) { net_deinit(); net_inited_ = false; }
     }
 
     // 解码下一帧并返回 BGR uint8 numpy (H, W, 3)；无帧/EOF 返回 None。
     // 阻塞语义与旧 py_videodec 一致（producer 线程循环调用）。
+    // 断流时内部自动重连（带退避）；重连耗尽抛 RuntimeError，交由上层
+    // decoder.py 整体重建解码器（其自身有指数退避重连逻辑）。
     py::object decode_frame() {
+        std::lock_guard<std::mutex> lk(mtx_);
         if (released_) return py::none();
 
         int w = 0, h = 0;
         bool got = false;
+        std::string fatal;
         {
             py::gil_scoped_release rel;  // 解码期间释放 GIL，避免阻塞其它线程
 
@@ -122,18 +157,19 @@ public:
             }
 
             while (true) {
+                if (!ifmt_) {  // 未打开/已断开 -> 重连
+                    if (!reopen_locked()) {
+                        fatal = "RTSP 断流且重连失败（多次尝试后仍无法恢复）";
+                        break;
+                    }
+                    continue;
+                }
                 int ret = av_read_frame(ifmt_, pkt_);
                 if (ret < 0) {
                     av_packet_unref(pkt_);
-                    if (is_rtsp_ && reconnect_left_ > 0) {
-                        reconnect_left_--;
-                        close_stream();
-                        if (open_stream() == 0) {
-                            if (target_fps_ > 0.0) av_usleep(100000);  // 避免重连风暴
-                            continue;
-                        }
-                    }
-                    break;  // 无可读帧 -> None
+                    // 读失败 = 流断开：释放资源，下轮循环走 reopen_locked 重连
+                    close_stream();
+                    continue;
                 }
                 if (pkt_->stream_index != video_idx_) {
                     av_packet_unref(pkt_);
@@ -144,18 +180,23 @@ public:
                 if (sr < 0) continue;
 
                 while (avcodec_receive_frame(dec_ctx_, frame_) == 0) {
-                    if (only_key_frame_ && !frame_->key_frame) continue;
-                    if (convert_to_bgr(frame_) < 0) continue;
-                    w = out_w_;
-                    h = out_h_;
-                    got = true;
-                    last_frame_return_us_ = av_gettime();
-                    break;
+                    const bool use = !only_key_frame_ || frame_->key_frame;
+                    if (use && convert_to_bgr(frame_) == 0) {
+                        w = out_w_;
+                        h = out_h_;
+                        got = true;
+                        last_frame_return_us_ = av_gettime();
+                    }
+                    av_frame_unref(frame_);  // 必须释放引用，否则长跑内存泄漏
+                    if (got) break;
                 }
                 if (got) break;
             }
         }  // 重新获取 GIL
 
+        if (!fatal.empty()) {
+            throw std::runtime_error(fatal);
+        }
         if (!got || bgr_buf_.empty()) return py::none();
 
         py::array_t<uint8_t> arr(
@@ -176,11 +217,15 @@ private:
     int output_width_ = 0;
     int output_height_ = 0;
     std::string decoder_choice_ = "auto";  // auto|hw|sw
+    bool verbose_ = false;                 // PY_VIDEODEC_VERBOSE=1 打印解码器信息
     bool is_rtsp_ = false;
     bool net_inited_ = false;
     bool released_ = false;
     int reconnect_left_ = 0;
+    int max_reconnect_ = 3;         // 单次断流最大重连次数
+    int64_t backoff_us_ = 1000000;  // 重连退避（起 1s，封顶 5s）
     int64_t last_frame_return_us_ = 0;
+    std::mutex mtx_;                // 保护 decode_frame/release 与状态，防并发释放崩溃
 
     AVFormatContext* ifmt_ = nullptr;
     int video_idx_ = -1;
@@ -199,6 +244,21 @@ private:
         if (ifmt_) { avformat_close_input(&ifmt_); ifmt_ = nullptr; }
         if (pkt_) { av_packet_free(&pkt_); pkt_ = nullptr; }
         if (frame_) { av_frame_free(&frame_); frame_ = nullptr; }
+    }
+
+    // 断流重连（带退避）。成功返回 true 并复位重连预算；耗尽返回 false。
+    bool reopen_locked() {
+        while (reconnect_left_ > 0) {
+            reconnect_left_--;
+            av_usleep(backoff_us_);
+            if (open_stream() == 0) {
+                reconnect_left_ = max_reconnect_;
+                backoff_us_ = 1000000;  // 复位退避
+                return true;
+            }
+            backoff_us_ = std::min<int64_t>(backoff_us_ * 2, 5000000);
+        }
+        return false;
     }
 
     void open_stream_or_fail() {
@@ -335,9 +395,11 @@ private:
             avformat_close_input(&i);
             return -1;
         }
-        fprintf(stderr, "[py_videodec] 解码器=%s 分辨率=%dx%d 输出=%dx%d\n",
-                used_hw ? "hard(h264/h265_ascend)" : "soft",
-                dc->width, dc->height, out_w_, out_h_);
+        if (verbose_) {
+            fprintf(stderr, "[py_videodec] 解码器=%s 分辨率=%dx%d 输出=%dx%d\n",
+                    used_hw ? "hard(h264/h265_ascend)" : "soft",
+                    dc->width, dc->height, out_w_, out_h_);
+        }
         return 0;
     }
 
@@ -354,7 +416,10 @@ private:
 PYBIND11_MODULE(py_videodec, m) {
     m.doc() = "昇腾硬解码 py_videodec 替代实现（pybind11），"
               "修复海康 openUrl 单轨 PLAY 500（不限制 allowed_media_types）";
-    m.attr("__version__") = "2.0.0";
+    m.attr("__version__") = "2.1.0";
+
+    // 60 路并发时 FFmpeg 的 swscaler 等 WARNING 会刷屏；只保留 ERROR。
+    av_log_set_level(AV_LOG_ERROR);
 
     py::class_<RtspDecoder>(m, "RtspDecoder")
         .def(py::init([](const std::string& url,

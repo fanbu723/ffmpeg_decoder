@@ -73,6 +73,21 @@ bash build_py.sh
 （如 `/app/ascend/cpp-libs/`）替换旧 `py_videodec.so`，确认 `LD_LIBRARY_PATH`
 包含 ffmpeg-ascend 与昇腾运行库后重启业务即可。`decoder.py` 无需改动。
 
+### 多路（~60 路）与断流重连
+
+- `decode_frame()` 内部自动重连：断流后带退避（1s 起、封顶 5s）重连，重连预算由
+  `timeout_reconnect` 推导（如 50 → 5 次）；预算耗尽后抛 `RuntimeError`，交由上层
+  `decoder.py` 指数退避整体重建解码器。
+- 已修复的健壮性问题：
+  - `avcodec_receive_frame` 得到的帧 `av_frame_unref` 释放引用（否则长跑内存泄漏）；
+  - 重连耗尽后 `ifmt_` 为空的空指针崩溃（改为走重连/抛异常）；
+  - 无退避的重连风暴；`decode_frame`/`release` 加互斥锁（防并发释放崩溃）；
+  - `avformat_network_init/deinit` 多实例引用计数。
+- 容器内验证（软解路径）：2000 帧解码 RSS 平稳；50~60 次构造/释放 RSS 仅 +0.5~2MB
+  （无泄漏）；EOF 优雅返回 `None`；多实例并发无异常。
+- 日志：`PY_VIDEODEC_VERBOSE=1` 打印解码器信息；默认 FFmpeg 日志只保留 ERROR，
+  避免 60 路重连时刷屏。`PY_VIDEODEC_DECODER=auto|hw|sw` 选择软硬解。
+
 ## 使用
 
 ```bash
