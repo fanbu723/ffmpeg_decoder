@@ -78,6 +78,17 @@ static void make_timestamp_name(char* buf, size_t n, const char* dir, int seq) {
              tmv->tm_hour, tmv->tm_min, tmv->tm_sec, (int)ms.count(), seq);
 }
 
+// 取当前墙钟时间字符串 HH:MM:SS.mmm
+static void format_time(char* buf, size_t n) {
+    auto now = std::chrono::system_clock::now();
+    std::time_t sec = std::chrono::system_clock::to_time_t(now);
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now.time_since_epoch()) % 1000;
+    std::tm* tmv = std::localtime(&sec);
+    snprintf(buf, n, "%02d:%02d:%02d.%03d",
+             tmv->tm_hour, tmv->tm_min, tmv->tm_sec, (int)ms.count());
+}
+
 // 打开输入并初始化 解码器 / 格式转换 / JPEG 编码器
 static int open_stream(const std::string& input, const std::string& transport,
                        bool force_hw, int quality, bool verbose,
@@ -100,7 +111,8 @@ static int open_stream(const std::string& input, const std::string& transport,
 
     av_dict_set(&opts, "rtsp_transport", transport.c_str(), 0);
     av_dict_set(&opts, "stimeout", "5000000", 0);   // 5 秒 socket 超时
-    av_dict_set(&opts, "timeout", "5000000", 0);    // 5 秒 IO 超时
+    // 注意：不要给 RTSP 输入设 "timeout" 选项，该 FFmpeg 的 RTSP demuxer 会
+    // 因此报 "Address already in use" 而无法打开
     int ret = avformat_open_input(&i, input.c_str(), nullptr, &opts);
     av_dict_free(&opts);
     if (ret < 0) {
@@ -108,6 +120,8 @@ static int open_stream(const std::string& input, const std::string& transport,
         fprintf(stderr, "打开输入失败: %s\n", e);
         return -1;
     }
+    // 低延迟：减少解复用器内部缓冲（类似 ffplay 的 -fflags nobuffer）
+    i->flags |= AVFMT_FLAG_NOBUFFER;
     if (avformat_find_stream_info(i, nullptr) < 0) {
         fprintf(stderr, "获取流信息失败\n");
         goto fail_open;
@@ -148,6 +162,7 @@ static int open_stream(const std::string& input, const std::string& transport,
         dc->pix_fmt = AV_PIX_FMT_NV12;
         fprintf(stderr, "解码器未声明输出格式，按 NV12 处理\n");
     }
+    dc->flags |= AV_CODEC_FLAG_LOW_DELAY;   // 低延迟：减少解码器缓冲
 
     // JPEG 编码器（FFmpeg 内置 mjpeg，无额外依赖）
     jenc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
@@ -206,6 +221,11 @@ static int save_frame(AVCodecContext* jctx, struct SwsContext* sws,
             fwrite(jpkt->data, 1, jpkt->size, f);
             fclose(f);
             wrote++;
+            // 打印保存时刻（与推流画面水印同格式 HH:MM:SS.mmm），
+            // 与画面里的水印时间对比即可得到端到端延迟
+            char tb[32];
+            format_time(tb, sizeof(tb));
+            fprintf(stderr, "\n[保存] %s → %s\n", tb, name);
         }
         av_packet_unref(jpkt);
     }
@@ -288,7 +308,11 @@ int main(int argc, char* argv[]) {
 
     is_rtsp = (input.rfind("rtsp://", 0) == 0 || input.rfind("rtsps://", 0) == 0);
     start = av_gettime();
-    fprintf(stderr, "开始解码（Ctrl+C 停止）...\n");
+    {
+        char tbuf[32];
+        format_time(tbuf, sizeof(tbuf));
+        fprintf(stderr, "%s 开始解码（Ctrl+C 停止）...\n", tbuf);
+    }
 
     // ---------- 主循环：读包 → 硬解 → 按间隔存图 ----------
     while (keep_running && !finished) {
@@ -348,9 +372,11 @@ int main(int argc, char* argv[]) {
             if (now - last_progress >= 1000000) {
                 const double dec_ms = decoded ? (double)decode_us / decoded / 1000.0 : 0.0;
                 const double dec_fps = decode_us ? (double)decoded * 1000000.0 / decode_us : 0.0;
+                char tbuf[32];
+                format_time(tbuf, sizeof(tbuf));
                 fprintf(stderr,
-                        "\r[解码中] 已解码 %lld 帧 | 已保存 %lld 张 | 解码耗时 %.1f s | 均帧 %.2f ms | 速率 %.1f fps | 运行 %.1f s   ",
-                        (long long)decoded, (long long)saved,
+                        "\r%s [解码中] 已解码 %lld 帧 | 已保存 %lld 张 | 解码耗时 %.1f s | 均帧 %.2f ms | 速率 %.1f fps | 运行 %.1f s   ",
+                        tbuf, (long long)decoded, (long long)saved,
                         decode_us / 1e6, dec_ms, dec_fps, (now - start) / 1e6);
                 fflush(stderr);
                 last_progress = now;
@@ -361,11 +387,13 @@ int main(int argc, char* argv[]) {
 
 fail:
     {
+        char tbuf[32];
+        format_time(tbuf, sizeof(tbuf));
         const double dec_ms = decoded ? (double)decode_us / decoded / 1000.0 : 0.0;
         const double dec_fps = decode_us ? (double)decoded * 1000000.0 / decode_us : 0.0;
         fprintf(stderr,
-                "\n[结束] 共解码 %lld 帧，保存 %lld 张图片 | 解码耗时 %.1f s | 均帧 %.2f ms | 速率 %.1f fps\n",
-                (long long)decoded, (long long)saved,
+                "\n%s [结束] 共解码 %lld 帧，保存 %lld 张图片 | 解码耗时 %.1f s | 均帧 %.2f ms | 速率 %.1f fps\n",
+                tbuf, (long long)decoded, (long long)saved,
                 decode_us / 1e6, dec_ms, dec_fps);
     }
     av_packet_free(&pkt);
