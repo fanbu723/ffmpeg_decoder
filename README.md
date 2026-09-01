@@ -2,6 +2,9 @@
 
 基于 FFmpeg 的取帧工具：使用**昇腾硬件解码器**（`h264_ascend` / `h265_ascend`）解码本地视频或 RTSP 流，把画面保存为 JPEG 图片，并**按保存时刻命名**。
 
+提供三种产物：**CLI**（`ascend_decoder` 命令行取帧）、**共享库**（`libascend_decoder.so`，供 C++ 程序链接）、
+**Python 模块**（`py_ascend_decoder`，兼容旧 `py_videodec` 的 `RtspDecoder` API）。
+
 ## 功能特性
 
 - 优先使用昇腾硬件解码（H.264 → `h264_ascend`，H.265 → `h265_ascend`），无硬解时自动回退软解
@@ -26,19 +29,153 @@ apt install -y libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
 ## 构建
 
 ```bash
-bash build.sh
+bash build.sh            # 默认 cli：ascend_decoder + libascend_decoder.so
+bash build.sh cli        # CLI：ascend_decoder + libascend_decoder.so
+bash build.sh lib        # 只构建共享解码核心：libascend_decoder.so
+bash build.sh py         # Python 模块：py_ascend_decoder.so + libascend_decoder.so（需昇腾容器）
+bash build.sh all        # cli + py 都构建
 ```
 
-生成可执行文件 `./ascend_decoder`。
+产物：
+- `./ascend_decoder`：CLI 可执行文件（项目根目录）
+- `./src/libascend_decoder.so`：共享解码核心 `VideoDecoder`（CLI / py 模块 / 外部 C++ 均可链接）
+- `./src/py_ascend_decoder.so`：pybind11 模块（与 `libascend_decoder.so` 同在 src/）
 
-## pybind11 模块：py_videodec.so（替代旧 py_videodec）
+外部 C++ 程序链接共享解码核心：
 
-`src/py_videodec_bind.cpp` 用 pybind11 把同一套昇腾硬解逻辑封装成 `py_videodec` 模块，
-**API 与旧 `py_videodec` 兼容**，可直接替换（如 `/app/ascend/cpp-libs/py_videodec.so`）：
+```bash
+g++ -std=c++11 -I include -L src your_app.cpp -o your_app \
+    -lascend_decoder \
+    $(pkg-config --cflags --libs libavcodec libavformat libavutil libswscale)
+```
+
+> 注意：`ascend_decoder` 与 `py_ascend_decoder.so` 均链接 `libascend_decoder.so`，
+> 部署/运行时应让该库与可执行文件同目录（程序已带 `$ORIGIN` RPATH），
+> 或将其加入 `LD_LIBRARY_PATH`。
+
+## 快速开始
+
+```bash
+# 1) 构建（CLI / lib 本机可编；py 模块需昇腾容器）
+bash build.sh all
+
+# 2) CLI：解码本地文件，每秒存 1 张到 captures/
+./ascend_decoder -i video.mp4
+
+# 3) Python 模块（PYTHONPATH 指向 src/，libascend_decoder.so 同在 src/）
+PYTHONPATH=src python3 - <<'PY'
+import py_ascend_decoder
+dec = py_ascend_decoder.RtspDecoder("rtsp://ip:8554/live", target_fps=2.0)
+frame = dec.decode_frame()          # numpy uint8 BGR (H, W, 3)，空帧返回 None
+dec.release()
+PY
+```
+
+## 使用方式
+
+构建后产物：`./ascend_decoder`（CLI，项目根目录）、`./src/libascend_decoder.so`（共享库）、
+`./src/py_ascend_decoder.so`（Python 模块）。
+
+### CLI — 命令行工具
+
+```bash
+# 解码本地文件，每秒存 1 张到默认目录 captures/
+./ascend_decoder -i video.mp4
+
+# RTSP 流，2 秒一张存到 shots/
+./ascend_decoder -i rtsp://ip:8554/live -o shots -f 2
+
+# 只存前 10 帧（每帧都存）
+./ascend_decoder -i video.mp4 -f 0 -n 10
+
+# 强制昇腾硬解 + 详细日志
+./ascend_decoder -i video.mp4 --hw -v
+```
+
+完整参数见下文「CLI 详解」参数表。
+
+### lib — C++ 共享库
+
+头文件在 `include/`，链接 `libascend_decoder.so`（运行时与可执行文件同目录，已带 `$ORIGIN` RPATH）：
+
+```cpp
+#include "decoder.h"
+#include <cstdio>
+
+int main(int argc, char** argv) {
+    VideoDecoder dec;
+    dec.set_transport("tcp");
+    dec.set_decoder_choice(DecoderChoice::Auto);   // Auto / Hw / Sw
+    if (argc < 2 || !dec.open(argv[1])) {          // 本地文件 或 rtsp://
+        fprintf(stderr, "open failed\n");
+        return 1;
+    }
+    int r;
+    while ((r = dec.read_frame()) == 1) {          // 1=有帧，0=断流/EOF
+        const AVFrame* f = dec.frame();
+        const uint8_t* bgr = nullptr;
+        int ls = 0, w = 0, h = 0;
+        if (dec.convert(f, AV_PIX_FMT_BGR24, 0, 0, &bgr, &ls, &w, &h)) {
+            // ... 使用 BGR 数据 ...
+        }
+        av_frame_unref(dec.frame());
+    }
+    dec.close();
+    return 0;
+}
+```
+
+```bash
+# 编译并运行
+# 运行时 src/libascend_decoder.so 需在可执行文件同目录，或加入 LD_LIBRARY_PATH
+g++ -std=c++11 -I include main.cpp -o app -L src -lascend_decoder \
+    $(pkg-config --cflags --libs libavcodec libavformat libavutil libswscale)
+./app rtsp://ip:8554/live
+```
+
+主要接口：`open()` / `read_frame()` / `frame()` / `convert()` / `reconnect()` / `close()`，
+详见 `include/decoder.h`。
+
+### py — Python 模块
 
 ```python
-import py_videodec
-decoder = py_videodec.RtspDecoder(
+import py_ascend_decoder
+
+dec = py_ascend_decoder.RtspDecoder(
+    "rtsp://ip:8554/live",              # url
+    decoder_type=0, timeout_reconnect=50, target_fps=1.0,
+    only_key_frame=0, device_id=0, output_width=0, output_height=0)
+frame = dec.decode_frame()   # numpy uint8 BGR (H,W,3)，空帧返回 None
+dec.release()
+```
+
+- 确保 `PYTHONPATH` 含 `src/`（`py_ascend_decoder.so` 所在目录），且 `libascend_decoder.so` 与它同目录。
+- 环境变量 `PY_VIDEODEC_DECODER=auto|hw|sw` 选择软硬解（默认 `auto`）。
+- API 兼容旧 `py_videodec`，完整说明见下文 pybind11 模块章节。
+
+### test — 压测脚本（test/stress_decode.py）
+
+```bash
+# 盒子真实多路（每行一个 openUrl）
+python3 test/stress_decode.py --urls-file url.txt --streams 60 \
+    --runtime 600 --inject-every 30 --decoder auto --device-id 0
+
+# 本地单路多并发（配合 mediamtx + rtsp_pusher）
+python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
+    --streams 60 --target-fps 2 --runtime 150 --inject-every 20 --decoder sw
+```
+
+`--inject-every N`：每 N 秒强制重建一部分解码器模拟断流；输出每路出帧/错误/重建数
+与全程 RSS。详见 pybind11 模块章节「压测」小节。
+
+## pybind11 模块：py_ascend_decoder.so（替代旧 py_videodec）
+
+`src/py_ascend_decoder_bind.cpp` 用 pybind11 把同一套昇腾硬解逻辑封装成 `py_ascend_decoder` 模块，
+**API 与旧 `py_videodec` 兼容**，可直接替换（如 `/app/ascend/cpp-libs/py_ascend_decoder.so`）：
+
+```python
+import py_ascend_decoder
+decoder = py_ascend_decoder.RtspDecoder(
     url, decoder_type=0, timeout_reconnect=50, target_fps=1.0,
     only_key_frame=0, device_id=0, output_width=0, output_height=0)
 frame = decoder.decode_frame()   # numpy uint8 BGR (H,W,3)，空帧返回 None
@@ -53,10 +190,10 @@ openUrl 网关在 PLAY 阶段返回 500（网关要求 SDP 里所有轨都 SETUP
 ### 构建（容器内）
 
 ```bash
-bash build_py.sh
+bash build.sh py
 ```
 
-产物：`./py_videodec.cpython-38-aarch64-linux-gnu.so`（/data 挂载进容器，可在容器内编译）。
+产物：`./py_ascend_decoder.cpython-38-aarch64-linux-gnu.so`（/data 挂载进容器，可在容器内编译）。
 
 ### 运行依赖
 
@@ -69,9 +206,9 @@ bash build_py.sh
 
 ### 部署
 
-把 `py_videodec.cpython-38-aarch64-linux-gnu.so` 拷贝到目标机 PYTHONPATH 目录
-（如 `/app/ascend/cpp-libs/`）替换旧 `py_videodec.so`，确认 `LD_LIBRARY_PATH`
-包含 ffmpeg-ascend 与昇腾运行库后重启业务即可。`decoder.py` 无需改动。
+把 `py_ascend_decoder.cpython-38-aarch64-linux-gnu.so` 与 **`libascend_decoder.so`（必须同目录）**
+一起拷贝到目标机 PYTHONPATH 目录（如 `/app/ascend/cpp-libs/`）替换旧 `py_videodec.so`，
+确认 `LD_LIBRARY_PATH` 包含 ffmpeg-ascend 与昇腾运行库后重启业务即可。`decoder.py` 无需改动。
 
 ### 压测：60 路并发 + 断流注入（test/stress_decode.py）
 
@@ -111,7 +248,16 @@ python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
 - 日志：`PY_VIDEODEC_VERBOSE=1` 打印解码器信息；默认 FFmpeg 日志只保留 ERROR，
   避免 60 路重连时刷屏。`PY_VIDEODEC_DECODER=auto|hw|sw` 选择软硬解。
 
-## 使用
+## 环境变量
+
+| 变量 | 说明 | 默认 |
+|------|------|------|
+| `PY_VIDEODEC_DECODER` | 解码器选择：`auto`（硬解优先、失败回退软解）/ `hw`（强制硬解）/ `sw`（强制软解） | `auto` |
+| `PY_VIDEODEC_VERBOSE` | `1` 或 `true` 时打印解码器信息（stderr） | 关闭 |
+
+> 说明：为兼容旧 `py_videodec`，环境变量名沿用 `PY_VIDEODEC_*`，未随模块改名。
+
+## CLI 详解
 
 ```bash
 # 解码本地文件，每秒保存 1 张到默认目录 captures/
@@ -134,14 +280,14 @@ python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
 
 | 参数 | 说明 | 默认值 |
 |------|------|--------|
-| `-i, --input` | 输入：本地视频文件 或 `rtsp://` 地址 | 必填 |
-| `-o, --output` | 图片保存目录（自动创建） | `captures` |
-| `-f, --interval` | 保存间隔（秒），`0` = 每帧保存 | `1` |
-| `-n, --max` | 最多保存张数，`0` = 不限 | `0` |
-| `-q, --quality` | JPEG 质量 1-31，越小越清晰 | `2` |
-| `-t, --transport` | RTSP 传输协议（`tcp` / `udp`） | `tcp` |
-| `--hw` | 强制昇腾硬解 | 关闭 |
-| `-v, --verbose` | 显示解码器等详细信息 | 关闭 |
+| `-i <input>` | 输入：本地视频文件 或 `rtsp://` 地址 | 必填 |
+| `-o <dir>` | 图片保存目录（自动创建） | `captures` |
+| `-f <sec>` | 保存间隔（秒），`0` = 每帧保存 | `1` |
+| `-n <count>` | 最多保存张数，`0` = 不限 | `0` |
+| `-q <1-31>` | JPEG 质量，越小越清晰 | `2` |
+| `-t <tcp\|udp>` | RTSP 传输协议 | `tcp` |
+| `--hw` | 强制昇腾硬解（找不到则报错退出） | 关闭 |
+| `-v` | 显示解码器等详细信息 | 关闭 |
 | `-h, --help` | 显示帮助 | — |
 
 ## 图片命名
@@ -158,7 +304,7 @@ captures/20260901_143523_012_0000.jpg
 1. 打开输入并探测流信息，找到视频流
 2. 按编码类型选择解码器：优先 `h264_ascend` / `h265_ascend`，否则回退软解（`--hw` 可强制）
 3. 创建 FFmpeg 内置 MJPEG 编码器，配置 `swscale` 完成 解码格式 → JPEG 格式 转换
-4. 主循环：读包 → 硬解 → 按保存间隔截帧 → 转码 JPEG → 按保存时间命名写文件
+4. 主循环：读帧（内部读包 → 昇腾硬解）→ 按保存间隔截帧 → 转码 JPEG → 按保存时间命名写文件
 5. RTSP 断线自动重连（默认最多 3 次）
 6. `Ctrl+C` 安全退出并打印统计
 
@@ -166,10 +312,16 @@ captures/20260901_143523_012_0000.jpg
 
 ```text
 ascend_decoder/
+├── include/
+│   ├── decoder.h                  # 共享解码核心 API（lib 公共头，外部 C++ include）
+│   └── py_ascend_decoder_bind.hpp # pybind11 模块 RtspDecoder 类声明（内部）
 ├── src/
-│   └── ascend_decoder.cpp   # 主程序源码
-├── CMakeLists.txt           # CMake 构建配置
-├── build.sh                 # 一键构建脚本
-├── build/                   # 构建产物（不纳入版本管理）
+│   ├── decoder.cpp                # 共享解码核心实现
+│   ├── ascend_decoder.cpp         # CLI 主程序（参数解析 + JPEG 存图）
+│   └── py_ascend_decoder_bind.cpp # pybind11 模块实现 + 模块注册
+├── CMakeLists.txt                # CMake 构建配置（含 libascend_decoder.so 共享库）
+├── build.sh                      # 一键构建脚本（cli / lib / py / all）
+├── build/                        # CMake 构建目录（CLI / lib，不纳入版本管理）
+├── build_py/                     # CMake 构建目录（py 模块，不纳入版本管理）
 └── README.md
 ```

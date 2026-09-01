@@ -1,0 +1,303 @@
+// =============================================================
+// decoder.cpp — 共享解码核心 VideoDecoder 实现
+//
+// 被 ascend_decoder（CLI）与 py_ascend_decoder_bind（pybind11）共用，
+// 避免两套程序各自维护一份「打开 RTSP / 选昇腾硬解 / 转换 / 重连」逻辑。
+// =============================================================
+#include "decoder.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+
+namespace {
+
+std::mutex g_net_mtx;
+int g_net_refs = 0;
+
+// avformat_network_init/deinit 在多实例（几十路）下做引用计数，避免实例
+// 交替创建/销毁时网络初始化计数失衡（FFmpeg 4.x 中实际为 no-op，仍做防御）。
+void net_inc() {
+    std::lock_guard<std::mutex> lk(g_net_mtx);
+    if (g_net_refs++ == 0) avformat_network_init();
+}
+void net_dec() {
+    std::lock_guard<std::mutex> lk(g_net_mtx);
+    if (g_net_refs > 0 && --g_net_refs == 0) avformat_network_deinit();
+}
+
+}  // namespace
+
+VideoDecoder::VideoDecoder() {
+    frame_ = av_frame_alloc();
+}
+
+VideoDecoder::~VideoDecoder() {
+    close();
+    av_frame_free(&frame_);
+}
+
+void VideoDecoder::set_transport(const std::string& t) { transport_ = t; }
+void VideoDecoder::set_decoder_choice(DecoderChoice c) { choice_ = c; }
+void VideoDecoder::set_device_id(int id) { device_id_ = id; }
+void VideoDecoder::set_verbose(bool v) { verbose_ = v; }
+void VideoDecoder::set_log_prefix(const char* p) { prefix_ = p ? p : ""; }
+void VideoDecoder::set_max_reconnect(int n) {
+    max_reconnect_ = std::max(1, n);
+    reconnect_left_ = max_reconnect_;
+}
+void VideoDecoder::set_backoff_us(int64_t us) {
+    backoff_initial_ = std::max<int64_t>(0, us);
+    backoff_us_ = backoff_initial_;
+}
+
+std::string VideoDecoder::av_err(int err) {
+    char e[AV_ERROR_MAX_STRING_SIZE] = {0};
+    av_strerror(err, e, sizeof(e));
+    return std::string(e);
+}
+
+bool VideoDecoder::open(const std::string& input, std::string* err) {
+    close();
+    input_ = input;
+    is_rtsp_ = (input.rfind("rtsp://", 0) == 0 ||
+                input.rfind("rtsps://", 0) == 0);
+    net_inc();
+    net_inited_ = true;
+    if (open_stream() < 0) {
+        if (err) err->assign("打开输入失败");
+        close();
+        return false;
+    }
+    return true;
+}
+
+void VideoDecoder::close() {
+    close_stream();
+    if (net_inited_) {
+        net_dec();
+        net_inited_ = false;
+    }
+    input_.clear();
+}
+
+void VideoDecoder::close_stream() {
+    free_sws();
+    if (dec_ctx_) { avcodec_free_context(&dec_ctx_); dec_ctx_ = nullptr; }
+    if (ifmt_) { avformat_close_input(&ifmt_); ifmt_ = nullptr; }
+    if (pkt_) { av_packet_free(&pkt_); pkt_ = nullptr; }
+    video_idx_ = -1;
+    used_hw_ = false;
+    decoder_name_ = "none";
+}
+
+void VideoDecoder::free_sws() {
+    if (sws_) { sws_freeContext(sws_); sws_ = nullptr; }
+    sws_src_w_ = sws_src_h_ = 0;
+    sws_src_fmt_ = AV_PIX_FMT_NONE;
+    sws_dst_w_ = sws_dst_h_ = 0;
+    sws_dst_fmt_ = AV_PIX_FMT_NONE;
+    if (sws_buf_) { av_free(sws_buf_); sws_buf_ = nullptr; }
+    sws_buf_size_ = 0;
+}
+
+int VideoDecoder::open_decoder() {
+    AVCodecParameters* par = ifmt_->streams[video_idx_]->codecpar;
+    const AVCodec* hw = nullptr;
+    const AVCodec* sw = avcodec_find_decoder(par->codec_id);
+    if (par->codec_id == AV_CODEC_ID_H264)
+        hw = avcodec_find_decoder_by_name("h264_ascend");
+    else if (par->codec_id == AV_CODEC_ID_HEVC)
+        hw = avcodec_find_decoder_by_name("h265_ascend");
+    const bool force_sw = (choice_ == DecoderChoice::Sw);
+    const bool force_hw = (choice_ == DecoderChoice::Hw);
+    used_hw_ = false;
+
+    // 尝试硬解（auto/hw 且存在 hw 解码器）
+    if (!force_sw && hw) {
+        AVCodecContext* dc = avcodec_alloc_context3(hw);
+        avcodec_parameters_to_context(dc, par);
+        AVDictionary* copts = nullptr;
+        av_dict_set(&copts, "device_id", std::to_string(device_id_).c_str(), 0);
+        int ret = avcodec_open2(dc, hw, &copts);
+        av_dict_free(&copts);
+        if (ret == 0) {
+            if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_NV12;
+            dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
+            used_hw_ = true;
+            dec_ctx_ = dc;
+            return 0;
+        }
+        fprintf(stderr, "%s昇腾硬解打开失败(%s)，%s\n",
+                prefix_.c_str(), av_err(ret).c_str(),
+                force_hw ? "退出" : "回退软解");
+        avcodec_free_context(&dc);
+        if (force_hw) return -1;
+    } else if (force_hw) {
+        fprintf(stderr, "%s强制硬解但未找到 h264_ascend/h265_ascend\n",
+                prefix_.c_str());
+        return -1;
+    }
+
+    if (!sw) return -1;
+    AVCodecContext* dc = avcodec_alloc_context3(sw);
+    avcodec_parameters_to_context(dc, par);
+    int ret = avcodec_open2(dc, sw, nullptr);
+    if (ret < 0) {
+        fprintf(stderr, "%s软解打开失败: %s\n", prefix_.c_str(),
+                av_err(ret).c_str());
+        avcodec_free_context(&dc);
+        return -1;
+    }
+    if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_YUV420P;
+    dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    dec_ctx_ = dc;
+    return 0;
+}
+
+int VideoDecoder::open_stream() {
+    close_stream();   // 释放上一次打开的残留
+    AVFormatContext* i = nullptr;
+    AVDictionary* opts = nullptr;
+    int vidx = -1;
+
+    // RTSP：tcp + 5s socket 超时。关键：不要设置 allowed_media_types ——
+    // 保持默认（全部轨），否则海康 openUrl 网关会对"只 SETUP 视频轨"的
+    // 会话在 PLAY 时返回 500。
+    av_dict_set(&opts, "rtsp_transport", transport_.c_str(), 0);
+    av_dict_set(&opts, "stimeout", "5000000", 0);   // 5 秒 socket 超时
+    int ret = avformat_open_input(&i, input_.c_str(), nullptr, &opts);
+    av_dict_free(&opts);
+    if (ret < 0) {
+        fprintf(stderr, "%s打开输入失败: %s\n", prefix_.c_str(),
+                av_err(ret).c_str());
+        return -1;
+    }
+    i->flags |= AVFMT_FLAG_NOBUFFER;   // 低延迟：减少解复用器内部缓冲
+    if (avformat_find_stream_info(i, nullptr) < 0) {
+        fprintf(stderr, "%s获取流信息失败\n", prefix_.c_str());
+        avformat_close_input(&i);
+        return -1;
+    }
+    for (unsigned k = 0; k < i->nb_streams; k++) {
+        if (i->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            vidx = (int)k;
+            break;
+        }
+    }
+    if (vidx < 0) {
+        fprintf(stderr, "%s未找到视频流\n", prefix_.c_str());
+        avformat_close_input(&i);
+        return -1;
+    }
+
+    ifmt_ = i;
+    video_idx_ = vidx;
+    if (open_decoder() < 0) {
+        avformat_close_input(&i);
+        ifmt_ = nullptr;
+        video_idx_ = -1;
+        return -1;
+    }
+    src_w_ = dec_ctx_->width;
+    src_h_ = dec_ctx_->height;
+    src_pix_fmt_ = dec_ctx_->pix_fmt;
+    decoder_name_ = dec_ctx_->codec ? dec_ctx_->codec->name : "none";
+    pkt_ = av_packet_alloc();
+    if (!pkt_) {
+        close_stream();
+        return -1;
+    }
+    if (verbose_) {
+        fprintf(stderr, "%s解码器=%s(%s) 分辨率=%dx%d\n", prefix_.c_str(),
+                decoder_name_, used_hw_ ? "hard" : "soft", src_w_, src_h_);
+    }
+    return 0;
+}
+
+int VideoDecoder::read_frame() {
+    if (!ifmt_ || !dec_ctx_) return 0;   // 未打开 / 已断开
+    while (true) {
+        int ret = av_read_frame(ifmt_, pkt_);
+        if (ret < 0) {
+            av_packet_unref(pkt_);
+            // 读失败 = 流断开 / EOF：释放解码资源，调用方走 reconnect 或退出
+            close_stream();
+            return 0;
+        }
+        if (pkt_->stream_index != video_idx_) {
+            av_packet_unref(pkt_);
+            continue;
+        }
+        int sr = avcodec_send_packet(dec_ctx_, pkt_);
+        av_packet_unref(pkt_);
+        if (sr < 0) continue;
+        while (avcodec_receive_frame(dec_ctx_, frame_) == 0) {
+            return 1;
+        }
+    }
+}
+
+bool VideoDecoder::reconnect() {
+    if (reconnect_left_ <= 0) return false;
+    reconnect_left_--;
+    av_usleep(backoff_us_);
+    if (open_stream() == 0) {
+        reconnect_left_ = max_reconnect_;
+        backoff_us_ = backoff_initial_;   // 复位退避
+        return true;
+    }
+    backoff_us_ = std::min<int64_t>(backoff_us_ * 2, 5000000);
+    return false;
+}
+
+bool VideoDecoder::convert(const AVFrame* src, AVPixelFormat fmt,
+                           int req_w, int req_h,
+                           const uint8_t** data, int* linesize,
+                           int* out_w, int* out_h) {
+    if (!src) return false;
+    const int src_w = src->width, src_h = src->height;
+    int dst_w = req_w > 0 ? req_w : (src_w & ~1);
+    int dst_h = req_h > 0 ? req_h : (src_h & ~1);
+    if (dst_w <= 0) dst_w = src_w & ~1;
+    if (dst_h <= 0) dst_h = src_h & ~1;
+    if (dst_w <= 0) dst_w = 2;
+    if (dst_h <= 0) dst_h = 2;
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
+    if (!desc) return false;
+
+    // 懒创建 sws，src/dst 任一变化时重建（重连后分辨率可能变化）
+    if (!sws_ || sws_src_w_ != src_w || sws_src_h_ != src_h ||
+        sws_src_fmt_ != src->format || sws_dst_w_ != dst_w ||
+        sws_dst_h_ != dst_h || sws_dst_fmt_ != fmt) {
+        free_sws();
+        sws_ = sws_getContext(src_w, src_h, (AVPixelFormat)src->format,
+                              dst_w, dst_h, fmt, SWS_BILINEAR,
+                              nullptr, nullptr, nullptr);
+        if (!sws_) return false;
+        sws_src_w_ = src_w; sws_src_h_ = src_h;
+        sws_src_fmt_ = (AVPixelFormat)src->format;
+        sws_dst_w_ = dst_w; sws_dst_h_ = dst_h;
+        sws_dst_fmt_ = fmt;
+    }
+    // 注意：planar 输出（YUV420P/YUVJ420P 等）有多个平面，必须按格式计算
+    // 总缓冲并按平面排布，否则 sws_scale 写 U/V 平面时会越界。
+    const size_t size = (size_t)av_image_get_buffer_size(fmt, dst_w, dst_h, 32);
+    if (sws_buf_size_ < size) {
+        av_free(sws_buf_);
+        sws_buf_ = (uint8_t*)av_malloc(size);   // av_malloc 保证 32 字节对齐
+        if (!sws_buf_) { sws_buf_size_ = 0; return false; }
+        sws_buf_size_ = size;
+    }
+    uint8_t* dst[4] = {nullptr, nullptr, nullptr, nullptr};
+    int dst_ls[4] = {0, 0, 0, 0};
+    if (av_image_fill_arrays(dst, dst_ls, sws_buf_, fmt, dst_w, dst_h, 32) < 0)
+        return false;
+    sws_scale(sws_, src->data, src->linesize, 0, src_h, dst, dst_ls);
+    if (data) *data = sws_buf_;
+    if (linesize) *linesize = dst_ls[0];
+    if (out_w) *out_w = dst_w;
+    if (out_h) *out_h = dst_h;
+    return true;
+}

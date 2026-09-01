@@ -1,0 +1,126 @@
+// =============================================================
+// decoder.h — 共享解码核心 VideoDecoder
+//
+// 基于 FFmpeg 的视频解码器，被两个程序共用：
+//   - ascend_decoder    （CLI：本地文件 / RTSP → JPEG 取帧）
+//   - py_ascend_decoder_bind  （pybind11：RTSP → BGR numpy）
+//
+// 职责：打开输入、选择昇腾硬解（h264_ascend / h265_ascend）、
+// 读取解码帧、按需像素格式 / 分辨率转换、RTSP 断流重连。
+// =============================================================
+#pragma once
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/pixfmt.h>
+#include <libavutil/time.h>
+#include <libswscale/swscale.h>
+}
+
+#include <string>
+
+// 解码器选择策略
+enum class DecoderChoice {
+    Auto,  // 优先昇腾硬解，失败回退软解（默认）
+    Hw,    // 强制昇腾硬解，找不到则失败
+    Sw,    // 强制软解
+};
+
+class VideoDecoder {
+public:
+    VideoDecoder();
+    ~VideoDecoder();
+
+    VideoDecoder(const VideoDecoder&) = delete;
+    VideoDecoder& operator=(const VideoDecoder&) = delete;
+
+    // ---- 配置（须在 open() 之前设置） ----
+    void set_transport(const std::string& t);   // RTSP 传输协议 tcp/udp，默认 tcp
+    void set_decoder_choice(DecoderChoice c);   // 默认 Auto
+    void set_device_id(int id);                 // 昇腾 device_id，默认 0
+    void set_verbose(bool v);                   // 打印解码器信息到 stderr
+    void set_log_prefix(const char* p);         // stderr 日志前缀（默认空）
+    void set_max_reconnect(int n);              // 单次断流最大重连次数，默认 3
+    void set_backoff_us(int64_t us);            // 重连初始退避微秒，默认 1000000
+
+    // ---- 打开 / 关闭 ----
+    // 打开输入（本地文件 / RTSP）；失败返回 false，err（可选）携带错误描述。
+    bool open(const std::string& input, std::string* err = nullptr);
+    void close();   // 关闭并释放全部资源（析构自动调用）
+
+    // ---- 解码 ----
+    // 读下一帧。返回 1 表示成功（帧在 frame() 中，用后须 av_frame_unref）；
+    // 返回 0 表示流结束或断流（内部已释放解码资源，可用 reconnect() 重连）；
+    // 返回 -1 表示致命错误。
+    int read_frame();
+    AVFrame* frame() { return frame_; }
+
+    // 尝试一次断流重连（带退避）。成功返回 true 并复位重连预算。
+    // 预算耗尽返回 false（用 reconnect_left() 判断是否还有剩余次数）。
+    bool reconnect();
+    int reconnect_left() const { return reconnect_left_; }
+
+    // ---- 像素格式转换 ----
+    // 将 src 帧转换为 fmt / (req_w, req_h)（req_* <=0 表示用源尺寸偶数化），
+    // 结果写入内部 buffer。成功返回 true 并输出 buffer 指针、每行字节数与
+    // 实际输出宽高。返回指针在下次 open/convert/reconnect 前有效。
+    bool convert(const AVFrame* src, AVPixelFormat fmt, int req_w, int req_h,
+                 const uint8_t** data, int* linesize, int* out_w, int* out_h);
+
+    // ---- 元数据 ----
+    bool opened() const { return ifmt_ != nullptr; }
+    bool is_rtsp() const { return is_rtsp_; }
+    bool used_hw() const { return used_hw_; }
+    const char* decoder_name() const { return decoder_name_; }
+    int src_width() const { return src_w_; }
+    int src_height() const { return src_h_; }
+    AVPixelFormat src_pix_fmt() const { return src_pix_fmt_; }
+
+private:
+    std::string av_err(int err);   // av_strerror 包装
+    int open_stream();             // 实际打开（open/reconnect 复用）
+    int open_decoder();            // 选择并打开解码器
+    void close_stream();           // 释放解码资源（保留网络引用）
+    void free_sws();
+
+    // 配置
+    std::string input_;
+    std::string transport_ = "tcp";
+    DecoderChoice choice_ = DecoderChoice::Auto;
+    int device_id_ = 0;
+    bool verbose_ = false;
+    std::string prefix_;           // stderr 日志前缀
+    int max_reconnect_ = 3;
+    int reconnect_left_ = 3;
+    int64_t backoff_us_ = 1000000;
+    int64_t backoff_initial_ = 1000000;
+
+    // 解码资源
+    AVFormatContext* ifmt_ = nullptr;
+    int video_idx_ = -1;
+    AVCodecContext* dec_ctx_ = nullptr;
+    AVPacket* pkt_ = nullptr;
+    AVFrame* frame_ = nullptr;
+    bool is_rtsp_ = false;
+
+    // 转换资源
+    struct SwsContext* sws_ = nullptr;
+    int sws_src_w_ = 0, sws_src_h_ = 0;
+    AVPixelFormat sws_src_fmt_ = AV_PIX_FMT_NONE;
+    int sws_dst_w_ = 0, sws_dst_h_ = 0;
+    AVPixelFormat sws_dst_fmt_ = AV_PIX_FMT_NONE;
+    uint8_t* sws_buf_ = nullptr;   // av_malloc，SIMD 对齐
+    size_t sws_buf_size_ = 0;
+
+    // 网络引用计数（进程级共享，多实例安全）
+    bool net_inited_ = false;
+
+    // 元数据
+    bool used_hw_ = false;
+    const char* decoder_name_ = "none";
+    int src_w_ = 0, src_h_ = 0;
+    AVPixelFormat src_pix_fmt_ = AV_PIX_FMT_NONE;
+};
