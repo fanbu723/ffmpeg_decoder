@@ -73,6 +73,27 @@ bash build_py.sh
 （如 `/app/ascend/cpp-libs/`）替换旧 `py_videodec.so`，确认 `LD_LIBRARY_PATH`
 包含 ffmpeg-ascend 与昇腾运行库后重启业务即可。`decoder.py` 无需改动。
 
+### 压测：60 路并发 + 断流注入（test/stress_decode.py）
+
+```bash
+# 盒子真实多路（每行一个 openUrl）
+python3 test/stress_decode.py --urls-file url.txt --streams 60 \
+    --runtime 600 --inject-every 30 --decoder auto --device-id 0
+
+# 本地（同一路 RTSP，多路并发），配合 mediamtx + rtsp_pusher
+python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
+    --streams 60 --target-fps 2 --runtime 150 --inject-every 20 --decoder sw
+```
+
+- `--inject-every N`：每 N 秒强制重建一部分解码器（`--inject-ratio` 比例）模拟断流；
+  网络级断流可配合重启 mediamtx / 掐摄像头触发内部带退避重连。
+- 输出：每路出帧数、错误数、重建数、全程 RSS（含峰值/增长）。
+- 容器内实测（60 路软解，150s）：**60/60 出帧、0 错误、126 次重建**，RSS 稳定在
+  350~385MB（60 路软解 + 60 线程稳态占用），重建循环不产生额外增长；单路反复
+  构造/释放 50~60 次 RSS 仅 +0.5~2MB。盒子硬解场景占用通常更低。
+- 注意：长时间观察 RSS 有 ~0.2MB/s 级轻微上漂，属 glibc malloc arena 缓存，非逐帧
+  泄漏；建议盒子上跑 2h soak 观察是否收敛。
+
 ### 多路（~60 路）与断流重连
 
 - `decode_frame()` 内部自动重连：断流后带退避（1s 起、封顶 5s）重连，重连预算由
@@ -82,7 +103,9 @@ bash build_py.sh
   - `avcodec_receive_frame` 得到的帧 `av_frame_unref` 释放引用（否则长跑内存泄漏）；
   - 重连耗尽后 `ifmt_` 为空的空指针崩溃（改为走重连/抛异常）；
   - 无退避的重连风暴；`decode_frame`/`release` 加互斥锁（防并发释放崩溃）；
-  - `avformat_network_init/deinit` 多实例引用计数。
+  - `avformat_network_init/deinit` 多实例引用计数；
+  - **构造函数释放 GIL**：RTSP 打开/解码器初始化耗时数秒，若持 GIL，60 路同时构造会
+    在 GIL 上串行排队，导致启动极慢甚至主线程饿死。
 - 容器内验证（软解路径）：2000 帧解码 RSS 平稳；50~60 次构造/释放 RSS 仅 +0.5~2MB
   （无泄漏）；EOF 优雅返回 `None`；多实例并发无异常。
 - 日志：`PY_VIDEODEC_VERBOSE=1` 打印解码器信息；默认 FFmpeg 日志只保留 ERROR，

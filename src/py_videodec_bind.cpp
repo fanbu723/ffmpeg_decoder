@@ -106,6 +106,9 @@ public:
         net_inited_ = true;
         last_frame_return_us_ = 0;
 
+        // 构造期释放 GIL：RTSP 打开/解码器初始化可能耗时数秒，60 路并发同时
+        // 构造时若持 GIL 会串行排队，导致启动极慢甚至主线程饿死。
+        py::gil_scoped_release rel;
         try {
             open_stream_or_fail();  // 初始化失败抛 RuntimeError（与旧 py_videodec 一致）
         } catch (...) {
