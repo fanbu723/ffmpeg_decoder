@@ -31,6 +31,48 @@ bash build.sh
 
 生成可执行文件 `./ascend_decoder`。
 
+## pybind11 模块：py_videodec.so（替代旧 py_videodec）
+
+`src/py_videodec_bind.cpp` 用 pybind11 把同一套昇腾硬解逻辑封装成 `py_videodec` 模块，
+**API 与旧 `py_videodec` 兼容**，可直接替换（如 `/app/ascend/cpp-libs/py_videodec.so`）：
+
+```python
+import py_videodec
+decoder = py_videodec.RtspDecoder(
+    url, decoder_type=0, timeout_reconnect=50, target_fps=1.0,
+    only_key_frame=0, device_id=0, output_width=0, output_height=0)
+frame = decoder.decode_frame()   # numpy uint8 BGR (H,W,3)，空帧返回 None
+decoder.release()
+```
+
+**关键修复**：打开 RTSP 时**不设置 `allowed_media_types`**（FFmpeg 默认建全部轨）。
+旧 py_videodec 被限制为 `allowed_media_types=video`，只 SETUP 视频轨，导致海康
+openUrl 网关在 PLAY 阶段返回 500（网关要求 SDP 里所有轨都 SETUP 完才放行）。
+本实现建双轨，PLAY 即放行（详见 `docs/rtsp_play500/README.md`）。
+
+### 构建（容器内）
+
+```bash
+bash build_py.sh
+```
+
+产物：`./py_videodec.cpython-38-aarch64-linux-gnu.so`（/data 挂载进容器，可在容器内编译）。
+
+### 运行依赖
+
+- `LD_LIBRARY_PATH` 需含：`/app/ffmpeg-ascend/lib`、昇腾运行库
+  （`source /home/supervisor/Ascend/nnrt/set_env.sh` 并补
+  `/home/supervisor/Ascend/nnrt/latest/aarch64-linux/devlib`）。
+- `PYTHONPATH` 需含模块所在目录。
+- 解码器选择环境变量 `PY_VIDEODEC_DECODER`：`auto`（默认，硬解优先、失败回退软解）/
+  `hw`（强制硬解）/ `sw`（强制软解）。
+
+### 部署
+
+把 `py_videodec.cpython-38-aarch64-linux-gnu.so` 拷贝到目标机 PYTHONPATH 目录
+（如 `/app/ascend/cpp-libs/`）替换旧 `py_videodec.so`，确认 `LD_LIBRARY_PATH`
+包含 ffmpeg-ascend 与昇腾运行库后重启业务即可。`decoder.py` 无需改动。
+
 ## 使用
 
 ```bash
