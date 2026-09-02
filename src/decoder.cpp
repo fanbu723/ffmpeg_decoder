@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -115,6 +116,18 @@ int VideoDecoder::open_decoder() {
     const bool force_hw = (choice_ == DecoderChoice::Hw);
     used_hw_ = false;
 
+    // B 帧丢弃实验（PY_VIDEODEC_SKIP_B=1）：跳过非参考帧(B)，使 VDEC 实际解码帧数
+    // 降 ~1/3~1/2（25fps 只解 I/P），每卡可支撑的路数随之提升，减轻 46 路贴卡上限的漂移。
+    // 注：软解路径确定生效；h264_ascend/h265_ascend 是否真采纳需盒子实测，若不采纳会
+    // 立刻发现（帧数不减、漂移依旧），届时改用“送解码器前丢 B 包”的更强做法。
+    const bool skip_b = []() -> bool {
+        const char* s = getenv("PY_VIDEODEC_SKIP_B");
+        return s && (std::string(s) == "1");
+    }();
+    if (skip_b)
+        fprintf(stderr, "%s[PY_VIDEODEC_SKIP_B] 已开启 B 帧丢弃(仅解 I/P)\n",
+                prefix_.c_str());
+
     // 尝试硬解（auto/hw 且存在 hw 解码器）
     if (!force_sw && hw) {
         // 高并发几十路同时初始化时，DVPP/VDEC 通道可能瞬时不足
@@ -127,6 +140,7 @@ int VideoDecoder::open_decoder() {
             avcodec_parameters_to_context(dc, par);
             // LOW_DELAY 必须在 avcodec_open2 之前设置才会生效（解码器初始化时读取）
             dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
+            if (skip_b) dc->skip_frame = AVDISCARD_NONREF;  // B 帧丢弃实验
             AVDictionary* copts = nullptr;
             av_dict_set(&copts, "device_id", std::to_string(device_id_).c_str(), 0);
             // 关键：显式指定 vdec channel_id。插件默认（不设）会让所有实例共用同一
@@ -167,6 +181,7 @@ int VideoDecoder::open_decoder() {
     AVCodecContext* dc = avcodec_alloc_context3(sw);
     avcodec_parameters_to_context(dc, par);
     dc->flags |= AV_CODEC_FLAG_LOW_DELAY;   // 必须在 open2 之前设置才生效
+    if (skip_b) dc->skip_frame = AVDISCARD_NONREF;   // B 帧丢弃实验
     int ret = avcodec_open2(dc, sw, nullptr);
     if (ret < 0) {
         fprintf(stderr, "%s软解打开失败: %s\n", prefix_.c_str(),
