@@ -24,6 +24,10 @@
   #   --watch 也可用 --index-file/--indexes 取一路（--watch-idx 选第几路，默认第 0 路）
   python3 test/probe_hw_concurrency.py --index-file url.txt --watch \
       --watch-idx 0 --device-id 0 --save-dir /tmp/lat --duration 30
+  # 方式 E（全部路同时看延迟）：打开 index-file/indexes 的全部路，每路按 device 分配递增
+  # channel_id 并保持，各自每 --save-interval 存一帧到 --save-dir，共 --duration 秒
+  python3 test/probe_hw_concurrency.py --index-file url.txt --watch-all \
+      --devices 0,1 --save-dir /tmp/lat --save-interval 1 --duration 30
 
 说明：
   - 方式 A/B：每路并发：申请 URL -> 构造 RtspDecoder -> 等 1 帧 -> 记录 used_hw/decoder_name -> 释放
@@ -360,6 +364,96 @@ def main_watch(args):
           f"用时 {time.time() - t0:.1f}s")
 
 
+def main_watch_all(args, devices):
+    """打开 index-file/indexes 的全部路（--url 则开 --streams 路同 url），每路一个线程
+    持续解码（同 device 各路分配递增 channel_id 以解锁多路硬解），各自按 --save-interval
+    把最新帧存到 --save-dir 共 --duration 秒，用于同时目测各路端到端延迟。"""
+    if args.url:
+        pool = [args.url]
+        count = max(1, args.streams)
+    else:
+        try:
+            from modules.utils.hik_rtsp import hik_api_init
+        except ImportError:
+            sys.exit("需在业务目录运行以 import modules.utils.hik_rtsp，或用 --url")
+        api = hik_api_init()
+        if args.indexes:
+            codes = [x.strip() for x in args.indexes.split(",") if x.strip()]
+        else:
+            codes = load_indexes(args.index_file)
+        pool = []
+        for c in codes:   # --watch-all：全部路都开
+            u = api.get_cameras_preview_url(c)
+            if u:
+                pool.append(u)
+        count = len(pool)
+    if not pool:
+        sys.exit("未取到任何可用 url")
+    save_dir = args.save_dir
+    if save_dir:
+        os.makedirs(save_dir, exist_ok=True)
+
+    tasks = []
+    chn_next = {d: 0 for d in devices}
+    for i in range(count):
+        dev = devices[i % len(devices)]
+        tasks.append((dev, chn_next[dev], pool[i % len(pool)]))
+        chn_next[dev] += 1
+    print(f"[watch-all] 共 {count} 路 -> device={devices}(轮询)，"
+          f"每路 channel_id 按 device 递增；存帧目录={save_dir or '(未保存)'} "
+          f"间隔={args.save_interval}s 时长={args.duration if args.duration > 0 else '不限'}")
+
+    def worker(dev, chn, url):
+        label = f"dev{dev}_ch{chn}"
+        t0 = time.time()
+        try:
+            dec = _make_dec(url, dev, chn)
+            hw = dec.used_hw()
+            name = dec.decoder_name()
+            print(f"[watch-all] {label} 解码器={name} ({'硬解' if hw else '软解'}) {url}")
+            nframes = 0
+            saved = 0
+            last_save = 0.0
+            while True:
+                if args.duration > 0 and time.time() - t0 >= args.duration:
+                    break
+                f = dec.decode_frame()
+                if f is None or getattr(f, "size", 0) == 0:
+                    time.sleep(0.01)
+                    continue
+                nframes += 1
+                now = time.time()
+                if save_dir and now - last_save >= args.save_interval:
+                    last_save = now
+                    path = _save_latency_frame(dec, f, dev, chn, nframes, save_dir)
+                    if path:
+                        saved += 1
+            try:
+                dec.release()
+            except Exception:
+                pass
+            return label, hw, name, nframes, saved, None
+        except Exception as exc:
+            return label, False, "", 0, 0, str(exc)[:120]
+
+    started = time.time()
+    results = []
+    with ThreadPoolExecutor(max_workers=len(tasks) or 1) as ex:
+        futs = [ex.submit(worker, *t) for t in tasks]
+        for fut in as_completed(futs):
+            results.append(fut.result())
+    results.sort()
+    print("-" * 72)
+    nhw = 0
+    for label, hw, name, nframes, saved, err in results:
+        if hw:
+            nhw += 1
+        print(f"  {label}: {'硬解' if hw else '软解'} {name:<10} 帧={nframes} 存图={saved}"
+              + (f"  异常:{err}" if err else ""))
+    print(f"[watch-all] 完成：共 {len(results)} 路，硬解 {nhw} 路，"
+          f"全程 {time.time() - started:.1f}s，图片在 {save_dir or '(未保存)'}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="并发硬解通道上限探针")
     ap.add_argument("--url", default=None,
@@ -386,6 +480,8 @@ def main():
                     help="--watch 单路的 vdec channel_id（默认 0）")
     ap.add_argument("--watch-idx", type=int, default=0,
                     help="--index-file/--indexes 用于 --watch 时取第几路（0基，默认 0）")
+    ap.add_argument("--watch-all", action="store_true",
+                    help="打开全部路(需 --index-file/--indexes)并各自定时存帧，用于同时目测各路延迟")
     ap.add_argument("--save-dir", default=None,
                     help="--watch 时 JPEG 保存目录（默认不保存）")
     ap.add_argument("--save-interval", type=float, default=1.0,
@@ -402,6 +498,10 @@ def main():
                if args.devices else [args.device_id])
     if not devices:
         ap.error("--devices 为空")
+
+    if args.watch_all:
+        main_watch_all(args, devices)
+        return
 
     if args.watch:
         main_watch(args)
