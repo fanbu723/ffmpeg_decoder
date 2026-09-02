@@ -44,6 +44,7 @@ static void print_help(const char* prog) {
         "  -q <1-31>       JPEG 质量，越小越清晰（默认 2）\n"
         "  -t <tcp|udp>    RTSP 传输协议（默认 tcp）\n"
         "  --hw            强制使用昇腾硬件解码器（找不到则报错退出）\n"
+        "  --device-id <id> 昇腾解码设备号（默认 0，多卡时指定用哪块 NPU）\n"
         "  -v              详细日志\n"
         "  -h, --help      显示帮助\n",
         prog);
@@ -166,6 +167,7 @@ int main(int argc, char* argv[]) {
     // ---------- 参数解析（手动解析，无第三方依赖） ----------
     std::string input, outdir = "captures", transport = "tcp";
     int interval_s = 1, max_saves = 0, quality = 2, reconnect_n = 3;
+    int device_id = 0;                     // 昇腾解码设备号（默认 0）
     bool force_hw = false, verbose = false;
 
     for (int i = 1; i < argc; i++) {
@@ -181,6 +183,7 @@ int main(int argc, char* argv[]) {
         else if (a == "-q") quality = atoi(next("-q").c_str());
         else if (a == "-t") transport = next("-t");
         else if (a == "--hw") force_hw = true;
+        else if (a == "--device-id") device_id = atoi(next("--device-id").c_str());
         else if (a == "-v") verbose = true;
         else if (a == "-h" || a == "--help") { print_help(argv[0]); return 0; }
         else { fprintf(stderr, "未知参数: %s\n", a.c_str()); print_help(argv[0]); return 1; }
@@ -195,6 +198,7 @@ int main(int argc, char* argv[]) {
     VideoDecoder decoder;
     decoder.set_transport(transport);
     decoder.set_decoder_choice(force_hw ? DecoderChoice::Hw : DecoderChoice::Auto);
+    decoder.set_device_id(device_id);
     decoder.set_verbose(verbose);
     decoder.set_max_reconnect(reconnect_n);
     decoder.set_backoff_us(0);   // CLI 原行为：断流立即重连，无退避
