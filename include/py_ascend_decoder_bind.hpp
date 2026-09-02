@@ -51,6 +51,7 @@ public:
     // ---- 诊断 / 软硬解判断（重连后可能变化）----
     bool used_hw();                    // 当前是否昇腾硬解（h264_ascend/h265_ascend）
     std::string decoder_name();        // 当前解码器名（如 h265_ascend / hevc）
+    unsigned long long dropped_pkts(); // ip/i 包级过滤丢弃的 B/非关键帧包数
 
 private:
     void worker_loop();   // 后台消费线程：read_frame → convert → 更新最新帧槽

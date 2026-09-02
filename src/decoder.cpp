@@ -28,6 +28,117 @@ void net_dec() {
     if (g_net_refs > 0 && --g_net_refs == 0) avformat_network_deinit();
 }
 
+// ============================================================
+// 包级帧型过滤（decode_mode 真正生效的层）
+// ------------------------------------------------------------
+// 背景：h264_ascend/h265_ascend 等昇腾插件在 decode() 里把收到的每个包都直接
+// hi_mpi_vdec_send_stream 送硬件，从不读取 avctx->skip_frame（已查插件源码确认）。
+// 因此仅设 skip_frame 对硬解无效，VDEC 仍解全部 I/P/B → 单卡吞吐超限 → 延迟爬升。
+//
+// 这里在 read_frame 把包喂给 avcodec_send_packet 之前，按包内 NAL 判定帧型并丢弃：
+//   - decode_mode_active_==1 (ip)：只留参考帧(I/P)，丢非参考帧(B)   → VDEC 少解 B
+//   - decode_mode_active_==2 (i) ：只留关键帧(I)，丢 P/B             → VDEC 只解关键帧
+// 判定依据（无需解析 slice 数据，只读 NAL 头）：
+//   H.264: type5=IDR(关键)；type1 的 nal_ref_idc!=0=参考(P/I)、==0=非参考(B)。
+//   H.265: IRAP(16-21)=关键帧；偶数 VCL(0/2/4/6/8...)=_N 非参考(B)、奇数=_R 参考。
+// 只丢“确定可丢”的帧；SPS/PPS/SEI/AUD 及无法判定的 NAL 一律保留（不破坏解码）。
+// 注意：丢包后仍需给后续包正常按 dts 顺序送解码器——插件按包计 dts，VDEC 按收到的
+// 帧出图，只丢 B/非参考不会破坏 I/P 参考链，输出 I/P（或仅 I）帧即“少解”。
+// ============================================================
+
+// 判定单个 NAL 的帧型。
+// 返回：0=非VCL/未知(保留)  1=关键帧(I)  2=参考帧(I/P)  3=非参考帧(B)
+static int classify_nal(AVCodecID cid, const uint8_t* nal, int len) {
+    if (!nal || len < 1) return 0;
+    if (cid == AV_CODEC_ID_H264) {
+        const uint8_t h = nal[0];
+        const int type = h & 0x1F;
+        const int ref_idc = (h >> 5) & 0x3;
+        if (type == 5) return 1;                 // IDR
+        if (type == 1) return (ref_idc != 0) ? 2 : 3;  // 非IDR slice: 参考P/非参考B
+        return 0;                                // SPS/PPS/SEI/AUD 等
+    } else if (cid == AV_CODEC_ID_HEVC) {
+        if (len < 2) return 0;
+        const int type = (nal[0] >> 1) & 0x3F;
+        if (type >= 16 && type <= 23) return 1;  // IRAP(BLA/IDR/CRA/RSV)
+        if (type <= 9) return ((type & 1) == 1) ? 2 : 3;  // TRAIL/TSA/STSA/RADL/RASL: R/N
+        if (type <= 31) return 2;                // 其余保留 VCL：当参考保守保留
+        return 0;                                // VPS/SPS/PPS/SEI/AUD 等
+    }
+    return 0;
+}
+
+// 判断某 AVPacket 是否应被丢弃（decode_mode_active_==1 丢 B；==2 丢 P/B）。
+// codec: 解码器 codec_id；data/size: 包数据（可能 AnnexB 或长度前缀两种封装）。
+// 保守策略：一个包可能含多个 NAL（如 AUD+SPS+PPS+IDR），只要有任一关键帧/参考帧
+// 就保留；只有“全部是可丢的 B/非参考”才丢。无法识别的包一律保留。
+static bool packet_should_drop(AVCodecID cid, int mode,
+                               const uint8_t* data, int size) {
+    if (mode != 1 && mode != 2) return false;
+    if (cid != AV_CODEC_ID_H264 && cid != AV_CODEC_ID_HEVC) return false;
+    if (!data || size < 4) return false;
+
+    bool has_key = false;   // 含关键帧
+    bool has_ref = false;   // 含参考帧(I/P)
+    bool has_vcl = false;   // 含任何 VCL slice
+
+    // Annex-B（00 00 01 / 00 00 00 01）遍历
+    auto is_sc = [&](int p, int* clen) -> bool {
+        if (p + 3 <= size && data[p] == 0 && data[p + 1] == 0 && data[p + 2] == 1) {
+            *clen = 3;
+            return true;
+        }
+        if (p + 4 <= size && data[p] == 0 && data[p + 1] == 0 &&
+            data[p + 2] == 0 && data[p + 3] == 1) {
+            *clen = 4;
+            return true;
+        }
+        return false;
+    };
+    // AVCC（4 字节长度前缀）遍历
+    auto walk = [&](const uint8_t* d, int n) {
+        int pos = 0;
+        while (pos + 4 <= n) {
+            const uint32_t len =
+                ((uint32_t)d[pos] << 24) | ((uint32_t)d[pos + 1] << 16) |
+                ((uint32_t)d[pos + 2] << 8) | (uint32_t)d[pos + 3];
+            pos += 4;
+            if (len == 0 || pos + (int)len > n) break;
+            const int k = classify_nal(cid, d + pos, (int)len);
+            if (k == 1) { has_key = true; has_vcl = true; }
+            else if (k == 2) { has_ref = true; has_vcl = true; }
+            else if (k == 3) has_vcl = true;   // 仅 B
+            pos += (int)len;
+        }
+    };
+
+    // 判定封装：开头是起始码 → AnnexB；否则当作 AVCC 长度前缀
+    int cl0 = 0;
+    if (is_sc(0, &cl0)) {
+        int p = 0;
+        while (p + 3 <= size) {
+            int clen = 0;
+            if (!is_sc(p, &clen)) { p++; continue; }
+            const int start = p + clen;
+            int end = start;
+            while (end + 3 <= size && !is_sc(end, &clen)) end++;
+            if (end > start) {
+                const int k = classify_nal(cid, data + start, end - start);
+                if (k == 1) { has_key = true; has_vcl = true; }
+                else if (k == 2) { has_ref = true; has_vcl = true; }
+                else if (k == 3) has_vcl = true;
+            }
+            p = end;
+        }
+    } else {
+        walk(data, size);
+    }
+
+    if (!has_vcl) return false;   // 无 VCL（纯参数/SEI/AUD）→ 保留
+    if (mode == 2) return !has_key;          // 仅关键帧：非关键(P/B)全丢
+    return (has_vcl && !has_key && !has_ref);  // ip：只有纯 B/非参考才丢
+}
+
 }  // namespace
 
 VideoDecoder::VideoDecoder() {
@@ -141,13 +252,16 @@ int VideoDecoder::open_decoder() {
         const char* b = getenv("PY_VIDEODEC_SKIP_B");
         if (b && std::string(b) == "1") mode = 1;   // 兼容旧开关
     }
+    decode_mode_active_ = (mode < 0) ? 0 : mode;    // 供 read_frame 包级过滤用
     const AVDiscard discard = (mode == 2) ? AVDISCARD_NONKEY
                             : (mode == 1) ? AVDISCARD_NONREF
                                           : AVDISCARD_NONE;
     if (mode == 1)
-        fprintf(stderr, "%s[decode_mode] ip：跳过非参考帧(B)，仅解 I/P\n", prefix_.c_str());
+        fprintf(stderr, "%s[decode_mode] ip：送解码器前丢 B 帧（仅 I/P 送 VDEC）\n",
+                prefix_.c_str());
     else if (mode == 2)
-        fprintf(stderr, "%s[decode_mode] i：仅解关键帧(I)\n", prefix_.c_str());
+        fprintf(stderr, "%s[decode_mode] i：送解码器前丢 P/B（仅关键帧送 VDEC）\n",
+                prefix_.c_str());
 
     // 尝试硬解（auto/hw 且存在 hw 解码器）
     if (!force_sw && hw) {
@@ -302,6 +416,16 @@ int VideoDecoder::read_frame() {
         if (pkt_->stream_index != video_idx_) {
             av_packet_unref(pkt_);
             continue;
+        }
+        // 包级帧型过滤（ip/i 真正生效的层）：h264_ascend/h265_ascend 不读
+        // skip_frame，必须在送解码器前直接丢 B / 非关键帧，VDEC 才真正少解。
+        if (decode_mode_active_ == 1 || decode_mode_active_ == 2) {
+            if (packet_should_drop(dec_ctx_->codec_id, decode_mode_active_,
+                                   pkt_->data, pkt_->size)) {
+                dropped_pkts_++;
+                av_packet_unref(pkt_);
+                continue;
+            }
         }
         int sr = avcodec_send_packet(dec_ctx_, pkt_);
         av_packet_unref(pkt_);

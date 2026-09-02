@@ -77,6 +77,7 @@ public:
     bool is_rtsp() const { return is_rtsp_; }
     bool used_hw() const { return used_hw_; }
     const char* decoder_name() const { return decoder_name_; }
+    unsigned long long dropped_pkts() const { return dropped_pkts_; }   // ip/i 丢弃包数
     int src_width() const { return src_w_; }
     int src_height() const { return src_h_; }
     AVPixelFormat src_pix_fmt() const { return src_pix_fmt_; }
@@ -95,6 +96,8 @@ private:
     int device_id_ = 0;
     int channel_id_ = -1;          // <0 表示不设置（插件默认）
     int decode_mode_ = -1;         // <0 表示用环境 PY_VIDEODEC_DECODE_MODE / 默认全解
+    int decode_mode_active_ = 0;   // open_decoder 解析后的生效档：0=全解 1=仅I/P 2=仅关键帧I
+    unsigned long long dropped_pkts_ = 0;  // 包级过滤丢弃的 B/非关键帧包数（ip/i 生效证明）
     bool verbose_ = false;
     std::string prefix_;           // stderr 日志前缀
     int max_reconnect_ = 3;
