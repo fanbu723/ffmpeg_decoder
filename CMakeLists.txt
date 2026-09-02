@@ -1,12 +1,16 @@
 cmake_minimum_required(VERSION 3.10)
 project(AscendDecoder)
 
-set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 可执行文件输出到项目根目录；.so 共享库输出到 src/（跟随 cpp / py 源码）
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR})
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/src)
+# 最终构建产物（.so / CLI 可执行文件）统一输出目录。
+# 默认输出到各构建树内（不污染源码树）；build.sh 通过 -DASCEND_OUTPUT_DIR 指向
+# 项目根的 build/，让 build/cpp 与 build/py 两个构建树的产物都落到同一个 build/ 目录。
+set(ASCEND_OUTPUT_DIR "${CMAKE_BINARY_DIR}" CACHE PATH
+    "最终构建产物输出目录（.so / 可执行文件）")
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${ASCEND_OUTPUT_DIR})
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${ASCEND_OUTPUT_DIR})
 
 # 使用 pkg-config 查找 FFmpeg
 find_package(PkgConfig REQUIRED)
@@ -34,9 +38,9 @@ set_target_properties(ascend_core PROPERTIES
 # ---- CLI：ascend_decoder（链接共享解码核心）----
 add_executable(ascend_decoder src/ascend_decoder.cpp)
 target_link_libraries(ascend_decoder PRIVATE ascend_core)
-# $ORIGIN：与 libascend_decoder.so 同目录；$ORIGIN/../src：lib 在 src/ 子目录
+# CLI 与 libascend_decoder.so 都在 ASCEND_OUTPUT_DIR（build/）同目录，$ORIGIN 定位
 set_target_properties(ascend_decoder PROPERTIES
-    INSTALL_RPATH "\$ORIGIN;\$ORIGIN/../src"
+    INSTALL_RPATH "\$ORIGIN"
 )
 
 # ---- pybind11 模块：py_ascend_decoder.so（替换旧 py_videodec，修复海康单轨 PLAY 500）----
@@ -47,8 +51,11 @@ if(BUILD_PY_MODULE)
     find_package(pybind11 CONFIG REQUIRED)
     pybind11_add_module(py_ascend_decoder src/py_ascend_decoder_bind.cpp)
     target_link_libraries(py_ascend_decoder PRIVATE ascend_core)
-    # .so 输出到 src/（与 libascend_decoder.so 同目录），$ORIGIN 定位
+    # 去掉 pybind11 默认的 Python ABI 后缀（.cpython-38-aarch64-linux-gnu.so），
+    # 固定输出为 py_ascend_decoder.so，便于按固定文件名部署。
     set_target_properties(py_ascend_decoder PROPERTIES
+        PREFIX ""
+        SUFFIX ".so"
         INSTALL_RPATH "\$ORIGIN"
     )
 endif()

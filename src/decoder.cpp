@@ -118,13 +118,14 @@ int VideoDecoder::open_decoder() {
     if (!force_sw && hw) {
         AVCodecContext* dc = avcodec_alloc_context3(hw);
         avcodec_parameters_to_context(dc, par);
+        // LOW_DELAY 必须在 avcodec_open2 之前设置才会生效（解码器初始化时读取）
+        dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
         AVDictionary* copts = nullptr;
         av_dict_set(&copts, "device_id", std::to_string(device_id_).c_str(), 0);
         int ret = avcodec_open2(dc, hw, &copts);
         av_dict_free(&copts);
         if (ret == 0) {
             if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_NV12;
-            dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
             used_hw_ = true;
             dec_ctx_ = dc;
             return 0;
@@ -143,6 +144,7 @@ int VideoDecoder::open_decoder() {
     if (!sw) return -1;
     AVCodecContext* dc = avcodec_alloc_context3(sw);
     avcodec_parameters_to_context(dc, par);
+    dc->flags |= AV_CODEC_FLAG_LOW_DELAY;   // 必须在 open2 之前设置才生效
     int ret = avcodec_open2(dc, sw, nullptr);
     if (ret < 0) {
         fprintf(stderr, "%s软解打开失败: %s\n", prefix_.c_str(),
@@ -151,7 +153,6 @@ int VideoDecoder::open_decoder() {
         return -1;
     }
     if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_YUV420P;
-    dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
     dec_ctx_ = dc;
     return 0;
 }
