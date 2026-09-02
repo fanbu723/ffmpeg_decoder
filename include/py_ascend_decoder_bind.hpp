@@ -35,7 +35,8 @@ public:
                 int only_key_frame,
                 int device_id,
                 int output_width = 0,
-                int output_height = 0);
+                int output_height = 0,
+                int channel_id = -1);
     ~RtspDecoder();
 
     RtspDecoder(const RtspDecoder&) = delete;
@@ -59,6 +60,7 @@ private:
     double target_fps_ = 0.0;
     bool only_key_frame_ = false;
     int device_id_ = 0;
+    int channel_id_ = -1;
     int output_width_ = 0;
     int output_height_ = 0;
     std::string decoder_choice_ = "auto";  // auto|hw|sw

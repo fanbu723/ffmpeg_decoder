@@ -109,14 +109,27 @@ def measure_fps(dec, seconds=2.0):
     return round(n / seconds, 1)
 
 
-def ladder_open_one(url, device_id):
+def _make_dec(url, device_id, chn):
+    """构造 RtspDecoder。chn>=0 时尝试显式指定 vdec channel_id（需新版 .so）；
+    旧 .so 无该参数则回退不指定（TypeError），并提示部署新版。"""
+    if chn >= 0:
+        try:
+            return pyv.RtspDecoder(url, 0, 50, 0, 0, device_id, channel_id=chn)
+        except TypeError:
+            print("  [提示] 当前 py_ascend_decoder.so 不支持 channel_id 参数，"
+                  "请部署新版 .so 后重测", file=sys.stderr)
+    return pyv.RtspDecoder(url, 0, 50, 0, 0, device_id)
+
+
+def ladder_open_one(url, device_id, chn):
     """开一路并保持：等能出一帧即返回 (device, kind, name, w, h, cost, dec|None, err)。
-    硬解实例由调用方持有（不 release），模拟生产常驻解码；w/h 为输出帧尺寸≈源分辨率。"""
+    硬解实例由调用方持有（不 release），模拟生产常驻解码；w/h 为输出帧尺寸≈源分辨率。
+    chn>=0 时给该实例指定 vdec channel_id（同一 device 各路需不同，避开默认 channel 0 冲突）。"""
     t0 = time.time()
     dec = None
     w = h = 0
     try:
-        dec = pyv.RtspDecoder(url, 0, 50, 0, 0, device_id)
+        dec = _make_dec(url, device_id, chn)
         deadline = time.time() + 8.0
         while time.time() < deadline:
             f = dec.decode_frame()
@@ -157,9 +170,10 @@ def main_ladder(args, devices):
 
     counts = {d: {"hw": 0, "sw": 0, "err": 0} for d in devices}
     held = []  # 保持打开的硬解实例: (dev, name, w, h, dec)
+    chn_next = {d: 0 for d in devices}  # 每 device 下一个要用的 vdec channel_id（从 0 递增）
     print(f"阶梯保持测试：每 device 每轮新增 {batch} 路，批次间隔 {gap}s，最多 {rounds} 轮。\n"
           f"硬解实例将全程保持打开并持续解码（不释放），用于测稳态常驻上限。\n"
-          f"建议 --batch 1 逐路加逐路看拐点（此前 4 路同开仅各 1 路硬解，怀疑每 device 常驻≈1）。")
+          f"每 device 各路显式分配递增 vdec channel_id（0,1,2,...），规避插件默认共用 channel 0 的冲突。")
     t0 = time.time()
     zero_rounds = {d: 0 for d in devices}  # 连续无新增硬解的轮数
     for rnd in range(1, rounds + 1):
@@ -170,7 +184,9 @@ def main_ladder(args, devices):
             for d in devices:
                 for _ in range(batch):
                     if queues[d]:
-                        futs.append(ex.submit(ladder_open_one, queues[d].pop(0), d))
+                        futs.append(ex.submit(ladder_open_one, queues[d].pop(0), d,
+                                              chn_next[d]))
+                        chn_next[d] += 1
             for f in as_completed(futs):
                 batch_res.append(f.result())
         for dev, kind, name, w, h, cost, dec, err in batch_res:

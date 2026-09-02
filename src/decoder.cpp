@@ -41,6 +41,7 @@ VideoDecoder::~VideoDecoder() {
 void VideoDecoder::set_transport(const std::string& t) { transport_ = t; }
 void VideoDecoder::set_decoder_choice(DecoderChoice c) { choice_ = c; }
 void VideoDecoder::set_device_id(int id) { device_id_ = id; }
+void VideoDecoder::set_channel_id(int id) { channel_id_ = id; }
 void VideoDecoder::set_verbose(bool v) { verbose_ = v; }
 void VideoDecoder::set_log_prefix(const char* p) { prefix_ = p ? p : ""; }
 void VideoDecoder::set_max_reconnect(int n) {
@@ -128,6 +129,12 @@ int VideoDecoder::open_decoder() {
             dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
             AVDictionary* copts = nullptr;
             av_dict_set(&copts, "device_id", std::to_string(device_id_).c_str(), 0);
+            // 关键：显式指定 vdec channel_id。插件默认（不设）会让所有实例共用同一
+            // channel id（常见为 0）→ 同一 device 上第 2 路硬解会因通道被占而
+            // create 失败(-1610252284)，表现为"每 device 只能 1 路活跃"。
+            // 多路并发时给每路分配不同的 channel_id 才能同时硬解（310P3 支持几十路）。
+            if (channel_id_ >= 0)
+                av_dict_set(&copts, "channel_id", std::to_string(channel_id_).c_str(), 0);
             ret = avcodec_open2(dc, hw, &copts);
             av_dict_free(&copts);
             if (ret == 0) {
