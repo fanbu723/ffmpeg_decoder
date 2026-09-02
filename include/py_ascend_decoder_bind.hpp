@@ -46,6 +46,10 @@ public:
     // BGR uint8 numpy (H, W, 3)；已 release 或首帧前返回 None；重连耗尽抛 RuntimeError。
     py::object decode_frame();
 
+    // ---- 诊断 / 软硬解判断（重连后可能变化）----
+    bool used_hw();                    // 当前是否昇腾硬解（h264_ascend/h265_ascend）
+    std::string decoder_name();        // 当前解码器名（如 h265_ascend / hevc）
+
 private:
     void worker_loop();   // 后台消费线程：read_frame → convert → 更新最新帧槽
 
