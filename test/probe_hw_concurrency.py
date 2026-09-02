@@ -4,18 +4,23 @@
 并发硬解通道上限探针：同时开 N 路，统计每路是否昇腾硬解（used_hw），
 用于找到 310P3 等型号单 device 的 VDEC 硬解通道拐点。
 
-用法（盒子上）：
+用法（盒子上，在业务目录运行以 import modules/现申请 indexCode）：
   # 方式 A：同一个 URL 并发开 N 路（最快，每路占 1 个 vdec channel）
-  python3 probe_hw_concurrency.py --url "rtsp://10.201.1.53:554/openUrl/xxxx" \
+  python3 test/probe_hw_concurrency.py --url "rtsp://10.201.1.53:554/openUrl/xxxx" \
       --streams 8 --device-id 0
 
   # 方式 B：现申请不同摄像头 indexCode（更接近真实，需业务 modules）
-  python3 probe_hw_concurrency.py --indexes 0001,0002,... --streams 16 --device-id 1
+  python3 test/probe_hw_concurrency.py --indexes 0001,0002,... --streams 16 --device-id 1
 
   # 方式 C（最贴近生产 24h 常驻）：阶梯保持测试 -- 开一条保一条（不释放）逐路加到上限。
-  # 关键：用 --batch 1 逐路加，才能看清真实拐点；4 路同开容易只中 1 路。
-  python3 probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
+  # 同一 device 各路自动分配递增 channel_id（0,1,2,...），避开插件默认共用 channel 0 冲突。
+  python3 test/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
       --ladder --batch 1 --rounds 24 --batch-gap 3
+
+  # 方式 D（目测实际延迟）：拉 1 路连续解码并定时存帧，图内左上角叠加本机接收时刻，
+  # 与画面里可见的时钟/相机OSD 对比即端到端延迟（Ctrl-C 结束）
+  python3 test/probe_hw_concurrency.py --url "rtsp://..." --watch \
+      --device-id 0 --save-dir /tmp/lat --save-interval 1
 
 说明：
   - 方式 A/B：每路并发：申请 URL -> 构造 RtspDecoder -> 等 1 帧 -> 记录 used_hw/decoder_name -> 释放
@@ -37,6 +42,7 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 
 try:
     import py_ascend_decoder as pyv
@@ -247,6 +253,103 @@ def main_ladder(args, devices):
     print("完成。")
 
 
+def _overlay_text(img, lines, scale=1.0):
+    """在 BGR 帧左上角叠加多行文本（黑底白字，就地绘制）。"""
+    import cv2
+    x, y = 12, 26
+    thickness = 2
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    for text in lines:
+        cv2.putText(img, text, (x + 1, y + 1), font, scale, (0, 0, 0),
+                    thickness + 1, cv2.LINE_AA)
+        cv2.putText(img, text, (x, y), font, scale, (255, 255, 255),
+                    thickness, cv2.LINE_AA)
+        y += int(30 * scale)
+    return img
+
+
+def _save_latency_frame(dec, frame, dev, chn, idx, save_dir):
+    """把当前帧存为 JPEG，左上角叠加本机接收时刻：
+    画面里可见的时钟/相机 OSD 与之相减即端到端实际延迟。"""
+    try:
+        import cv2
+    except Exception:
+        print("  [提示] 本机无 cv2，无法保存图片", file=sys.stderr)
+        return None
+    tm = datetime.now()
+    ts = tm.strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    hhmmss = tm.strftime("%H:%M:%S.") + f"{tm.microsecond // 1000:03d}"
+    name = f"lat_dev{dev}_ch{chn}_{ts}.jpg"
+    path = os.path.join(save_dir, name)
+    try:
+        img = frame.copy()
+        kind = "硬解" if dec.used_hw() else "软解"
+        _overlay_text(img, [
+            f"recv(本机) {hhmmss}  dev{dev} ch{chn} {kind}",
+            f"frame#{idx}",
+        ])
+        cv2.imwrite(path, img)
+    except Exception as exc:
+        print(f"  [保存失败] {path}: {exc}", file=sys.stderr)
+        return None
+    return path
+
+
+def main_watch(args):
+    """拉 1 路连续解码，按 --save-interval 定时把最新帧存为 JPEG（叠加本机接收时刻），
+    与画面可见时钟/OSD 对比即可目测端到端实际延迟。Ctrl-C 结束。"""
+    if not args.url:
+        sys.exit("--watch 需要 --url 指定单路 RTSP")
+    save_dir = args.save_dir
+    if save_dir:
+        os.makedirs(save_dir, exist_ok=True)
+    dev, chn = args.device_id, args.channel_id
+    t0 = time.time()
+    dec = _make_dec(args.url, dev, chn)
+    hw = dec.used_hw()
+    print(f"[watch] dev{dev} ch{chn} 解码器={dec.decoder_name()}"
+          f"({'硬解' if hw else '软解'})"
+          f"  存帧目录={save_dir or '(未保存)'} 间隔={args.save_interval}s"
+          f"  时长={args.duration if args.duration > 0 else '不限'}(Ctrl-C 结束)")
+    nframes = 0
+    win_frames = 0
+    win_t0 = time.time()
+    last_save = 0.0
+    saved = 0
+    try:
+        while True:
+            if args.duration > 0 and time.time() - t0 >= args.duration:
+                break
+            f = dec.decode_frame()
+            if f is None or getattr(f, "size", 0) == 0:
+                time.sleep(0.01)
+                continue
+            nframes += 1
+            win_frames += 1
+            now = time.time()
+            if save_dir and now - last_save >= args.save_interval:
+                last_save = now
+                path = _save_latency_frame(dec, f, dev, chn, nframes, save_dir)
+                if path:
+                    saved += 1
+                    print(f"[watch] 已存 {os.path.basename(path)}  接收时刻已叠在图内，"
+                          f"对比画面时钟即延迟")
+            if now - win_t0 >= 5.0:
+                print(f"[watch] dev{dev} 已解 {nframes} 帧，"
+                      f"近5s ~{win_frames / (now - win_t0):.1f} fps")
+                win_frames = 0
+                win_t0 = now
+    except KeyboardInterrupt:
+        print("\n[watch] 收到 Ctrl-C")
+    finally:
+        try:
+            dec.release()
+        except Exception:
+            pass
+    print(f"[watch] 结束：共解 {nframes} 帧，保存 {saved} 张，"
+          f"用时 {time.time() - t0:.1f}s")
+
+
 def main():
     ap = argparse.ArgumentParser(description="并发硬解通道上限探针")
     ap.add_argument("--url", default=None,
@@ -267,6 +370,16 @@ def main():
     ap.add_argument("--rounds", type=int, default=10, help="阶梯模式最多轮数（默认 10，单 device 最大容量≈rounds*batch）")
     ap.add_argument("--batch-gap", type=float, default=4.0,
                     help="阶梯模式轮间间隔秒（默认 4，留足建链/硬解回退重试时间）")
+    ap.add_argument("--watch", action="store_true",
+                    help="连续解码单路(需 --url)并定时存帧，用于目测实际延迟")
+    ap.add_argument("--channel-id", type=int, default=0,
+                    help="--watch 单路的 vdec channel_id（默认 0）")
+    ap.add_argument("--save-dir", default=None,
+                    help="--watch 时 JPEG 保存目录（默认不保存）")
+    ap.add_argument("--save-interval", type=float, default=1.0,
+                    help="--watch 时每隔多少秒存一帧（默认 1）")
+    ap.add_argument("--duration", type=float, default=0.0,
+                    help="--watch 运行秒数（0=直到 Ctrl-C）")
     args = ap.parse_args()
 
     if not args.url and not args.indexes and not args.index_file:
@@ -277,6 +390,10 @@ def main():
                if args.devices else [args.device_id])
     if not devices:
         ap.error("--devices 为空")
+
+    if args.watch:
+        main_watch(args)
+        return
 
     if args.ladder:
         main_ladder(args, devices)
