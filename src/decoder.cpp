@@ -191,11 +191,6 @@ int VideoDecoder::open_stream() {
         return -1;
     }
     i->flags |= AVFMT_FLAG_NOBUFFER;   // 低延迟：减少解复用器内部缓冲
-    if (avformat_find_stream_info(i, nullptr) < 0) {
-        fprintf(stderr, "%s获取流信息失败\n", prefix_.c_str());
-        avformat_close_input(&i);
-        return -1;
-    }
     for (unsigned k = 0; k < i->nb_streams; k++) {
         if (i->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
             vidx = (int)k;
@@ -206,6 +201,19 @@ int VideoDecoder::open_stream() {
         fprintf(stderr, "%s未找到视频流\n", prefix_.c_str());
         avformat_close_input(&i);
         return -1;
+    }
+    // RTSP：SDP/fmtp 已带参数集与宽高（H264 sprop-parameter-sets、
+    // HEVC sprop-vps/sps/pps），不需要 avformat_find_stream_info 的“软解探测”：
+    // 该探测会用默认软解 h264/hevc 去解码开头若干包来推断流信息，而海康 openUrl
+    // 起始包参数集不全/非关键帧开头，会刷屏 “PPS id out of range / cabac decode /
+    // error while decoding MB” 等软解错误并白耗 CPU。直接用 codecpar 开解码器。
+    // 本地文件/其它输入仍需探测（时长/帧率/码率等，不存在上述软解探测问题）。
+    if (!is_rtsp_) {
+        if (avformat_find_stream_info(i, nullptr) < 0) {
+            fprintf(stderr, "%s获取流信息失败\n", prefix_.c_str());
+            avformat_close_input(&i);
+            return -1;
+        }
     }
 
     ifmt_ = i;
