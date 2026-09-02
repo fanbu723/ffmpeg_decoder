@@ -32,8 +32,11 @@ except ImportError:
     import py_ascend_decoder as pyv
 
 
-def open_one(url, device_id, idx):
-    """并发单路：构造解码器并取 1 帧，返回 (idx, device, hw/sw/err, decoder_name, frames, errmsg)。"""
+def open_one(url, device_id, idx, stagger_ms=0):
+    """并发单路：构造解码器并取 1 帧，返回 (idx, device, hw/sw/err, decoder_name, frames, errmsg)。
+    stagger_ms>0 时按 idx 错峰启动（避免同一瞬间全部冲击 DVPP 通道创建）。"""
+    if stagger_ms > 0:
+        time.sleep(idx * stagger_ms / 1000.0)
     t0 = time.time()
     try:
         dec = pyv.RtspDecoder(url, 0, 50, 0, 0, device_id)
@@ -69,6 +72,8 @@ def main():
     ap.add_argument("--device-id", type=int, default=0, help="昇腾设备号（默认 0）")
     ap.add_argument("--devices", default=None,
                     help="逗号分隔的昇腾设备号，多核心时把路数均分，如 0,1（默认用 --device-id）")
+    ap.add_argument("--stagger-ms", type=int, default=0,
+                    help="错峰启动间隔(毫秒/路，默认 0=同时全开)。瞬时并发竞争时加大到 80~150 可显著提升硬解命中")
     args = ap.parse_args()
 
     if not args.url and not args.indexes and not args.index_file:
@@ -107,7 +112,8 @@ def main():
             u = api.get_cameras_preview_url(label)
         return label, u, dev
 
-    print(f"并发 {len(providers)} 路，device 列表={devices}，模块: {pyv.__file__}")
+    print(f"并发 {len(providers)} 路，device 列表={devices}，"
+          f"错峰={args.stagger_ms}ms/路，模块: {pyv.__file__}")
 
     started = time.time()
     results = []
@@ -115,7 +121,7 @@ def main():
         futs = []
         for idx, item in enumerate(providers):
             _, u, dev = _get_url(item)
-            futs.append(ex.submit(open_one, u, dev, idx))
+            futs.append(ex.submit(open_one, u, dev, idx, args.stagger_ms))
         for f in as_completed(futs):
             results.append(f.result())
     results.sort(key=lambda r: r[0])
