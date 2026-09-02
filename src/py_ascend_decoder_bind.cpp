@@ -244,11 +244,6 @@ std::string RtspDecoder::decoder_name() {
     return decoder_ ? std::string(decoder_->decoder_name()) : std::string("none");
 }
 
-unsigned long long RtspDecoder::dropped_pkts() {
-    std::lock_guard<std::mutex> lk(mtx_);
-    return decoder_ ? decoder_->dropped_pkts() : 0ull;
-}
-
 PYBIND11_MODULE(py_ascend_decoder, m) {
     m.doc() = "昇腾硬解码 py_ascend_decoder 实现（pybind11），替代旧 py_videodec，"
               "修复海康 openUrl 单轨 PLAY 500（不限制 allowed_media_types）";
@@ -289,7 +284,5 @@ PYBIND11_MODULE(py_ascend_decoder, m) {
         .def("used_hw", &RtspDecoder::used_hw,
              "当前是否昇腾硬解（h264_ascend/h265_ascend）")
         .def("decoder_name", &RtspDecoder::decoder_name,
-             "当前解码器名（如 h265_ascend / hevc）")
-        .def("dropped_pkts", &RtspDecoder::dropped_pkts,
-             "ip/i 包级过滤丢弃的 B/非关键帧包数（>0 说明过滤已生效）");
+             "当前解码器名（如 h265_ascend / hevc）");
 }

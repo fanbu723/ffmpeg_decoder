@@ -445,18 +445,13 @@ def main_watch_all(args, devices):
                     path = _save_latency_frame(dec, f, dev, chn, nframes, save_dir)
                     if path:
                         saved += 1
-            dropped = 0
-            try:
-                dropped = dec.dropped_pkts()
-            except Exception:
-                pass
             try:
                 dec.release()
             except Exception:
                 pass
-            return label, hw, name, nframes, saved, dropped, None
+            return label, hw, name, nframes, saved, None
         except Exception as exc:
-            return label, False, "", 0, 0, 0, str(exc)[:120]
+            return label, False, "", 0, 0, str(exc)[:120]
 
     started = time.time()
     results = []
@@ -467,15 +462,12 @@ def main_watch_all(args, devices):
     results.sort()
     print("-" * 72)
     nhw = 0
-    ndrop = 0
-    for label, hw, name, nframes, saved, dropped, err in results:
+    for label, hw, name, nframes, saved, err in results:
         if hw:
             nhw += 1
-        ndrop += dropped
-        print(f"  {label}: {'硬解' if hw else '软解'} {name:<10} 帧={nframes} "
-              f"丢B={dropped} 存图={saved}"
+        print(f"  {label}: {'硬解' if hw else '软解'} {name:<10} 帧={nframes} 存图={saved}"
               + (f"  异常:{err}" if err else ""))
-    print(f"[watch-all] 完成：共 {len(results)} 路，硬解 {nhw} 路，总丢B={ndrop}，"
+    print(f"[watch-all] 完成：共 {len(results)} 路，硬解 {nhw} 路，"
           f"全程 {time.time() - started:.1f}s，图片在 {save_dir or '(未保存)'}")
 
 
