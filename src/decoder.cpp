@@ -202,13 +202,19 @@ int VideoDecoder::open_stream() {
         avformat_close_input(&i);
         return -1;
     }
-    // RTSP：SDP/fmtp 已带参数集与宽高（H264 sprop-parameter-sets、
-    // HEVC sprop-vps/sps/pps），不需要 avformat_find_stream_info 的“软解探测”：
-    // 该探测会用默认软解 h264/hevc 去解码开头若干包来推断流信息，而海康 openUrl
-    // 起始包参数集不全/非关键帧开头，会刷屏 “PPS id out of range / cabac decode /
-    // error while decoding MB” 等软解错误并白耗 CPU。直接用 codecpar 开解码器。
-    // 本地文件/其它输入仍需探测（时长/帧率/码率等，不存在上述软解探测问题）。
-    if (!is_rtsp_) {
+    // 是否需要流信息探测：本地文件/其它输入必须（时长/帧率/码率等）。
+    // RTSP 的 SDP/fmtp 若已带宽高（sprop-parameter-sets / sprop-vps/sps/pps 被
+    // 解析进 codecpar），可直接按 codecpar 打开解码器、无需 find_stream_info 的
+    // “软解探测”（该探测用软解解码开头若干包，海康起始包非关键帧会刷屏 PPS/
+    // cabac 报错）；但海康 openUrl 的 SDP 常【不带分辨率】（codecpar 宽高为 0），
+    // 此时必须探测以拿到首帧 SPS 的宽高，否则 h264_ascend/h265_ascend 会因
+    // 分辨率 0x0（Invalid argument）打不开而误回退软解。
+    bool need_probe = !is_rtsp_;
+    if (!need_probe) {
+        const AVCodecParameters* p = i->streams[vidx]->codecpar;
+        if (p->width <= 0 || p->height <= 0) need_probe = true;
+    }
+    if (need_probe) {
         if (avformat_find_stream_info(i, nullptr) < 0) {
             fprintf(stderr, "%s获取流信息失败\n", prefix_.c_str());
             avformat_close_input(&i);
