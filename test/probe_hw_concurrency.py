@@ -125,16 +125,18 @@ def measure_fps(dec, seconds=2.0):
     return round(n / seconds, 1)
 
 
-def _make_dec(url, device_id, chn):
+def _make_dec(url, device_id, chn, target_fps=0.0):
     """构造 RtspDecoder。chn>=0 时尝试显式指定 vdec channel_id（需新版 .so）；
-    旧 .so 无该参数则回退不指定（TypeError），并提示部署新版。"""
+    target_fps>0 时后台转 BGR/送槽按该帧率限速（新版 .so，用于验证延迟不爬升）。
+    旧 .so 无这些参数则回退（TypeError），并提示部署新版。"""
     if chn >= 0:
         try:
-            return pyv.RtspDecoder(url, 0, 50, 0, 0, device_id, channel_id=chn)
+            return pyv.RtspDecoder(url, 0, 50, target_fps, 0, device_id,
+                                   channel_id=chn)
         except TypeError:
             print("  [提示] 当前 py_ascend_decoder.so 不支持 channel_id 参数，"
                   "请部署新版 .so 后重测", file=sys.stderr)
-    return pyv.RtspDecoder(url, 0, 50, 0, 0, device_id)
+    return pyv.RtspDecoder(url, 0, 50, target_fps, 0, device_id)
 
 
 def ladder_open_one(url, device_id, chn):
@@ -319,7 +321,7 @@ def main_watch(args):
     dev, chn = args.device_id, args.channel_id
     t0 = time.time()
     print(f"[watch] 拉取: {watch_url}")
-    dec = _make_dec(watch_url, dev, chn)
+    dec = _make_dec(watch_url, dev, chn, args.worker_fps)
     hw = dec.used_hw()
     print(f"[watch] dev{dev} ch{chn} 解码器={dec.decoder_name()}"
           f"({'硬解' if hw else '软解'})"
@@ -407,7 +409,7 @@ def main_watch_all(args, devices):
         label = f"dev{dev}_ch{chn}"
         t0 = time.time()
         try:
-            dec = _make_dec(url, dev, chn)
+            dec = _make_dec(url, dev, chn, args.worker_fps)
             hw = dec.used_hw()
             name = dec.decoder_name()
             print(f"[watch-all] {label} 解码器={name} ({'硬解' if hw else '软解'}) {url}")
@@ -482,6 +484,9 @@ def main():
                     help="--index-file/--indexes 用于 --watch 时取第几路（0基，默认 0）")
     ap.add_argument("--watch-all", action="store_true",
                     help="打开全部路(需 --index-file/--indexes)并各自定时存帧，用于同时目测各路延迟")
+    ap.add_argument("--worker-fps", type=float, default=0.0,
+                    help="后台转 BGR/送槽限速 fps（watch/watch-all；0=不限速全速）。"
+                         "设如 5 可验证延迟不再爬升（需新版 .so）")
     ap.add_argument("--save-dir", default=None,
                     help="--watch 时 JPEG 保存目录（默认不保存）")
     ap.add_argument("--save-interval", type=float, default=1.0,
