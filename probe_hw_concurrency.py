@@ -12,11 +12,21 @@
   # 方式 B：现申请不同摄像头 indexCode（更接近真实，需业务 modules）
   python3 probe_hw_concurrency.py --indexes 0001,0002,... --streams 16 --device-id 1
 
+  # 方式 C（推荐，最贴近生产 24h 常驻）：阶梯保持测试 -- 开一条保一条（不释放），
+  # 每轮每 device 加 --batch 路，直到某 device 不再新增硬解即为其稳态常驻 VDEC 上限。
+  python3 probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
+      --ladder --batch 4 --rounds 10 --batch-gap 4
+
 说明：
-  - 每路并发：申请 URL -> 构造 RtspDecoder -> 等 1 帧 -> 记录 used_hw/decoder_name -> 释放
+  - 方式 A/B：每路并发：申请 URL -> 构造 RtspDecoder -> 等 1 帧 -> 记录 used_hw/decoder_name -> 释放
+    （测的是"创建吞吐"，会受瞬时竞争/建拆抖动影响）
   - Auto 下硬解失败会回退软解（used_hw=False 且 decoder_name=hevc/h264），
     所以 "hw 路数" 的拐点即该 device 能同时硬解的上限
-  - 建议 N 从小到大（4/8/16/24/32）逐次跑，观察 hw 数不再增长即为上限
+  - 方式 C：硬解实例全程保持打开、持续解码（不释放），逐批加到某 device 不再增加硬解
+    —— 即该 device 的"稳态常驻"通道上限，也是生产 24h 常驻解码真正会撞到的墙
+  - 现场实测参考（310P3，双 device 0/1，40 路取 1 帧即释放）：
+    0ms 错峰 17/40(dev0=7,dev1=10) -> 100ms 19/40(8/11) -> 200ms 22/40(11/11)
+    错峰能提升（瞬时竞争存在），但都停在 ~11/device；需用方式 C 拍"常驻上限"定论
 """
 import argparse
 import os
@@ -60,6 +70,134 @@ def load_indexes(path):
         return [ln.strip() for ln in f if ln.strip()]
 
 
+def resolve_urls(args, needed=None):
+    """取扁平 url 列表：--url 时循环；indexCode 模式逐个现申请（可截断到 needed 条）。"""
+    urls = []
+    if args.url:
+        urls = [args.url]
+    else:
+        try:
+            from modules.utils.hik_rtsp import hik_api_init
+        except ImportError:
+            sys.exit("需在业务目录运行以 import modules.utils.hik_rtsp，或用 --url")
+        api = hik_api_init()
+        if args.indexes:
+            codes = [x.strip() for x in args.indexes.split(",") if x.strip()]
+        else:
+            codes = load_indexes(args.index_file)
+        if needed:
+            codes = codes[:needed]
+        for c in codes:
+            u = api.get_cameras_preview_url(c)
+            if u:
+                urls.append(u)
+    if not urls:
+        sys.exit("未取到任何可用 url")
+    return urls
+
+
+def ladder_open_one(url, device_id):
+    """开一路并保持：等能出一帧即返回 (device, kind, name, cost, dec|None, err)。
+    硬解实例由调用方持有（不 release），模拟生产常驻解码。"""
+    t0 = time.time()
+    dec = None
+    try:
+        dec = pyv.RtspDecoder(url, 0, 50, 0, 0, device_id)
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            f = dec.decode_frame()
+            if f is not None and getattr(f, "size", 0):
+                break
+        kind = "hw" if dec.used_hw() else "sw"
+        name = dec.decoder_name()
+        return device_id, kind, name, round(time.time() - t0, 2), dec, None
+    except Exception as exc:
+        if dec is not None:
+            try:
+                dec.release()
+            except Exception:
+                pass
+        return device_id, "err", "", round(time.time() - t0, 2), None, str(exc)[:120]
+
+
+def main_ladder(args, devices):
+    """阶梯保持测试：每轮每 device 新增 --batch 路并全程 HOLD（不释放），
+    直到某 device 连续 2 轮无新增硬解 -> 其稳态常驻 VDEC 上限（生产 24h 常驻撞的墙）。"""
+    batch, rounds, gap = args.batch, args.rounds, args.batch_gap
+    need_total = rounds * batch * len(devices)
+    pool = resolve_urls(args, needed=need_total)
+    if len(pool) < need_total:
+        print(f"注意：url 池仅 {len(pool)} 条 < 需 {need_total} 条，将循环复用"
+              f"（同 URL 并发 N 路也能各占一个 vdec channel）")
+    queues = {d: [] for d in devices}
+    src = 0
+    for i in range(need_total):
+        queues[devices[i % len(devices)]].append(pool[src % len(pool)])
+        src += 1
+
+    counts = {d: {"hw": 0, "sw": 0, "err": 0} for d in devices}
+    held = []  # 保持打开的硬解实例
+    print(f"阶梯保持测试：每 device 每轮新增 {batch} 路，批次间隔 {gap}s，最多 {rounds} 轮。\n"
+          f"硬解实例将全程保持打开并持续解码（不释放），用于测稳态常驻上限。")
+    t0 = time.time()
+    zero_rounds = {d: 0 for d in devices}  # 连续无新增硬解的轮数
+    for rnd in range(1, rounds + 1):
+        new_hw = {d: 0 for d in devices}
+        batch_res = []
+        with ThreadPoolExecutor(max_workers=max(batch * len(devices), 1)) as ex:
+            futs = []
+            for d in devices:
+                for _ in range(batch):
+                    if queues[d]:
+                        futs.append(ex.submit(ladder_open_one, queues[d].pop(0), d))
+            for f in as_completed(futs):
+                batch_res.append(f.result())
+        for dev, kind, name, cost, dec, err in batch_res:
+            if kind == "hw":
+                counts[dev]["hw"] += 1
+                new_hw[dev] += 1
+                held.append(dec)          # HOLD：不释放
+            elif kind == "sw":
+                counts[dev]["sw"] += 1
+                if dec is not None:       # 软解不占 vdec 通道，释放省 CPU
+                    try:
+                        dec.release()
+                    except Exception:
+                        pass
+            else:
+                counts[dev]["err"] += 1
+                if err:
+                    print(f"  [dev{dev}] 异常: {err}")
+        parts = "  ".join(
+            f"dev{d}: 保持硬解 {counts[d]['hw']} (本轮+{new_hw[d]}) | "
+            f"软解 {counts[d]['sw']} | 失败 {counts[d]['err']}"
+            for d in devices)
+        print(f"[第 {rnd:>2} 轮 保持中 hw 实例={len(held)}] {parts}")
+        for d in devices:
+            zero_rounds[d] = zero_rounds[d] + 1 if new_hw[d] == 0 else 0
+        # 提前结束：所有 device 累计已有硬解 且 连续 2 轮无新增
+        if all(zero_rounds[d] >= 2 and counts[d]["hw"] > 0 for d in devices):
+            print("所有 device 已连续 2 轮无新增硬解，视为达常驻上限，提前结束。")
+            break
+        if rnd < rounds:
+            time.sleep(gap)
+    print("-" * 72)
+    for d in devices:
+        print(f"device {d}: 稳态常驻硬解 = {counts[d]['hw']} 路（全程保持打开）| "
+              f"软解 {counts[d]['sw']} | 失败 {counts[d]['err']}")
+    nhw = sum(counts[d]["hw"] for d in devices)
+    print(f"合计常驻硬解 {nhw} 路 | 用时 {time.time() - t0:.1f}s")
+    print(f"结论：这是\"开一条保一条、不释放\"的常驻上限（≈生产 24h 常驻解码）。\n"
+          f"若软解路数多，即已到该 device VDEC 通道/带宽上限——需更高规格卡、加卡或减少路数。")
+    print("释放保持中的硬解实例 ...")
+    for dec in held:
+        try:
+            dec.release()
+        except Exception:
+            pass
+    print("完成。")
+
+
 def main():
     ap = argparse.ArgumentParser(description="并发硬解通道上限探针")
     ap.add_argument("--url", default=None,
@@ -74,6 +212,12 @@ def main():
                     help="逗号分隔的昇腾设备号，多核心时把路数均分，如 0,1（默认用 --device-id）")
     ap.add_argument("--stagger-ms", type=int, default=0,
                     help="错峰启动间隔(毫秒/路，默认 0=同时全开)。瞬时并发竞争时加大到 80~150 可显著提升硬解命中")
+    ap.add_argument("--ladder", action="store_true",
+                    help="阶梯保持模式：开一条保一条（不释放）逐批加到上限，测稳态常驻硬解容量（最贴近生产 24h 常驻）")
+    ap.add_argument("--batch", type=int, default=4, help="阶梯模式每轮每 device 新增路数（默认 4）")
+    ap.add_argument("--rounds", type=int, default=10, help="阶梯模式最多轮数（默认 10，单 device 最大容量≈rounds*batch）")
+    ap.add_argument("--batch-gap", type=float, default=4.0,
+                    help="阶梯模式轮间间隔秒（默认 4，留足建链/硬解回退重试时间）")
     args = ap.parse_args()
 
     if not args.url and not args.indexes and not args.index_file:
@@ -84,6 +228,10 @@ def main():
                if args.devices else [args.device_id])
     if not devices:
         ap.error("--devices 为空")
+
+    if args.ladder:
+        main_ladder(args, devices)
+        return
 
     # 取待测流并均分：providers = (label, url_or_None, device_id)
     # url_or_None 为 None 表示 indexCode，线程内现申请
