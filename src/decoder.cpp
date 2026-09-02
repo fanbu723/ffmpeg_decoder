@@ -116,24 +116,39 @@ int VideoDecoder::open_decoder() {
 
     // 尝试硬解（auto/hw 且存在 hw 解码器）
     if (!force_sw && hw) {
-        AVCodecContext* dc = avcodec_alloc_context3(hw);
-        avcodec_parameters_to_context(dc, par);
-        // LOW_DELAY 必须在 avcodec_open2 之前设置才会生效（解码器初始化时读取）
-        dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
-        AVDictionary* copts = nullptr;
-        av_dict_set(&copts, "device_id", std::to_string(device_id_).c_str(), 0);
-        int ret = avcodec_open2(dc, hw, &copts);
-        av_dict_free(&copts);
-        if (ret == 0) {
-            if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_NV12;
-            used_hw_ = true;
-            dec_ctx_ = dc;
-            return 0;
+        // 高并发几十路同时初始化时，DVPP/VDEC 通道可能瞬时不足
+        // （HiMpi create vdec channel failed），先带退避重试几次尽量保持硬解，
+        // 多次仍失败才回退软解（auto）或退出（hw）。
+        const int max_try = 4;                 // 1 次初始 + 3 次重试
+        int ret = -1;
+        for (int attempt = 0; attempt < max_try; ++attempt) {
+            AVCodecContext* dc = avcodec_alloc_context3(hw);
+            avcodec_parameters_to_context(dc, par);
+            // LOW_DELAY 必须在 avcodec_open2 之前设置才会生效（解码器初始化时读取）
+            dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
+            AVDictionary* copts = nullptr;
+            av_dict_set(&copts, "device_id", std::to_string(device_id_).c_str(), 0);
+            ret = avcodec_open2(dc, hw, &copts);
+            av_dict_free(&copts);
+            if (ret == 0) {
+                if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_NV12;
+                used_hw_ = true;
+                dec_ctx_ = dc;
+                return 0;
+            }
+            avcodec_free_context(&dc);
+            if (attempt < max_try - 1) {
+                const int64_t delay_us = 250000LL << attempt;   // 250/500/1000ms
+                fprintf(stderr,
+                        "%s昇腾硬解打开失败(%s)，%dms 后重试(%d/%d)...\n",
+                        prefix_.c_str(), av_err(ret).c_str(),
+                        (int)(delay_us / 1000), attempt + 1, max_try);
+                av_usleep(delay_us);
+            }
         }
-        fprintf(stderr, "%s昇腾硬解打开失败(%s)，%s\n",
-                prefix_.c_str(), av_err(ret).c_str(),
+        fprintf(stderr, "%s昇腾硬解打开失败(%s)，重试%d次仍失败，%s\n",
+                prefix_.c_str(), av_err(ret).c_str(), max_try - 1,
                 force_hw ? "退出" : "回退软解");
-        avcodec_free_context(&dc);
         if (force_hw) return -1;
     } else if (force_hw) {
         fprintf(stderr, "%s强制硬解但未找到 h264_ascend/h265_ascend\n",
