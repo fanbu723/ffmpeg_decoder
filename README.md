@@ -152,7 +152,7 @@ dec = py_ascend_decoder.RtspDecoder(
     "rtsp://ip:8554/live",              # url
     decoder_type=0, timeout_reconnect=50, target_fps=1.0,
     only_key_frame=0, device_id=0, output_width=0, output_height=0)
-frame = dec.decode_frame()   # numpy uint8 BGR (H,W,3)，空帧返回 None
+frame = dec.decode_frame()   # 返回“最新帧”BGR numpy (H,W,3)；空帧返回 None
 dec.release()
 ```
 
@@ -185,7 +185,7 @@ import py_ascend_decoder
 decoder = py_ascend_decoder.RtspDecoder(
     url, decoder_type=0, timeout_reconnect=50, target_fps=1.0,
     only_key_frame=0, device_id=0, output_width=0, output_height=0)
-frame = decoder.decode_frame()   # numpy uint8 BGR (H,W,3)，空帧返回 None
+frame = decoder.decode_frame()   # 返回“最新帧”BGR numpy (H,W,3)；空帧返回 None
 decoder.release()
 ```
 
@@ -242,9 +242,16 @@ python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
 
 ### 多路（~60 路）与断流重连
 
-- `decode_frame()` 内部自动重连：断流后带退避（1s 起、封顶 5s）重连，重连预算由
-  `timeout_reconnect` 推导（如 50 → 5 次）；预算耗尽后抛 `RuntimeError`，交由上层
-  `decoder.py` 指数退避整体重建解码器。
+- **后台解码线程 + 最新帧槽**：每个 `RtspDecoder` 自带一个后台线程，全速
+  `read_frame` + 转 BGR，把**最新帧**写入内部槽；`decode_frame()` 返回槽中最新帧
+  （等帧时释放 GIL，60 路互不饿死）。后台全速消费使 RTSP socket 不积压，因此
+  **低频取帧（如每 0.5s 一帧）拿到的也是实时画面**，不会因“每次只读积压旧帧”
+  而滞后 10s+（修复前 mediamtx 会持续报 `reader is too slow`）。
+  注意：`decode_frame()` 返回“最新帧”，低频调用会天然去重；若需逐帧处理请提高
+  调用频率或按该语义调整上层逻辑。
+- **断流重连**在后台线程完成：断流后带退避（1s 起、封顶 5s）重连，重连预算由
+  `timeout_reconnect` 推导（如 50 → 5 次）；预算耗尽后置 fatal，`decode_frame`
+  抛 `RuntimeError`，交由上层 `decoder.py` 指数退避整体重建解码器。
 - 已修复的健壮性问题：
   - `avcodec_receive_frame` 得到的帧 `av_frame_unref` 释放引用（否则长跑内存泄漏）；
   - 重连耗尽后 `ifmt_` 为空的空指针崩溃（改为走重连/抛异常）；
@@ -330,6 +337,7 @@ ascend_decoder/
 │   └── py_ascend_decoder_bind.cpp # pybind11 模块实现 + 模块注册
 ├── CMakeLists.txt                # CMake 构建配置（含 libascend_decoder.so 共享库）
 ├── build.sh                      # 一键构建脚本（cli / lib / py / all）
+├── repro_py_videodec_ascend.py   # 现场复现脚本：现申请/直连 RTSP，验证出帧与 PLAY 500
 ├── build/                        # 构建目录（不纳入版本管理）
 │   ├── cpp/                      #   cli / lib 的 CMake 构建树
 │   ├── py/                       #   py 模块的 CMake 构建树
