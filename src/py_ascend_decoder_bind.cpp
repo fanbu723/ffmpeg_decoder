@@ -14,6 +14,7 @@
 #include "py_ascend_decoder_bind.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,14 @@ RtspDecoder::RtspDecoder(const std::string& url,
     channel_id_ = channel_id;
     output_width_ = std::max(0, output_width);
     output_height_ = std::max(0, output_height);
+    // 后台转换限速：默认随 target_fps（生产 decoderFps≈1，只需低频帧，避免 46 路
+    // 全速 1080p 转 BGR 打满 CPU 导致延迟随时间爬升）；target_fps=0 时可用环境变量
+    // PY_VIDEODEC_WORKER_FPS 手动限速（供探针/验证用）。注意：read_frame 仍全速排空
+    // socket，只是“转 BGR/送槽”按该帧率做——最新帧槽始终接近实时且不积压。
+    double env_wfps = 0.0;
+    if (const char* wf = getenv("PY_VIDEODEC_WORKER_FPS")) env_wfps = atof(wf);
+    worker_max_fps_ = (target_fps_ > 0.0) ? target_fps_
+                     : (env_wfps > 0.0 ? env_wfps : 0.0);
     const char* choice = getenv("PY_VIDEODEC_DECODER");
     decoder_choice_ = choice ? std::string(choice) : "auto";
     const char* verb = getenv("PY_VIDEODEC_VERBOSE");
@@ -121,6 +130,9 @@ void RtspDecoder::release() {
 void RtspDecoder::worker_loop() {
     const uint8_t* data = nullptr;
     int w = 0, h = 0;
+    // 转 BGR/送槽限速间隔（worker_max_fps_>0 时生效；<=0 则每帧都转=旧行为）
+    const double min_interval = (worker_max_fps_ > 0.0) ? (1.0 / worker_max_fps_) : 0.0;
+    auto last_convert_at = std::chrono::steady_clock::now();
     for (;;) {
         {   // 检查是否被要求退出（不持锁调用解码器）
             std::lock_guard<std::mutex> lk(mtx_);
@@ -142,10 +154,23 @@ void RtspDecoder::worker_loop() {
         const int r = decoder_->read_frame();   // 全速消费，socket 不积压
         if (r != 1) continue;                   // 断流：下轮重连
         const AVFrame* f = decoder_->frame();
-        const bool use = !only_key_frame_ || f->key_frame;
-        if (use && decoder_->convert(f, AV_PIX_FMT_BGR24,
-                                     output_width_, output_height_,
-                                     &data, nullptr, &w, &h)) {
+        bool should = (!only_key_frame_ || f->key_frame);
+        // 限速：只按需转码/送槽，避免多路全速 1080p 转 BGR 打满 CPU 使
+        // “最新帧”落后实时越来越远（延迟爬升）。decode_frame 取到的始终是
+        // 最近一次转好的帧，落后有界（≤1/worker_max_fps_）。
+        if (should && worker_max_fps_ > 0.0) {
+            const auto now = std::chrono::steady_clock::now();
+            const double since =
+                std::chrono::duration<double>(now - last_convert_at).count();
+            if (since < min_interval) {
+                should = false;
+            } else {
+                last_convert_at = now;
+            }
+        }
+        if (should && decoder_->convert(f, AV_PIX_FMT_BGR24,
+                                        output_width_, output_height_,
+                                        &data, nullptr, &w, &h)) {
             std::lock_guard<std::mutex> lk(mtx_);
             latest_bgr_.assign(data, data + (size_t)w * (size_t)h * 3u);
             latest_w_ = w;

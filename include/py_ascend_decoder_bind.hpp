@@ -58,6 +58,7 @@ private:
     int decoder_type_ = 0;
     int timeout_reconnect_ = 50;
     double target_fps_ = 0.0;
+    double worker_max_fps_ = 0.0;  // 后台转 BGR/送槽限速（0=不限速）；随 target_fps 或 PY_VIDEODEC_WORKER_FPS
     bool only_key_frame_ = false;
     int device_id_ = 0;
     int channel_id_ = -1;
