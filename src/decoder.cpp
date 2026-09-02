@@ -258,6 +258,8 @@ bool VideoDecoder::convert(const AVFrame* src, AVPixelFormat fmt,
                            const uint8_t** data, int* linesize,
                            int* out_w, int* out_h) {
     if (!src) return false;
+    // 丢帧/乱序/重连切换等场景下个别帧格式可能异常，先校验避免 swscale 断言崩溃
+    if (!av_pix_fmt_desc_get((AVPixelFormat)src->format)) return false;
     const int src_w = src->width, src_h = src->height;
     int dst_w = req_w > 0 ? req_w : (src_w & ~1);
     int dst_h = req_h > 0 ? req_h : (src_h & ~1);

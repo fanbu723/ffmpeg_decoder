@@ -14,9 +14,13 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/numpy.h>
 
+#include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace py = pybind11;
 
@@ -38,10 +42,13 @@ public:
     RtspDecoder& operator=(const RtspDecoder&) = delete;
 
     void release();
-    // 解码下一帧，返回 BGR uint8 numpy (H, W, 3)；无帧/EOF 返回 None。
+    // 返回“最新一帧”（后台线程持续全速解码消费，socket 不积压），
+    // BGR uint8 numpy (H, W, 3)；已 release 或首帧前返回 None；重连耗尽抛 RuntimeError。
     py::object decode_frame();
 
 private:
+    void worker_loop();   // 后台消费线程：read_frame → convert → 更新最新帧槽
+
     std::string url_;
     int decoder_type_ = 0;
     int timeout_reconnect_ = 50;
@@ -54,7 +61,17 @@ private:
     bool verbose_ = false;                 // PY_VIDEODEC_VERBOSE=1 打印解码器信息
     bool released_ = false;
     int max_reconnect_ = 3;         // 单次断流最大重连次数
-    int64_t last_frame_time_us_ = 0;
-    std::mutex mtx_;                // 保护 decode_frame/release 与状态，防并发释放崩溃
-    std::unique_ptr<VideoDecoder> decoder_;   // 共享解码核心
+    std::mutex mtx_;                // 保护槽/状态与并发释放
+    std::unique_ptr<VideoDecoder> decoder_;   // 共享解码核心（仅 worker 线程访问）
+
+    // ---- 后台解码线程与最新帧槽 ----
+    std::thread worker_;
+    std::condition_variable cv_;
+    bool running_ = false;          // worker 运行标志（mtx_ 保护）
+    bool fatal_ = false;            // worker 重连耗尽（mtx_ 保护）
+    std::string fatal_reason_;
+    uint64_t latest_seq_ = 0;       // 槽更新序号
+    uint64_t last_returned_seq_ = 0;// 上次 decode_frame 返回序号
+    std::vector<uint8_t> latest_bgr_;
+    int latest_w_ = 0, latest_h_ = 0;
 };

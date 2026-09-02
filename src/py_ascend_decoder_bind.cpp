@@ -85,6 +85,15 @@ RtspDecoder::RtspDecoder(const std::string& url,
                 output_height_ > 0 ? output_height_
                                    : decoder_->src_height() & ~1);
     }
+
+    // 启动后台解码线程：全速 read_frame/convert 并把最新帧放进“最新帧槽”，
+    // 使低频取帧（decode_frame）也能拿到实时最新帧（socket 不积压、画面不滞后）。
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        running_ = true;
+        fatal_ = false;
+    }
+    worker_ = std::thread(&RtspDecoder::worker_loop, this);
 }
 
 RtspDecoder::~RtspDecoder() {
@@ -92,69 +101,105 @@ RtspDecoder::~RtspDecoder() {
 }
 
 void RtspDecoder::release() {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (released_) return;
-    released_ = true;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (released_) return;
+        released_ = true;
+        running_ = false;
+        fatal_ = false;
+    }
+    cv_.notify_all();
+    // 等后台线程退出后再 close，避免与 worker 并发释放解码器。
+    // 流正常时 worker 阻塞的读最多一个帧间隔即返回；断流时最多 socket 超时(5s)。
+    if (worker_.joinable()) worker_.join();
     decoder_->close();
 }
 
-py::object RtspDecoder::decode_frame() {
-    std::lock_guard<std::mutex> lk(mtx_);
-    if (released_) return py::none();
-
-    int w = 0, h = 0;
+void RtspDecoder::worker_loop() {
     const uint8_t* data = nullptr;
-    bool got = false;
-    std::string fatal;
-    {
-        py::gil_scoped_release rel;  // 解码期间释放 GIL，避免阻塞其它线程
-
-        // 帧率节流（target_fps > 0）
-        if (target_fps_ > 0.0) {
-            const int64_t interval_us = (int64_t)(1000000.0 / target_fps_);
-            if (last_frame_time_us_ > 0) {
-                int64_t wait = interval_us -
-                               (av_gettime() - last_frame_time_us_);
-                if (wait > 0) av_usleep(wait);
-            }
+    int w = 0, h = 0;
+    for (;;) {
+        {   // 检查是否被要求退出（不持锁调用解码器）
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!running_) return;
         }
+        if (!decoder_->opened()) {   // 断流 -> 重连
+            if (!decoder_->reconnect()) {
+                // 重连预算耗尽：通知上层抛 RuntimeError
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (!running_) return;
+                fatal_ = true;
+                fatal_reason_ = "RTSP 断流且重连失败（多次尝试后仍无法恢复）";
+                running_ = false;
+                cv_.notify_all();
+                return;
+            }
+            continue;
+        }
+        const int r = decoder_->read_frame();   // 全速消费，socket 不积压
+        if (r != 1) continue;                   // 断流：下轮重连
+        const AVFrame* f = decoder_->frame();
+        const bool use = !only_key_frame_ || f->key_frame;
+        if (use && decoder_->convert(f, AV_PIX_FMT_BGR24,
+                                     output_width_, output_height_,
+                                     &data, nullptr, &w, &h)) {
+            std::lock_guard<std::mutex> lk(mtx_);
+            latest_bgr_.assign(data, data + (size_t)w * (size_t)h * 3u);
+            latest_w_ = w;
+            latest_h_ = h;
+            latest_seq_++;
+            cv_.notify_all();
+        }
+        av_frame_unref(decoder_->frame());
+    }
+}
 
-        while (true) {
-            if (!decoder_->opened()) {  // 未打开/已断开 -> 重连
-                if (!decoder_->reconnect()) {
-                    fatal = "RTSP 断流且重连失败（多次尝试后仍无法恢复）";
+py::object RtspDecoder::decode_frame() {
+    // 返回“最新一帧”：后台线程持续全速消费（socket 不积压），画面接近实时，
+    // 低频调用也不会因读取积压旧帧而滞后。等待期间释放 GIL，多路互不阻塞。
+    bool empty = false;
+    std::vector<uint8_t> out;
+    int w = 0, h = 0;
+    {
+        py::gil_scoped_release rel;   // 释放 GIL（析构时自动重获）
+        std::unique_lock<std::mutex> lk(mtx_);
+        if (released_) {
+            empty = true;
+        } else {
+            while (latest_seq_ == last_returned_seq_) {
+                if (!running_) {        // worker 已停（release / 重连耗尽）
+                    empty = true;
                     break;
                 }
-                continue;
+                cv_.wait(lk);           // 等新帧；不占 GIL，60 路互不饿死
+                if (released_) { empty = true; break; }
             }
-            int r = decoder_->read_frame();
-            if (r == 1) {
-                const AVFrame* f = decoder_->frame();
-                const bool use = !only_key_frame_ || f->key_frame;
-                if (use && decoder_->convert(f, AV_PIX_FMT_BGR24,
-                                             output_width_, output_height_,
-                                             &data, nullptr, &w, &h)) {
-                    got = true;
-                    last_frame_time_us_ = av_gettime();
-                }
-                av_frame_unref(decoder_->frame());  // 必须释放引用，否则长跑内存泄漏
-                if (got) break;
-            } else {
-                // 读失败 = 流断开：read_frame 已释放资源，下轮循环走重连
-                continue;
+            if (!empty) {
+                last_returned_seq_ = latest_seq_;
+                w = latest_w_;
+                h = latest_h_;
+                out = latest_bgr_;
             }
         }
     }  // 重新获取 GIL
 
-    if (!fatal.empty()) {
-        throw std::runtime_error(fatal);
+    if (empty) {
+        bool fatal = false;
+        std::string reason;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            fatal = fatal_;
+            reason = fatal_reason_;
+        }
+        if (fatal) throw std::runtime_error(reason);
+        return py::none();
     }
-    if (!got || !data) return py::none();
+    if (w <= 0 || h <= 0) return py::none();
 
     py::array_t<uint8_t> arr(
         {static_cast<py::ssize_t>(h), static_cast<py::ssize_t>(w),
          static_cast<py::ssize_t>(3)});
-    std::memcpy(arr.mutable_data(), data, (size_t)w * (size_t)h * 3u);
+    std::memcpy(arr.mutable_data(), out.data(), out.size());
     return arr;
 }
 
