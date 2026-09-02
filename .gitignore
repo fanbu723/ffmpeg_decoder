@@ -6,3 +6,6 @@ py_ascend_decoder*.so
 py_videodec*.so
 captures/
 test_captures/
+
+__pycache__/
+*.pyc
