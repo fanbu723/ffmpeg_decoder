@@ -475,7 +475,7 @@ def main_watch_all(args, devices):
         print(f"  {label}: {'硬解' if hw else '软解'} {name:<10} 帧={nframes} "
               f"丢B={dropped} 存图={saved}"
               + (f"  异常:{err}" if err else ""))
-    print(f"[watch-all] 完成：共 {len(results)} 路，硬解 {nhw} 路，总丢B={ndrop}，")
+    print(f"[watch-all] 完成：共 {len(results)} 路，硬解 {nhw} 路，总丢B={ndrop}，"
           f"全程 {time.time() - started:.1f}s，图片在 {save_dir or '(未保存)'}")
 
 
