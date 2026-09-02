@@ -37,7 +37,8 @@ RtspDecoder::RtspDecoder(const std::string& url,
                          int device_id,
                          int output_width,
                          int output_height,
-                         int channel_id) {
+                         int channel_id,
+                         int decode_mode) {
     url_ = url;
     decoder_type_ = decoder_type;
     timeout_reconnect_ = std::max(0, timeout_reconnect);
@@ -45,6 +46,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
     only_key_frame_ = (only_key_frame != 0);
     device_id_ = device_id;
     channel_id_ = channel_id;
+    decode_mode_ = decode_mode;
     output_width_ = std::max(0, output_width);
     output_height_ = std::max(0, output_height);
     // 后台转换限速：默认随 target_fps（生产 decoderFps≈1，只需低频帧，避免 46 路
@@ -73,6 +75,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
         decoder_->set_decoder_choice(DecoderChoice::Auto);
     decoder_->set_device_id(device_id_);
     decoder_->set_channel_id(channel_id_);   // <0 时不设（插件默认）；多路需给每路不同值
+    decoder_->set_decode_mode(decode_mode_); // 0=全解 1=仅I/P 2=仅关键帧；<0=环境/默认
     decoder_->set_verbose(verbose_);
     decoder_->set_log_prefix("[py_ascend_decoder] ");
     decoder_->set_max_reconnect(max_reconnect_);
@@ -258,11 +261,12 @@ PYBIND11_MODULE(py_ascend_decoder, m) {
                          int device_id,
                          int output_width,
                          int output_height,
-                         int channel_id) {
+                         int channel_id,
+                         int decode_mode) {
                  return std::unique_ptr<RtspDecoder>(new RtspDecoder(
                      url, decoder_type, timeout_reconnect, target_fps,
                      only_key_frame, device_id, output_width, output_height,
-                     channel_id));
+                     channel_id, decode_mode));
              }),
              py::arg("url"),
              py::arg("decoder_type") = 0,
@@ -272,7 +276,8 @@ PYBIND11_MODULE(py_ascend_decoder, m) {
              py::arg("device_id") = 0,
              py::arg("output_width") = 0,
              py::arg("output_height") = 0,
-             py::arg("channel_id") = -1)
+             py::arg("channel_id") = -1,
+             py::arg("decode_mode") = -1)
         .def("decode_frame", &RtspDecoder::decode_frame,
              "解码下一帧，返回 BGR uint8 numpy (H,W,3)；空帧返回 None")
         .def("release", &RtspDecoder::release, "释放解码资源")

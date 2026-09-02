@@ -97,6 +97,9 @@ PY
 
 # 强制昇腾硬解 + 详细日志
 ./build/ascend_decoder -i video.mp4 --hw -v
+
+# 双卡环境选 device 1 强制硬解
+./build/ascend_decoder -i rtsp://ip:8554/live --hw --device-id 1
 ```
 
 完整参数见下文「CLI 详解」参数表。
@@ -151,7 +154,8 @@ import py_ascend_decoder
 dec = py_ascend_decoder.RtspDecoder(
     "rtsp://ip:8554/live",              # url
     decoder_type=0, timeout_reconnect=50, target_fps=1.0,
-    only_key_frame=0, device_id=0, output_width=0, output_height=0)
+    only_key_frame=0, device_id=0, output_width=0, output_height=0,
+    channel_id=0)                        # 同一 device 多路硬解须给互不相同的号（见下）
 frame = dec.decode_frame()   # 返回“最新帧”BGR numpy (H,W,3)；空帧返回 None
 dec.release()
 ```
@@ -160,7 +164,9 @@ dec.release()
 - 环境变量 `PY_VIDEODEC_DECODER=auto|hw|sw` 选择软硬解（默认 `auto`）。
 - API 兼容旧 `py_videodec`，完整说明见下文 pybind11 模块章节。
 
-### test — 压测脚本（test/stress_decode.py）
+### test — 测试 / 压测脚本（test/）
+
+**`test/stress_decode.py` — 多路压测 + 断流注入**
 
 ```bash
 # 盒子真实多路（每行一个 openUrl）
@@ -172,8 +178,34 @@ python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
     --streams 60 --target-fps 2 --runtime 150 --inject-every 20 --decoder sw
 ```
 
-`--inject-every N`：每 N 秒强制重建一部分解码器模拟断流；输出每路出帧/错误/重建数
-与全程 RSS。详见 pybind11 模块章节「压测」小节。
+- `--inject-every N`：每 N 秒强制重建一部分解码器（`--inject-ratio` 比例）模拟断流；
+  网络级断流可配合重启 mediamtx / 掐摄像头触发内部带退避重连。
+- 输出：每路出帧数、错误数、重建数、全程 RSS（含峰值/增长）。
+- 长期观察：长时间 RSS 有 ~0.2MB/s 级轻微上漂，属 glibc malloc arena 缓存，非逐帧
+  泄漏；建议盒子上跑 2h soak 观察是否收敛。
+
+**`test/repro_py_videodec_ascend.py` — 现场复现 / 出帧验证**（用本模块直接打流，验证
+openUrl PLAY 500 是否复现、画面是否真实出帧，可存 JPEG 核对）：
+
+```bash
+# 直连一个 RTSP，持续 60s 并每 5s 存一帧核对真实出图
+python3 test/repro_py_videodec_ascend.py --url rtsp://10.201.1.53:554/openUrl/xxxx \
+    --duration 60 --save-dir /tmp/shots --save-interval 5
+# 或串行测 url.txt 前 N 个（--count 10 --device-id 0）；其余参数见脚本 docstring
+```
+
+**`test/probe_hw_concurrency.py` — 硬解通道容量探针**（并发/常驻测试、channel_id 验证）：
+
+```bash
+# 阶梯保持：开一条保一条（不释放）逐路加到上限；每卡每路自动分配递增 channel_id
+python3 test/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
+    --ladder --batch 1 --rounds 24 --batch-gap 3
+
+# 创建即释放模式看瞬时吞吐：--streams 40 --devices 0,1（可用 --stagger-ms 错峰启动）
+```
+
+> 实测结论（310P3）：同 device 多路硬解必须用不同 channel_id，否则只有第 1 路成功；
+> 显式分配后 48 路（24/device）同时常驻硬解、0 回退、每路 ~21-27fps 实时（未探到上限）。
 
 ## pybind11 模块：py_ascend_decoder.so（替代旧 py_videodec）
 
@@ -184,7 +216,8 @@ python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
 import py_ascend_decoder
 decoder = py_ascend_decoder.RtspDecoder(
     url, decoder_type=0, timeout_reconnect=50, target_fps=1.0,
-    only_key_frame=0, device_id=0, output_width=0, output_height=0)
+    only_key_frame=0, device_id=0, output_width=0, output_height=0,
+    channel_id=-1)   # -1=插件默认；同一 device 多路硬解需各给 0..N-1（见下方说明）
 frame = decoder.decode_frame()   # 返回“最新帧”BGR numpy (H,W,3)；空帧返回 None
 decoder.release()
 ```
@@ -192,7 +225,15 @@ decoder.release()
 **关键修复**：打开 RTSP 时**不设置 `allowed_media_types`**（FFmpeg 默认建全部轨）。
 旧 py_videodec 被限制为 `allowed_media_types=video`，只 SETUP 视频轨，导致海康
 openUrl 网关在 PLAY 阶段返回 500（网关要求 SDP 里所有轨都 SETUP 完才放行）。
-本实现建双轨，PLAY 即放行（详见 `docs/rtsp_play500/README.md`）。
+本实现建双轨，PLAY 即放行。
+
+**多路硬解必须设 `channel_id`（重要，310P3 实测）**：`h264_ascend`/`h265_ascend`
+插件若不设 `channel_id`，所有实例默认共用 channel 0 → 同一 device 上第 2 路硬解
+`create` 失败（`-1610252284`），表现为“每 device 只能 1 路硬解”。同一 device
+并发多路硬解时，务必给每路分配**互不相同**的 `channel_id`（0..N-1；不同 device
+各自从 0 起；同一摄像头断流重连/重建时沿用同一编号）。实测（310P3 双 device、
+1080p H.264/H.265，全程保持解码）：**48 路同时常驻硬解、每路 ~21-27fps 实时、
+0 回退、未到上限**（阶梯保持测试见 `test/probe_hw_concurrency.py --ladder`）。
 
 ### 构建（昇腾容器内）
 
@@ -219,26 +260,14 @@ bash build.sh py
 一起拷贝到目标机 PYTHONPATH 目录（如 `/app/ascend/cpp-libs/`）替换旧 `py_videodec.so`，
 确认 `LD_LIBRARY_PATH` 包含 ffmpeg-ascend 与昇腾运行库后重启业务即可。`decoder.py` 无需改动。
 
-### 压测：60 路并发 + 断流注入（test/stress_decode.py）
-
-```bash
-# 盒子真实多路（每行一个 openUrl）
-python3 test/stress_decode.py --urls-file url.txt --streams 60 \
-    --runtime 600 --inject-every 30 --decoder auto --device-id 0
-
-# 本地（同一路 RTSP，多路并发），配合 mediamtx + rtsp_pusher
-python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
-    --streams 60 --target-fps 2 --runtime 150 --inject-every 20 --decoder sw
-```
-
-- `--inject-every N`：每 N 秒强制重建一部分解码器（`--inject-ratio` 比例）模拟断流；
-  网络级断流可配合重启 mediamtx / 掐摄像头触发内部带退避重连。
-- 输出：每路出帧数、错误数、重建数、全程 RSS（含峰值/增长）。
-- 容器内实测（60 路软解，150s）：**60/60 出帧、0 错误、126 次重建**，RSS 稳定在
-  350~385MB（60 路软解 + 60 线程稳态占用），重建循环不产生额外增长；单路反复
-  构造/释放 50~60 次 RSS 仅 +0.5~2MB。盒子硬解场景占用通常更低。
-- 注意：长时间观察 RSS 有 ~0.2MB/s 级轻微上漂，属 glibc malloc arena 缓存，非逐帧
+**实测 / 长期观察（60 路软解，`test/stress_decode.py`）**：
+- 容器内 60 路软解 150s：60/60 出帧、0 错误、126 次重建，RSS 稳定在 350~385MB
+  （60 路软解 + 60 线程稳态占用），重建循环不产生额外增长；单路反复构造/释放
+  50~60 次 RSS 仅 +0.5~2MB。盒子硬解场景占用通常更低。
+- 长时间观察：RSS 有 ~0.2MB/s 级轻微上漂，属 glibc malloc arena 缓存，非逐帧
   泄漏；建议盒子上跑 2h soak 观察是否收敛。
+
+> 压测用例（命令）见上方「test — 测试 / 压测脚本」小节，此处不复述。
 
 ### 多路（~60 路）与断流重连
 
@@ -303,6 +332,7 @@ python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
 | `-q <1-31>` | JPEG 质量，越小越清晰 | `2` |
 | `-t <tcp\|udp>` | RTSP 传输协议 | `tcp` |
 | `--hw` | 强制昇腾硬解（找不到则报错退出） | 关闭 |
+| `--device-id <id>` | 昇腾解码设备号（多卡时选 0/1/...，解码器所在设备） | `0` |
 | `-v` | 显示解码器等详细信息 | 关闭 |
 | `-h, --help` | 显示帮助 | — |
 
@@ -337,7 +367,10 @@ ascend_decoder/
 │   └── py_ascend_decoder_bind.cpp # pybind11 模块实现 + 模块注册
 ├── CMakeLists.txt                # CMake 构建配置（含 libascend_decoder.so 共享库）
 ├── build.sh                      # 一键构建脚本（cli / lib / py / all）
-├── repro_py_videodec_ascend.py   # 现场复现脚本：现申请/直连 RTSP，验证出帧与 PLAY 500
+├── test/                         # 测试 / 压测脚本
+│   ├── stress_decode.py          #   多路压测 + 断流注入 + RSS 观测
+│   ├── repro_py_videodec_ascend.py  #   现场复现 / 出帧验证（直连或现申请 RTSP）
+│   └── probe_hw_concurrency.py   #   硬解通道容量探针（并发 / 阶梯保持 / channel_id 验证）
 ├── build/                        # 构建目录（不纳入版本管理）
 │   ├── cpp/                      #   cli / lib 的 CMake 构建树
 │   ├── py/                       #   py 模块的 CMake 构建树

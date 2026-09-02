@@ -43,6 +43,9 @@ void VideoDecoder::set_transport(const std::string& t) { transport_ = t; }
 void VideoDecoder::set_decoder_choice(DecoderChoice c) { choice_ = c; }
 void VideoDecoder::set_device_id(int id) { device_id_ = id; }
 void VideoDecoder::set_channel_id(int id) { channel_id_ = id; }
+void VideoDecoder::set_decode_mode(int mode) {
+    decode_mode_ = (mode < 0) ? -1 : (mode > 2 ? 2 : mode);
+}
 void VideoDecoder::set_verbose(bool v) { verbose_ = v; }
 void VideoDecoder::set_log_prefix(const char* p) { prefix_ = p ? p : ""; }
 void VideoDecoder::set_max_reconnect(int n) {
@@ -116,17 +119,35 @@ int VideoDecoder::open_decoder() {
     const bool force_hw = (choice_ == DecoderChoice::Hw);
     used_hw_ = false;
 
-    // B 帧丢弃实验（PY_VIDEODEC_SKIP_B=1）：跳过非参考帧(B)，使 VDEC 实际解码帧数
-    // 降 ~1/3~1/2（25fps 只解 I/P），每卡可支撑的路数随之提升，减轻 46 路贴卡上限的漂移。
-    // 注：软解路径确定生效；h264_ascend/h265_ascend 是否真采纳需盒子实测，若不采纳会
-    // 立刻发现（帧数不减、漂移依旧），届时改用“送解码器前丢 B 包”的更强做法。
-    const bool skip_b = []() -> bool {
-        const char* s = getenv("PY_VIDEODEC_SKIP_B");
-        return s && (std::string(s) == "1");
-    }();
-    if (skip_b)
-        fprintf(stderr, "%s[PY_VIDEODEC_SKIP_B] 已开启 B 帧丢弃(仅解 I/P)\n",
-                prefix_.c_str());
+    // 解码帧型模式：0=全解(I/P/B) 1=仅I/P(丢B, AVDISCARD_NONREF) 2=仅关键帧I(AVDISCARD_NONKEY)。
+    // 目的：降低 VDEC 实际解码帧数，46 路贴卡持续上限(~565fps/卡)时不漂移。
+    // 优先级：程序 set_decode_mode() > 环境 PY_VIDEODEC_DECODE_MODE(all|ip|i / 0|1|2)
+    //        > 旧开关 PY_VIDEODEC_SKIP_B=1(=ip) > 默认全解。
+    // 注：软解路径确定生效；h264_ascend/h265_ascend 是否真采纳需盒子实测，
+    // 若不采纳会立刻发现（每路帧数不减），届时改用“送解码器前丢 B 包”。
+    int mode = decode_mode_;
+    if (mode < 0) {
+        if (const char* s = getenv("PY_VIDEODEC_DECODE_MODE")) {
+            std::string v(s);
+            if (v == "all") mode = 0;
+            else if (v == "ip") mode = 1;
+            else if (v == "i") mode = 2;
+            else if (v == "0") mode = 0;
+            else if (v == "1") mode = 1;
+            else if (v == "2") mode = 2;
+        }
+    }
+    if (mode < 0) {
+        const char* b = getenv("PY_VIDEODEC_SKIP_B");
+        if (b && std::string(b) == "1") mode = 1;   // 兼容旧开关
+    }
+    const AVDiscard discard = (mode == 2) ? AVDISCARD_NONKEY
+                            : (mode == 1) ? AVDISCARD_NONREF
+                                          : AVDISCARD_NONE;
+    if (mode == 1)
+        fprintf(stderr, "%s[decode_mode] ip：跳过非参考帧(B)，仅解 I/P\n", prefix_.c_str());
+    else if (mode == 2)
+        fprintf(stderr, "%s[decode_mode] i：仅解关键帧(I)\n", prefix_.c_str());
 
     // 尝试硬解（auto/hw 且存在 hw 解码器）
     if (!force_sw && hw) {
@@ -140,7 +161,7 @@ int VideoDecoder::open_decoder() {
             avcodec_parameters_to_context(dc, par);
             // LOW_DELAY 必须在 avcodec_open2 之前设置才会生效（解码器初始化时读取）
             dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
-            if (skip_b) dc->skip_frame = AVDISCARD_NONREF;  // B 帧丢弃实验
+            if (discard != AVDISCARD_NONE) dc->skip_frame = discard;  // 解码帧型 all/ip/i
             AVDictionary* copts = nullptr;
             av_dict_set(&copts, "device_id", std::to_string(device_id_).c_str(), 0);
             // 关键：显式指定 vdec channel_id。插件默认（不设）会让所有实例共用同一
@@ -181,7 +202,7 @@ int VideoDecoder::open_decoder() {
     AVCodecContext* dc = avcodec_alloc_context3(sw);
     avcodec_parameters_to_context(dc, par);
     dc->flags |= AV_CODEC_FLAG_LOW_DELAY;   // 必须在 open2 之前设置才生效
-    if (skip_b) dc->skip_frame = AVDISCARD_NONREF;   // B 帧丢弃实验
+    if (discard != AVDISCARD_NONE) dc->skip_frame = discard;   // 解码帧型 all/ip/i
     int ret = avcodec_open2(dc, sw, nullptr);
     if (ret < 0) {
         fprintf(stderr, "%s软解打开失败: %s\n", prefix_.c_str(),

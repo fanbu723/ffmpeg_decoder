@@ -42,6 +42,7 @@ public:
     void set_decoder_choice(DecoderChoice c);   // 默认 Auto
     void set_device_id(int id);                 // 昇腾 device_id，默认 0
     void set_channel_id(int id);                // vdec channel_id（<0=不设置交插件默认；多路需各给不同值）
+    void set_decode_mode(int mode);             // 解码帧型：0=全解 1=仅I/P(丢B) 2=仅关键帧I；<0=用环境/默认
     void set_verbose(bool v);                   // 打印解码器信息到 stderr
     void set_log_prefix(const char* p);         // stderr 日志前缀（默认空）
     void set_max_reconnect(int n);              // 单次断流最大重连次数，默认 3
@@ -93,6 +94,7 @@ private:
     DecoderChoice choice_ = DecoderChoice::Auto;
     int device_id_ = 0;
     int channel_id_ = -1;          // <0 表示不设置（插件默认）
+    int decode_mode_ = -1;         // <0 表示用环境 PY_VIDEODEC_DECODE_MODE / 默认全解
     bool verbose_ = false;
     std::string prefix_;           // stderr 日志前缀
     int max_reconnect_ = 3;

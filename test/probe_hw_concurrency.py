@@ -125,18 +125,33 @@ def measure_fps(dec, seconds=2.0):
     return round(n / seconds, 1)
 
 
-def _make_dec(url, device_id, chn, target_fps=0.0):
-    """构造 RtspDecoder。chn>=0 时尝试显式指定 vdec channel_id（需新版 .so）；
-    target_fps>0 时后台转 BGR/送槽按该帧率限速（新版 .so，用于验证延迟不爬升）。
-    旧 .so 无这些参数则回退（TypeError），并提示部署新版。"""
+def _make_dec(url, device_id, chn, target_fps=0.0, decode_mode=0):
+    """构造 RtspDecoder。
+    chn>=0 → 显式 vdec channel_id；decode_mode: 0=全解 1=仅I/P(丢B) 2=仅关键帧I。
+    旧 .so 不支持相应参数时自动降级（仅保留支持的那部分）并提示。"""
+    base = (url, 0, 50, target_fps, 0, device_id)
+
+    def _try(kw):
+        return pyv.RtspDecoder(*base, **kw)
+
+    kw = {}
     if chn >= 0:
+        kw["channel_id"] = chn
+    if decode_mode is not None and decode_mode >= 0:
+        kw["decode_mode"] = decode_mode
+    if kw:
         try:
-            return pyv.RtspDecoder(url, 0, 50, target_fps, 0, device_id,
-                                   channel_id=chn)
+            return _try(kw)
         except TypeError:
-            print("  [提示] 当前 py_ascend_decoder.so 不支持 channel_id 参数，"
+            kw.pop("decode_mode", None)   # 旧 .so 可能只支持 channel_id
+            if kw:
+                try:
+                    return _try(kw)
+                except TypeError:
+                    pass
+            print("  [提示] 当前 py_ascend_decoder.so 不支持 channel_id/decode_mode 参数，"
                   "请部署新版 .so 后重测", file=sys.stderr)
-    return pyv.RtspDecoder(url, 0, 50, target_fps, 0, device_id)
+    return pyv.RtspDecoder(*base)
 
 
 def ladder_open_one(url, device_id, chn):
@@ -321,7 +336,7 @@ def main_watch(args):
     dev, chn = args.device_id, args.channel_id
     t0 = time.time()
     print(f"[watch] 拉取: {watch_url}")
-    dec = _make_dec(watch_url, dev, chn, args.worker_fps)
+    dec = _make_dec(watch_url, dev, chn, args.worker_fps, args.decode_mode)
     hw = dec.used_hw()
     print(f"[watch] dev{dev} ch{chn} 解码器={dec.decoder_name()}"
           f"({'硬解' if hw else '软解'})"
@@ -409,7 +424,7 @@ def main_watch_all(args, devices):
         label = f"dev{dev}_ch{chn}"
         t0 = time.time()
         try:
-            dec = _make_dec(url, dev, chn, args.worker_fps)
+            dec = _make_dec(url, dev, chn, args.worker_fps, args.decode_mode)
             hw = dec.used_hw()
             name = dec.decoder_name()
             print(f"[watch-all] {label} 解码器={name} ({'硬解' if hw else '软解'}) {url}")
@@ -487,6 +502,9 @@ def main():
     ap.add_argument("--worker-fps", type=float, default=0.0,
                     help="后台转 BGR/送槽限速 fps（watch/watch-all；0=不限速全速）。"
                          "设如 5 可验证延迟不再爬升（需新版 .so）")
+    ap.add_argument("--decode-mode", choices=["all", "ip", "i"], default="all",
+                    help="解码帧型：all=全解(I/P/B)；ip=仅I/P(丢B，降 VDEC 负载)；"
+                         "i=仅关键帧I（需新版 .so；也可用 env PY_VIDEODEC_DECODE_MODE）")
     ap.add_argument("--save-dir", default=None,
                     help="--watch 时 JPEG 保存目录（默认不保存）")
     ap.add_argument("--save-interval", type=float, default=1.0,
@@ -494,6 +512,7 @@ def main():
     ap.add_argument("--duration", type=float, default=0.0,
                     help="--watch 运行秒数（0=直到 Ctrl-C）")
     args = ap.parse_args()
+    args.decode_mode = {"all": 0, "ip": 1, "i": 2}[args.decode_mode]  # 转 0/1/2
 
     if not args.url and not args.indexes and not args.index_file:
         ap.error("请用 --url 或 --indexes/--index-file 提供流")
