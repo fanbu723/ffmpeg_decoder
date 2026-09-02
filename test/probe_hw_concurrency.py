@@ -21,6 +21,9 @@
   # 与画面里可见的时钟/相机OSD 对比即端到端延迟（Ctrl-C 结束）
   python3 test/probe_hw_concurrency.py --url "rtsp://..." --watch \
       --device-id 0 --save-dir /tmp/lat --save-interval 1
+  #   --watch 也可用 --index-file/--indexes 取一路（--watch-idx 选第几路，默认第 0 路）
+  python3 test/probe_hw_concurrency.py --index-file url.txt --watch \
+      --watch-idx 0 --device-id 0 --save-dir /tmp/lat --duration 30
 
 说明：
   - 方式 A/B：每路并发：申请 URL -> 构造 RtspDecoder -> 等 1 帧 -> 记录 used_hw/decoder_name -> 释放
@@ -297,15 +300,22 @@ def _save_latency_frame(dec, frame, dev, chn, idx, save_dir):
 
 def main_watch(args):
     """拉 1 路连续解码，按 --save-interval 定时把最新帧存为 JPEG（叠加本机接收时刻），
-    与画面可见时钟/OSD 对比即可目测端到端实际延迟。Ctrl-C 结束。"""
-    if not args.url:
-        sys.exit("--watch 需要 --url 指定单路 RTSP")
+    与画面可见时钟/OSD 对比即可目测端到端实际延迟。Ctrl-C 结束。
+    源取 --url；或用 --index-file/--indexes + --watch-idx 指定第几路（默认第 0 路）。"""
+    if args.url:
+        watch_url = args.url
+    else:
+        urls = resolve_urls(args, needed=args.watch_idx + 1)
+        if not urls:
+            sys.exit("--watch 未取到可用 url")
+        watch_url = urls[args.watch_idx % len(urls)]
     save_dir = args.save_dir
     if save_dir:
         os.makedirs(save_dir, exist_ok=True)
     dev, chn = args.device_id, args.channel_id
     t0 = time.time()
-    dec = _make_dec(args.url, dev, chn)
+    print(f"[watch] 拉取: {watch_url}")
+    dec = _make_dec(watch_url, dev, chn)
     hw = dec.used_hw()
     print(f"[watch] dev{dev} ch{chn} 解码器={dec.decoder_name()}"
           f"({'硬解' if hw else '软解'})"
@@ -374,6 +384,8 @@ def main():
                     help="连续解码单路(需 --url)并定时存帧，用于目测实际延迟")
     ap.add_argument("--channel-id", type=int, default=0,
                     help="--watch 单路的 vdec channel_id（默认 0）")
+    ap.add_argument("--watch-idx", type=int, default=0,
+                    help="--index-file/--indexes 用于 --watch 时取第几路（0基，默认 0）")
     ap.add_argument("--save-dir", default=None,
                     help="--watch 时 JPEG 保存目录（默认不保存）")
     ap.add_argument("--save-interval", type=float, default=1.0,
