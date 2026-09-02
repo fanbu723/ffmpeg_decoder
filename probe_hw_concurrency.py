@@ -33,7 +33,7 @@ except ImportError:
 
 
 def open_one(url, device_id, idx):
-    """并发单路：构造解码器并取 1 帧，返回 (idx, hw/sw/err, decoder_name, frames, errmsg)。"""
+    """并发单路：构造解码器并取 1 帧，返回 (idx, device, hw/sw/err, decoder_name, frames, errmsg)。"""
     t0 = time.time()
     try:
         dec = pyv.RtspDecoder(url, 0, 50, 0, 0, device_id)
@@ -47,9 +47,9 @@ def open_one(url, device_id, idx):
         hw = dec.used_hw()
         name = dec.decoder_name()
         dec.release()
-        return idx, ("hw" if hw else "sw"), name, frames, round(time.time() - t0, 2), None
+        return idx, device_id, ("hw" if hw else "sw"), name, frames, round(time.time() - t0, 2), None
     except Exception as exc:  # 构造/解码失败（含硬解彻底失败等）
-        return idx, "err", "", 0, round(time.time() - t0, 2), str(exc)[:120]
+        return idx, device_id, "err", "", 0, round(time.time() - t0, 2), str(exc)[:120]
 
 
 def load_indexes(path):
@@ -65,17 +65,27 @@ def main():
                     help="每行一个 indexCode 的文件（需业务 modules.utils.hik_rtsp）")
     ap.add_argument("--indexes", default=None,
                     help="逗号分隔 indexCode（需业务 modules.utils.hik_rtsp）")
-    ap.add_argument("--streams", type=int, default=8, help="并发路数（默认 8）")
+    ap.add_argument("--streams", type=int, default=8, help="并发路数（默认 8，均分到各 device）")
     ap.add_argument("--device-id", type=int, default=0, help="昇腾设备号（默认 0）")
+    ap.add_argument("--devices", default=None,
+                    help="逗号分隔的昇腾设备号，多核心时把路数均分，如 0,1（默认用 --device-id）")
     args = ap.parse_args()
 
     if not args.url and not args.indexes and not args.index_file:
         ap.error("请用 --url 或 --indexes/--index-file 提供流")
 
-    # 取 N 个流的“url 提供器”：indexCode 模式并发内各自现申请
+    # 要用的 device 列表（路数均分到各核心，轮询分配）
+    devices = ([int(x) for x in args.devices.split(",") if x.strip()]
+               if args.devices else [args.device_id])
+    if not devices:
+        ap.error("--devices 为空")
+
+    # 取待测流并均分：providers = (label, url_or_None, device_id)
+    # url_or_None 为 None 表示 indexCode，线程内现申请
     providers = []
     if args.url:
-        providers = [(f"url{i}", args.url) for i in range(args.streams)]
+        for i in range(args.streams):
+            providers.append((f"url{i}", args.url, devices[i % len(devices)]))
     else:
         try:
             from modules.utils.hik_rtsp import hik_api_init
@@ -86,43 +96,50 @@ def main():
             codes = [x.strip() for x in args.indexes.split(",") if x.strip()]
         else:
             codes = load_indexes(args.index_file)
-        codes = codes[: args.streams]
-        providers = [(c, None) for c in codes]  # None = 线程内现申请
+        if args.streams > 0:
+            codes = codes[: args.streams]
+        for i, c in enumerate(codes):
+            providers.append((c, None, devices[i % len(devices)]))
 
-    def _get_url(code_or_url):
-        if code_or_url[1] is None:  # indexCode
-            u = api.get_cameras_preview_url(code_or_url[0])
-            return code_or_url[0], u
-        return code_or_url
+    def _get_url(item):
+        label, u, dev = item
+        if u is None:  # indexCode
+            u = api.get_cameras_preview_url(label)
+        return label, u, dev
 
-    print(f"并发 {len(providers)} 路，device_id={args.device_id}，"
-          f"模块: {pyv.__file__}")
+    print(f"并发 {len(providers)} 路，device 列表={devices}，模块: {pyv.__file__}")
 
     started = time.time()
     results = []
-    with ThreadPoolExecutor(max_workers=args.streams) as ex:
+    with ThreadPoolExecutor(max_workers=len(providers) or 1) as ex:
         futs = []
         for idx, item in enumerate(providers):
-            code, u = _get_url(item)
-            futs.append(ex.submit(open_one, u, args.device_id, idx))
+            _, u, dev = _get_url(item)
+            futs.append(ex.submit(open_one, u, dev, idx))
         for f in as_completed(futs):
             results.append(f.result())
     results.sort(key=lambda r: r[0])
     total = time.time() - started
 
-    nhw = nsw = nerr = 0
-    print("-" * 70)
-    for idx, kind, name, frames, cost, err in results:
+    print("-" * 72)
+    for idx, dev, kind, name, frames, cost, err in results:
         tag = "硬解" if kind == "hw" else ("软解" if kind == "sw" else "失败")
-        if kind == "hw": nhw += 1
-        elif kind == "sw": nsw += 1
-        else: nerr += 1
-        print(f"[{idx + 1:>2}/{len(providers)}] {tag:>3}  {name:<14} "
+        print(f"[{idx + 1:>2}/{len(providers)}] dev{dev}  {tag:>3}  {name:<14} "
               f"帧={frames} 耗时={cost}s" + (f"  异常:{err}" if err else ""))
-    print("-" * 70)
-    print(f"硬解 {nhw} 路 | 软解 {nsw} 路 | 失败 {nerr} 路 | 全程 {total:.1f}s")
-    print(f"提示：若 nhw < {len(providers)}，该 device 硬解通道上限约为 {nhw} 路；"
-          f"继续加大 --streams 观察 nhw 是否增长即可确认拐点。")
+    print("-" * 72)
+    per = {}
+    for _, dev, kind, *_ in results:
+        c = per.setdefault(dev, [0, 0, 0])
+        if kind == "hw": c[0] += 1
+        elif kind == "sw": c[1] += 1
+        else: c[2] += 1
+    for dev in sorted(per):
+        h, s, e = per[dev]
+        print(f"device {dev}: 硬解 {h} 路 | 软解 {s} 路 | 失败 {e} 路")
+    nhw = sum(v[0] for v in per.values())
+    print(f"合计硬解 {nhw}/{len(providers)} 路 | 全程 {total:.1f}s")
+    print(f"提示：若某 device 硬解数 < 其分到的路数，即达该核心通道上限；"
+          f"加大 --streams（均分到 {devices}）看各自硬解数是否增长可确认拐点。")
 
 
 if __name__ == "__main__":
