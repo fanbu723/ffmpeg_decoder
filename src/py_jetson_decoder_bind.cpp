@@ -1,17 +1,19 @@
 // =============================================================
-// py_ascend_decoder_bind.cpp — pybind11 模块 py_ascend_decoder：RtspDecoder 实现
+// py_jetson_decoder_bind.cpp — pybind11 模块 py_jetson_decoder：RtspDecoder 实现
 //
-// 类声明见 py_ascend_decoder_bind.hpp；解码核心见 decoder.h / decoder.cpp。
+// 类声明见 py_jetson_decoder_bind.hpp；解码核心见 decoder.h / decoder.cpp。
 // API 兼容旧 py_videodec.so：
 //   frame = decoder.decode_frame()   # numpy uint8 BGR (H, W, 3)，空帧返回 None
 //   decoder.release()
 //
+// 硬件解码：Jetson nvmpi（h264_nvmpi / hevc_nvmpi），输出 YUV420P，由 swscale 转 BGR24。
+//
 // 关键：打开 RTSP 时【不设置 allowed_media_types】（默认建全部轨），
 // 解决海康 openUrl 网关"单轨 PLAY 500"问题（见 docs/rtsp_play500/README.md）。
 //
-// 构建：见 build.sh py（容器内，链接 /app/ffmpeg-ascend）。
+// 构建：见 build.sh py。
 // =============================================================
-#include "py_ascend_decoder_bind.hpp"
+#include "py_jetson_decoder_bind.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -74,10 +76,10 @@ RtspDecoder::RtspDecoder(const std::string& url,
     else
         decoder_->set_decoder_choice(DecoderChoice::Auto);
     decoder_->set_device_id(device_id_);
-    decoder_->set_channel_id(channel_id_);   // <0 时不设（插件默认）；多路需给每路不同值
+    decoder_->set_channel_id(channel_id_);   // nvmpi 忽略（保留 API 兼容）
     decoder_->set_decode_mode(decode_mode_); // 0=全解 1=仅I/P 2=仅关键帧；<0=环境/默认
     decoder_->set_verbose(verbose_);
-    decoder_->set_log_prefix("[py_ascend_decoder] ");
+    decoder_->set_log_prefix("[py_jetson_decoder] ");
     decoder_->set_max_reconnect(max_reconnect_);
     decoder_->set_backoff_us(1000000);
 
@@ -91,7 +93,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
     }
     if (verbose_) {
         fprintf(stderr,
-                "[py_ascend_decoder] 解码器=%s(%s) 分辨率=%dx%d 输出=%dx%d\n",
+                "[py_jetson_decoder] 解码器=%s(%s) 分辨率=%dx%d 输出=%dx%d\n",
                 decoder_->decoder_name(),
                 decoder_->used_hw() ? "hard" : "soft",
                 decoder_->src_width(), decoder_->src_height(),
@@ -157,7 +159,11 @@ void RtspDecoder::worker_loop() {
         const int r = decoder_->read_frame();   // 全速消费，socket 不积压
         if (r != 1) continue;                   // 断流：下轮重连
         const AVFrame* f = decoder_->frame();
-        bool should = (!only_key_frame_ || f->key_frame);
+        // nvmpi 不设置 AVFrame 关键帧标志：用输入包标志（last_packet_key）兼容；
+        // 软解仍以 AV_FRAME_FLAG_KEY 为准。
+        const bool frame_is_key = (f->flags & AV_FRAME_FLAG_KEY) != 0;
+        bool should = (!only_key_frame_ || frame_is_key ||
+                       decoder_->last_packet_key());
         // 限速：只按需转码/送槽，避免多路全速 1080p 转 BGR 打满 CPU 使
         // “最新帧”落后实时越来越远（延迟爬升）。decode_frame 取到的始终是
         // 最近一次转好的帧，落后有界（≤1/worker_max_fps_）。
@@ -244,10 +250,10 @@ std::string RtspDecoder::decoder_name() {
     return decoder_ ? std::string(decoder_->decoder_name()) : std::string("none");
 }
 
-PYBIND11_MODULE(py_ascend_decoder, m) {
-    m.doc() = "昇腾硬解码 py_ascend_decoder 实现（pybind11），替代旧 py_videodec，"
+PYBIND11_MODULE(py_jetson_decoder, m) {
+    m.doc() = "Jetson nvmpi 硬解码 py_jetson_decoder 实现（pybind11），替代旧 py_videodec，"
               "修复海康 openUrl 单轨 PLAY 500（不限制 allowed_media_types）";
-    m.attr("__version__") = "2.1.0";
+    m.attr("__version__") = "2.1.0-jetson";
 
     // 60 路并发时 FFmpeg 的 swscaler 等 WARNING 会刷屏；只保留 ERROR。
     av_log_set_level(AV_LOG_ERROR);
@@ -282,7 +288,7 @@ PYBIND11_MODULE(py_ascend_decoder, m) {
              "解码下一帧，返回 BGR uint8 numpy (H,W,3)；空帧返回 None")
         .def("release", &RtspDecoder::release, "释放解码资源")
         .def("used_hw", &RtspDecoder::used_hw,
-             "当前是否昇腾硬解（h264_ascend/h265_ascend）")
+             "当前是否 nvmpi 硬解（h264_nvmpi/hevc_nvmpi）")
         .def("decoder_name", &RtspDecoder::decoder_name,
-             "当前解码器名（如 h265_ascend / hevc）");
+             "当前解码器名（如 hevc_nvmpi / hevc）");
 }

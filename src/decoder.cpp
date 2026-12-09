@@ -1,8 +1,8 @@
 // =============================================================
 // decoder.cpp — 共享解码核心 VideoDecoder 实现
 //
-// 被 ascend_decoder（CLI）与 py_ascend_decoder_bind（pybind11）共用，
-// 避免两套程序各自维护一份「打开 RTSP / 选昇腾硬解 / 转换 / 重连」逻辑。
+// 被 jetson_decoder（CLI）与 py_jetson_decoder_bind（pybind11）共用，
+// 避免两套程序各自维护一份「打开 RTSP / 选 nvmpi 硬解 / 转换 / 重连」逻辑。
 // =============================================================
 #include "decoder.h"
 
@@ -26,6 +26,20 @@ void net_inc() {
 void net_dec() {
     std::lock_guard<std::mutex> lk(g_net_mtx);
     if (g_net_refs > 0 && --g_net_refs == 0) avformat_network_deinit();
+}
+
+// 按编码类型返回 nvmpi 硬解解码器名（Jetson NVDEC）；不支持返回 nullptr。
+// 说明：h264_nvmpi / hevc_nvmpi 输出 AV_PIX_FMT_YUV420P。
+const char* nvmpi_decoder_name(AVCodecID id) {
+    switch (id) {
+        case AV_CODEC_ID_H264:       return "h264_nvmpi";
+        case AV_CODEC_ID_HEVC:       return "hevc_nvmpi";
+        case AV_CODEC_ID_MPEG4:      return "mpeg4_nvmpi";
+        case AV_CODEC_ID_MPEG2VIDEO: return "mpeg2_nvmpi";
+        case AV_CODEC_ID_VP8:        return "vp8_nvmpi";
+        case AV_CODEC_ID_VP9:        return "vp9_nvmpi";
+        default:                     return nullptr;
+    }
 }
 
 }  // namespace
@@ -95,6 +109,7 @@ void VideoDecoder::close_stream() {
     video_idx_ = -1;
     used_hw_ = false;
     decoder_name_ = "none";
+    last_pkt_key_ = false;
 }
 
 void VideoDecoder::free_sws() {
@@ -111,21 +126,17 @@ int VideoDecoder::open_decoder() {
     AVCodecParameters* par = ifmt_->streams[video_idx_]->codecpar;
     const AVCodec* hw = nullptr;
     const AVCodec* sw = avcodec_find_decoder(par->codec_id);
-    if (par->codec_id == AV_CODEC_ID_H264)
-        hw = avcodec_find_decoder_by_name("h264_ascend");
-    else if (par->codec_id == AV_CODEC_ID_HEVC)
-        hw = avcodec_find_decoder_by_name("h265_ascend");
+    const char* hw_name = nvmpi_decoder_name(par->codec_id);
+    if (hw_name) hw = avcodec_find_decoder_by_name(hw_name);
     const bool force_sw = (choice_ == DecoderChoice::Sw);
     const bool force_hw = (choice_ == DecoderChoice::Hw);
     used_hw_ = false;
 
     // 解码帧型模式：0=全解(I/P/B) 1=仅I/P(丢B) 2=仅关键帧I。
-    // 目的：降低 VDEC 实际解码帧数，46 路贴卡持续上限(~565fps/卡)时不漂移。
     // 优先级：程序 set_decode_mode() > 环境 PY_VIDEODEC_DECODE_MODE(all|ip|i / 0|1|2)
     //        > 旧开关 PY_VIDEODEC_SKIP_B=1(=ip) > 默认全解。
-    // 实现：仅设解码器 skip_frame（软解路径确定生效；盒子上 h264_ascend/h265_ascend
-    // 实测也生效——3989221 46 路硬解延迟稳定 ~1s）。曾经尝试“送解码器前丢 B 包”的
-    // 包级过滤，实测反而更差（延迟又爬升），故回退为纯 skip_frame。
+    // 实现：仅设 decoder skip_frame。注意：nvmpi 硬解（h264_nvmpi/hevc_nvmpi）
+    // 未实现 skip_frame，硬解路径仍会全量解码；该开关仅对软解回退路径生效。
     int mode = decode_mode_;
     if (mode < 0) {
         if (const char* s = getenv("PY_VIDEODEC_DECODE_MODE")) {
@@ -151,11 +162,10 @@ int VideoDecoder::open_decoder() {
     else if (mode == 2)
         fprintf(stderr, "%s[decode_mode] i：仅解关键帧(I)\n", prefix_.c_str());
 
-    // 尝试硬解（auto/hw 且存在 hw 解码器）
+    // 尝试硬解（auto/hw 且存在 nvmpi 解码器）
     if (!force_sw && hw) {
-        // 高并发几十路同时初始化时，DVPP/VDEC 通道可能瞬时不足
-        // （HiMpi create vdec channel failed），先带退避重试几次尽量保持硬解，
-        // 多次仍失败才回退软解（auto）或退出（hw）。
+        // 高并发多路同时初始化时，NVDEC/VIC 会话可能瞬时不足；带退避重试几次
+        // 尽量保持硬解，多次仍失败才回退软解（auto）或退出（hw）。
         const int max_try = 4;                 // 1 次初始 + 3 次重试
         int ret = -1;
         for (int attempt = 0; attempt < max_try; ++attempt) {
@@ -163,19 +173,12 @@ int VideoDecoder::open_decoder() {
             avcodec_parameters_to_context(dc, par);
             // LOW_DELAY 必须在 avcodec_open2 之前设置才会生效（解码器初始化时读取）
             dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
-            if (discard != AVDISCARD_NONE) dc->skip_frame = discard;  // 解码帧型 all/ip/i
-            AVDictionary* copts = nullptr;
-            av_dict_set(&copts, "device_id", std::to_string(device_id_).c_str(), 0);
-            // 关键：显式指定 vdec channel_id。插件默认（不设）会让所有实例共用同一
-            // channel id（常见为 0）→ 同一 device 上第 2 路硬解会因通道被占而
-            // create 失败(-1610252284)，表现为"每 device 只能 1 路活跃"。
-            // 多路并发时给每路分配不同的 channel_id 才能同时硬解（310P3 支持几十路）。
-            if (channel_id_ >= 0)
-                av_dict_set(&copts, "channel_id", std::to_string(channel_id_).c_str(), 0);
-            ret = avcodec_open2(dc, hw, &copts);
-            av_dict_free(&copts);
+            if (discard != AVDISCARD_NONE) dc->skip_frame = discard;  // 软解回退路径生效
+            // 注意：nvmpi 单设备，不需要 device_id / channel_id AVOption；
+            // set_device_id/set_channel_id 仅为 API 兼容保留，这里忽略。
+            ret = avcodec_open2(dc, hw, nullptr);
             if (ret == 0) {
-                if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_NV12;
+                if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_YUV420P;
                 used_hw_ = true;
                 dec_ctx_ = dc;
                 return 0;
@@ -184,19 +187,19 @@ int VideoDecoder::open_decoder() {
             if (attempt < max_try - 1) {
                 const int64_t delay_us = 250000LL << attempt;   // 250/500/1000ms
                 fprintf(stderr,
-                        "%s昇腾硬解打开失败(%s)，%dms 后重试(%d/%d)...\n",
+                        "%snvmpi 硬解打开失败(%s)，%dms 后重试(%d/%d)...\n",
                         prefix_.c_str(), av_err(ret).c_str(),
                         (int)(delay_us / 1000), attempt + 1, max_try);
                 av_usleep(delay_us);
             }
         }
-        fprintf(stderr, "%s昇腾硬解打开失败(%s)，重试%d次仍失败，%s\n",
+        fprintf(stderr, "%snvmpi 硬解打开失败(%s)，重试%d次仍失败，%s\n",
                 prefix_.c_str(), av_err(ret).c_str(), max_try - 1,
                 force_hw ? "退出" : "回退软解");
         if (force_hw) return -1;
     } else if (force_hw) {
-        fprintf(stderr, "%s强制硬解但未找到 h264_ascend/h265_ascend\n",
-                prefix_.c_str());
+        fprintf(stderr, "%s强制硬解但未找到 nvmpi 解码器（%s）\n",
+                prefix_.c_str(), hw_name ? hw_name : "该编码无 nvmpi 解码器");
         return -1;
     }
 
@@ -227,7 +230,8 @@ int VideoDecoder::open_stream() {
     // 保持默认（全部轨），否则海康 openUrl 网关会对"只 SETUP 视频轨"的
     // 会话在 PLAY 时返回 500。
     av_dict_set(&opts, "rtsp_transport", transport_.c_str(), 0);
-    av_dict_set(&opts, "stimeout", "5000000", 0);   // 5 秒 socket 超时
+    // FFmpeg 6.0 的 RTSP demuxer 使用 "timeout"（微秒），旧名 stimeout 已移除。
+    av_dict_set(&opts, "timeout", "5000000", 0);   // 5 秒 socket 超时
     int ret = avformat_open_input(&i, input_.c_str(), nullptr, &opts);
     av_dict_free(&opts);
     if (ret < 0) {
@@ -252,7 +256,7 @@ int VideoDecoder::open_stream() {
     // 解析进 codecpar），可直接按 codecpar 打开解码器、无需 find_stream_info 的
     // “软解探测”（该探测用软解解码开头若干包，海康起始包非关键帧会刷屏 PPS/
     // cabac 报错）；但海康 openUrl 的 SDP 常【不带分辨率】（codecpar 宽高为 0），
-    // 此时必须探测以拿到首帧 SPS 的宽高，否则 h264_ascend/h265_ascend 会因
+    // 此时必须探测以拿到首帧 SPS 的宽高，否则 h264_nvmpi/hevc_nvmpi 会因
     // 分辨率 0x0（Invalid argument）打不开而误回退软解。
     bool need_probe = !is_rtsp_;
     if (!need_probe) {
@@ -305,9 +309,12 @@ int VideoDecoder::read_frame() {
             av_packet_unref(pkt_);
             continue;
         }
+        // nvmpi 不设置 AVFrame 关键帧标志，记录输入包的关键帧标志供上层过滤。
+        const bool pkt_key = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
         int sr = avcodec_send_packet(dec_ctx_, pkt_);
         av_packet_unref(pkt_);
         if (sr < 0) continue;
+        last_pkt_key_ = pkt_key;
         while (avcodec_receive_frame(dec_ctx_, frame_) == 0) {
             return 1;
         }

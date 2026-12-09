@@ -2,10 +2,10 @@
 // decoder.h — 共享解码核心 VideoDecoder
 //
 // 基于 FFmpeg 的视频解码器，被两个程序共用：
-//   - ascend_decoder    （CLI：本地文件 / RTSP → JPEG 取帧）
-//   - py_ascend_decoder_bind  （pybind11：RTSP → BGR numpy）
+//   - jetson_decoder              （CLI：本地文件 / RTSP → JPEG 取帧）
+//   - py_jetson_decoder_bind      （pybind11：RTSP → BGR numpy）
 //
-// 职责：打开输入、选择昇腾硬解（h264_ascend / h265_ascend）、
+// 职责：打开输入、选择 Jetson nvmpi 硬解（h264_nvmpi / hevc_nvmpi）、
 // 读取解码帧、按需像素格式 / 分辨率转换、RTSP 断流重连。
 // =============================================================
 #pragma once
@@ -24,8 +24,8 @@ extern "C" {
 
 // 解码器选择策略
 enum class DecoderChoice {
-    Auto,  // 优先昇腾硬解，失败回退软解（默认）
-    Hw,    // 强制昇腾硬解，找不到则失败
+    Auto,  // 优先 Jetson nvmpi 硬解，失败回退软解（默认）
+    Hw,    // 强制 nvmpi 硬解，找不到则失败
     Sw,    // 强制软解
 };
 
@@ -40,9 +40,10 @@ public:
     // ---- 配置（须在 open() 之前设置） ----
     void set_transport(const std::string& t);   // RTSP 传输协议 tcp/udp，默认 tcp
     void set_decoder_choice(DecoderChoice c);   // 默认 Auto
-    void set_device_id(int id);                 // 昇腾 device_id，默认 0
-    void set_channel_id(int id);                // vdec channel_id（<0=不设置交插件默认；多路需各给不同值）
+    void set_device_id(int id);                 // 保留 API 兼容；nvmpi 单设备，忽略
+    void set_channel_id(int id);                // 保留 API 兼容；nvmpi 不需要，忽略
     void set_decode_mode(int mode);             // 解码帧型：0=全解 1=仅I/P(丢B) 2=仅关键帧I；<0=用环境/默认
+                                                // 注：nvmpi 硬解不实现 skip_frame，硬解路径仍全解；软解回退路径生效
     void set_verbose(bool v);                   // 打印解码器信息到 stderr
     void set_log_prefix(const char* p);         // stderr 日志前缀（默认空）
     void set_max_reconnect(int n);              // 单次断流最大重连次数，默认 3
@@ -77,6 +78,9 @@ public:
     bool is_rtsp() const { return is_rtsp_; }
     bool used_hw() const { return used_hw_; }
     const char* decoder_name() const { return decoder_name_; }
+    // 最近一次送入解码器的包是否为关键帧。nvmpi 不设置 AVFrame 关键帧标志，
+    // 因此 py 模块 only_key_frame 过滤用此标志（软解仍以 AV_FRAME_FLAG_KEY 为准）。
+    bool last_packet_key() const { return last_pkt_key_; }
     int src_width() const { return src_w_; }
     int src_height() const { return src_h_; }
     AVPixelFormat src_pix_fmt() const { return src_pix_fmt_; }
@@ -109,6 +113,7 @@ private:
     AVPacket* pkt_ = nullptr;
     AVFrame* frame_ = nullptr;
     bool is_rtsp_ = false;
+    bool last_pkt_key_ = false;
 
     // 转换资源
     struct SwsContext* sws_ = nullptr;

@@ -1,66 +1,70 @@
 #!/bin/bash
 # =============================================================
-# build.sh — 构建 ascend_decoder 项目（三种产物：cli / py / lib）
+# build.sh — 构建 jetson_decoder 项目（三种产物：cli / py / lib）
 #
 # 用法：
 #   bash build.sh           # 默认 = cli
-#   bash build.sh cli       # 构建 CLI：ascend_decoder + libascend_decoder.so
-#   bash build.sh py        # 构建 Python 模块：py_ascend_decoder.so + libascend_decoder.so
-#   bash build.sh lib       # 只构建共享解码核心：libascend_decoder.so
+#   bash build.sh cli       # 构建 CLI：jetson_decoder + libjetson_decoder.so
+#   bash build.sh py        # 构建 Python 模块：py_jetson_decoder.so + libjetson_decoder.so
+#   bash build.sh lib       # 只构建共享解码核心：libjetson_decoder.so
 #   bash build.sh all       # cli + py 都构建
+#   FFMPEG_ROOT=/path/to/ffmpeg_nvmpi_aarch64 bash build.sh
 #
 # 构建树（中间文件，统一在 build/ 下，分 cpp / py 两个子目录）：
 #   build/cpp             cli / lib 的 cmake 构建树
 #   build/py              py 模块的 cmake 构建树
 #
 # 产物（统一输出到 build/ 根目录）：
-#   build/ascend_decoder        CLI 可执行文件
-#   build/libascend_decoder.so  共享解码核心（cli / py 均链接它，外部 C++ 也可链接）
-#   build/py_ascend_decoder.so  pybind11 模块
+#   build/jetson_decoder        CLI 可执行文件
+#   build/libjetson_decoder.so  共享解码核心（cli / py 均链接它，外部 C++ 也可链接）
+#   build/py_jetson_decoder.so  pybind11 模块
 #
-# CLI/lib 构建可用系统 FFmpeg；py 模块须在昇腾容器内
-# （如 nofar8.3RC1-20260811-df，链接 /app/ffmpeg-ascend）：
-#   - python3 + numpy + pybind11（pip install pybind11）
-#   - 昇腾 FFmpeg：/app/ffmpeg-ascend（含 h264_ascend/h265_ascend 硬解）
-#   - gcc / cmake
+# 依赖：
+#   - Jetson nvmpi FFmpeg（FFmpeg 6.0，含 h264_nvmpi/hevc_nvmpi 硬解），
+#     默认 /home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64
+#   - py 模块额外需要 python3 + numpy + pybind11 + g++/make
 # =============================================================
 set -e
 cd "$(dirname "$0")"
 
+FFMPEG_ROOT="${FFMPEG_ROOT:-/home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64}"
+
 build_lib() {
-    echo "==> 构建共享库: libascend_decoder.so"
+    echo "==> 构建共享库: libjetson_decoder.so"
     rm -rf build/cpp
     # 显式关掉 py 模块：避免默认 ON 的 option 让本构建也去要 pybind11
-    cmake -B build/cpp -S . -DBUILD_PY_MODULE=OFF -DASCEND_OUTPUT_DIR="${PWD}/build"
-    cmake --build build/cpp --target ascend_core -j"$(nproc)"
-    echo "产物: ${PWD}/build/libascend_decoder.so"
+    cmake -B build/cpp -S . -DBUILD_PY_MODULE=OFF \
+      -DFFMPEG_ROOT="$FFMPEG_ROOT" -DJETSON_OUTPUT_DIR="${PWD}/build"
+    cmake --build build/cpp --target jetson_core -j"$(nproc)"
+    echo "产物: ${PWD}/build/libjetson_decoder.so"
 }
 
 build_cli() {
-    echo "==> 构建 CLI: ascend_decoder + libascend_decoder.so"
+    echo "==> 构建 CLI: jetson_decoder + libjetson_decoder.so"
     rm -rf build/cpp
-    # 显式关掉 py 模块：避免默认 ON 的 option 让 CLI 构建也去要 pybind11
-    cmake -B build/cpp -S . -DBUILD_PY_MODULE=OFF -DASCEND_OUTPUT_DIR="${PWD}/build"
-    cmake --build build/cpp --target ascend_decoder -j"$(nproc)"
-    echo "产物: ${PWD}/build/ascend_decoder, ${PWD}/build/libascend_decoder.so"
+    cmake -B build/cpp -S . -DBUILD_PY_MODULE=OFF \
+      -DFFMPEG_ROOT="$FFMPEG_ROOT" -DJETSON_OUTPUT_DIR="${PWD}/build"
+    cmake --build build/cpp --target jetson_decoder -j"$(nproc)"
+    echo "产物: ${PWD}/build/jetson_decoder, ${PWD}/build/libjetson_decoder.so"
 }
 
 build_py() {
-    echo "==> 构建 Python 模块: py_ascend_decoder.so + libascend_decoder.so"
+    echo "==> 构建 Python 模块: py_jetson_decoder.so + libjetson_decoder.so"
     PYBIND11_DIR="$(python3 -m pybind11 --cmakedir)"
-    export PKG_CONFIG_PATH="/app/ffmpeg-ascend/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
 
     rm -rf build/py
     cmake -B build/py -S . \
       -DBUILD_PY_MODULE=ON \
+      -DFFMPEG_ROOT="$FFMPEG_ROOT" \
       -Dpybind11_DIR="$PYBIND11_DIR" \
-      -DASCEND_OUTPUT_DIR="${PWD}/build"
-    cmake --build build/py --target py_ascend_decoder -j"$(nproc)"
+      -DJETSON_OUTPUT_DIR="${PWD}/build"
+    cmake --build build/py --target py_jetson_decoder -j"$(nproc)"
 
     echo "============================================================"
-    echo "产物: ${PWD}/build/py_ascend_decoder.so, ${PWD}/build/libascend_decoder.so"
-    echo "部署：两者一起拷贝到盒子上（libascend_decoder.so 须与 py_ascend_decoder.so 同目录），"
-    echo "      并确保 LD_LIBRARY_PATH 含 /app/ffmpeg-ascend/lib 与昇腾运行库。"
+    echo "产物: ${PWD}/build/py_jetson_decoder.so, ${PWD}/build/libjetson_decoder.so"
+    echo "部署：两者一起拷贝到目标机（libjetson_decoder.so 须与 py_jetson_decoder.so 同目录）。"
+    echo "      构建产物已带 rpath 指向 ${FFMPEG_ROOT}/new-libs；"
+    echo "      若目录变化，需设置 LD_LIBRARY_PATH 包含该目录及 Jetson multimedia 库。"
     echo "============================================================"
 }
 

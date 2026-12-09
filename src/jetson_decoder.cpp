@@ -1,17 +1,17 @@
 // =============================================================
-// ascend_decoder — 基于 FFmpeg 的昇腾硬解码取帧工具
+// jetson_decoder — 基于 FFmpeg 的 Jetson nvmpi 硬解码取帧工具
 //
-// 使用昇腾硬件解码器（h264_ascend / h265_ascend）解码本地视频或 RTSP 流，
-// 按“保存时刻”命名，把画面保存为 JPEG 图片到本地目录。
+// 使用 Jetson nvmpi 硬件解码器（h264_nvmpi / hevc_nvmpi，基于 NVDEC + VIC）
+// 解码本地视频或 RTSP 流，按“保存时刻”命名，把画面保存为 JPEG 图片到本地目录。
 //
 // 解码核心（打开/硬解/重连/转换）见 decoder.h / decoder.cpp，
-// 与 py_ascend_decoder 共用；本文件只负责 CLI 参数解析、JPEG 编码与存图。
+// 与 py_jetson_decoder 共用；本文件只负责 CLI 参数解析、JPEG 编码与存图。
 //
 // 用法示例：
-//   ascend_decoder -i input.mp4                 # 本地文件，每秒存 1 张
-//   ascend_decoder -i rtsp://ip:8554/live -o s  # RTSP 流，存到 s/
-//   ascend_decoder -i input.mp4 -f 0 -n 10      # 保存前 10 帧（每帧都存）
-//   ascend_decoder -i input.mp4 --hw            # 强制昇腾硬解
+//   jetson_decoder -i input.mp4                 # 本地文件，每秒存 1 张
+//   jetson_decoder -i rtsp://ip:8554/live -o s  # RTSP 流，存到 s/
+//   jetson_decoder -i input.mp4 -f 0 -n 10      # 保存前 10 帧（每帧都存）
+//   jetson_decoder -i input.mp4 --hw            # 强制 nvmpi 硬解
 // =============================================================
 #include "decoder.h"
 
@@ -33,7 +33,7 @@ void signal_handler(int sig) {
 static void print_help(const char* prog) {
     printf(
         "用法: %s -i <输入> [选项]\n"
-        "基于 FFmpeg 的昇腾硬解码取帧工具：解码后按保存时间命名保存 JPEG 图片。\n"
+        "基于 FFmpeg/Jetson nvmpi 的硬解码取帧工具：解码后按保存时间命名保存 JPEG 图片。\n"
         "\n"
         "必填:\n"
         "  -i <input>      输入：本地视频文件 或 rtsp:// 地址\n"
@@ -43,8 +43,8 @@ static void print_help(const char* prog) {
         "  -n <count>      最多保存张数，0 = 不限（默认 0）\n"
         "  -q <1-31>       JPEG 质量，越小越清晰（默认 2）\n"
         "  -t <tcp|udp>    RTSP 传输协议（默认 tcp）\n"
-        "  --hw            强制使用昇腾硬件解码器（找不到则报错退出）\n"
-        "  --device-id <id> 昇腾解码设备号（默认 0，多卡时指定用哪块 NPU）\n"
+        "  --hw            强制使用 nvmpi 硬件解码器（找不到则报错退出）\n"
+        "  --device-id <id> 保留参数（nvmpi 单设备，忽略）\n"
         "  -v              详细日志\n"
         "  -h, --help      显示帮助\n",
         prog);
@@ -167,7 +167,7 @@ int main(int argc, char* argv[]) {
     // ---------- 参数解析（手动解析，无第三方依赖） ----------
     std::string input, outdir = "captures", transport = "tcp";
     int interval_s = 1, max_saves = 0, quality = 2, reconnect_n = 3;
-    int device_id = 0;                     // 昇腾解码设备号（默认 0）
+    int device_id = 0;                     // 保留参数（nvmpi 单设备，忽略）
     bool force_hw = false, verbose = false;
 
     for (int i = 1; i < argc; i++) {
