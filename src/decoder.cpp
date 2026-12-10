@@ -84,8 +84,8 @@ bool VideoDecoder::open(const std::string& input, std::string* err) {
                 input.rfind("rtsps://", 0) == 0);
     net_inc();
     net_inited_ = true;
-    if (open_stream() < 0) {
-        if (err) err->assign("打开输入失败");
+    if (open_stream(err) < 0) {
+        if (err && err->empty()) err->assign("打开输入失败");
         close();
         return false;
     }
@@ -110,6 +110,8 @@ void VideoDecoder::close_stream() {
     used_hw_ = false;
     decoder_name_ = "none";
     last_pkt_key_ = false;
+    draining_ = false;
+    pending_key_frame_ = 0;
 }
 
 void VideoDecoder::free_sws() {
@@ -220,7 +222,7 @@ int VideoDecoder::open_decoder() {
     return 0;
 }
 
-int VideoDecoder::open_stream() {
+int VideoDecoder::open_stream(std::string* err) {
     close_stream();   // 释放上一次打开的残留
     AVFormatContext* i = nullptr;
     AVDictionary* opts = nullptr;
@@ -235,11 +237,14 @@ int VideoDecoder::open_stream() {
     int ret = avformat_open_input(&i, input_.c_str(), nullptr, &opts);
     av_dict_free(&opts);
     if (ret < 0) {
-        fprintf(stderr, "%s打开输入失败: %s\n", prefix_.c_str(),
-                av_err(ret).c_str());
+        const std::string msg = "打开输入失败: " + av_err(ret);
+        fprintf(stderr, "%s%s\n", prefix_.c_str(), msg.c_str());
+        if (err) *err = msg;
         return -1;
     }
-    i->flags |= AVFMT_FLAG_NOBUFFER;   // 低延迟：减少解复用器内部缓冲
+    // 注意：不要设置 AVFMT_FLAG_NOBUFFER。实测（JetPack 6 + nvmpi）该标志会让
+    // NvMMLite 的 capture 线程在解到 40+ 帧后报 VideoErrorInfo_NullFrameBuffer
+    // 并停止出帧，后续包被静默丢弃（ffmpeg CLI 未设该标志，可正常解完整文件）。
     for (unsigned k = 0; k < i->nb_streams; k++) {
         if (i->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
             vidx = (int)k;
@@ -248,6 +253,7 @@ int VideoDecoder::open_stream() {
     }
     if (vidx < 0) {
         fprintf(stderr, "%s未找到视频流\n", prefix_.c_str());
+        if (err) *err = "未找到视频流";
         avformat_close_input(&i);
         return -1;
     }
@@ -264,8 +270,11 @@ int VideoDecoder::open_stream() {
         if (p->width <= 0 || p->height <= 0) need_probe = true;
     }
     if (need_probe) {
-        if (avformat_find_stream_info(i, nullptr) < 0) {
-            fprintf(stderr, "%s获取流信息失败\n", prefix_.c_str());
+        ret = avformat_find_stream_info(i, nullptr);
+        if (ret < 0) {
+            const std::string msg = "获取流信息失败: " + av_err(ret);
+            fprintf(stderr, "%s%s\n", prefix_.c_str(), msg.c_str());
+            if (err) *err = msg;
             avformat_close_input(&i);
             return -1;
         }
@@ -274,6 +283,7 @@ int VideoDecoder::open_stream() {
     ifmt_ = i;
     video_idx_ = vidx;
     if (open_decoder() < 0) {
+        if (err) *err = "打开解码器失败（详见 stderr 日志）";
         avformat_close_input(&i);
         ifmt_ = nullptr;
         video_idx_ = -1;
@@ -297,11 +307,57 @@ int VideoDecoder::open_stream() {
 
 int VideoDecoder::read_frame() {
     if (!ifmt_ || !dec_ctx_) return 0;   // 未打开 / 已断开
-    while (true) {
+
+    for (;;) {
+        // 1) 先把解码器里已就绪的帧取完（含 EOF flush 后的尾帧）。
+        //    每次调用只返回一帧，保证调用方处理帧的时候不丢帧；解码器内部
+        //    队列始终有界，避免 nvmpi 输出缓冲把 send_packet 逼到 EAGAIN。
+        for (;;) {
+            const int r = avcodec_receive_frame(dec_ctx_, frame_);
+            if (r == 0) {
+                // nvmpi 的 AVFrame 不带关键帧标志：用“关键包后的第一帧”标记
+                last_pkt_key_ = (pending_key_frame_ > 0);
+                if (pending_key_frame_ > 0) pending_key_frame_ = 0;
+                return 1;
+            }
+            if (r == AVERROR(EAGAIN)) break;   // 需要更多输入
+            if (r == AVERROR_EOF) {            // flush 完成
+                close_stream();
+                return 0;
+            }
+            // 其它错误（坏包/解码失败）：不直接断流，继续取下一帧
+            if (verbose_)
+                fprintf(stderr, "%s解码错误: %s\n", prefix_.c_str(),
+                        av_err(r).c_str());
+        }
+        if (draining_) {
+            close_stream();
+            return 0;
+        }
+
+        // 2) 读下一个视频包并送入解码器。
         int ret = av_read_frame(ifmt_, pkt_);
+        if (ret == AVERROR_EOF) {
+            // 本地文件尾：nvmpi 是异步解码（内部 capture 线程 + 非阻塞取帧），
+            // 送 NULL flush 前先等一下，让管线里已提交的包解完。否则第一次
+            // flush 时帧池可能还是空的，FFmpeg 会立即置 draining_done 并
+            // 丢掉尾部帧（短片实测从 22 帧降到 4 帧）。RTSP 断流走下面的
+            // 错误分支，不走这里。
+            if (verbose_)
+                fprintf(stderr, "%s解复用 EOF，等待解码管线排空后 flush\n",
+                        prefix_.c_str());
+            draining_ = true;
+            pending_key_frame_ = 0;
+            av_usleep(100000);   // 100ms，覆盖 nvmpi 输出管线深度
+            avcodec_send_packet(dec_ctx_, nullptr);
+            continue;
+        }
         if (ret < 0) {
+            if (verbose_)
+                fprintf(stderr, "%s读包失败（断流）: %s\n", prefix_.c_str(),
+                        av_err(ret).c_str());
             av_packet_unref(pkt_);
-            // 读失败 = 流断开 / EOF：释放解码资源，调用方走 reconnect 或退出
+            // 读失败 = 断流：释放解码资源，调用方走 reconnect 或退出
             close_stream();
             return 0;
         }
@@ -309,15 +365,25 @@ int VideoDecoder::read_frame() {
             av_packet_unref(pkt_);
             continue;
         }
-        // nvmpi 不设置 AVFrame 关键帧标志，记录输入包的关键帧标志供上层过滤。
+
         const bool pkt_key = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
-        int sr = avcodec_send_packet(dec_ctx_, pkt_);
+
+        ret = avcodec_send_packet(dec_ctx_, pkt_);
         av_packet_unref(pkt_);
-        if (sr < 0) continue;
-        last_pkt_key_ = pkt_key;
-        while (avcodec_receive_frame(dec_ctx_, frame_) == 0) {
-            return 1;
+        if (ret == AVERROR(EAGAIN)) {
+            // 理论上不会发生（上面已排空）；保守起见回到 drain 再试。
+            continue;
         }
+        if (ret < 0) {
+            if (verbose_)
+                fprintf(stderr, "%s送包失败: %s\n", prefix_.c_str(),
+                        av_err(ret).c_str());
+            continue;
+        }
+        // 关键帧标记只能由关键包置位，不能因后续非关键包清零：nvmpi 送完关键包后
+        // 往往先返回 EAGAIN，下一轮很快会再读/送一个非关键包，若在此处清零就会把
+        // 尚未吐出的关键帧误标成非关键帧（only_key_frame=1 时表现为一直取不到帧）。
+        if (pkt_key) pending_key_frame_ = 1;
     }
 }
 

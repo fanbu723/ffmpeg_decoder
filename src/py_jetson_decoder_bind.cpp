@@ -159,11 +159,11 @@ void RtspDecoder::worker_loop() {
         const int r = decoder_->read_frame();   // 全速消费，socket 不积压
         if (r != 1) continue;                   // 断流：下轮重连
         const AVFrame* f = decoder_->frame();
-        // nvmpi 不设置 AVFrame 关键帧标志：用输入包标志（last_packet_key）兼容；
-        // 软解仍以 AV_FRAME_FLAG_KEY 为准。
-        const bool frame_is_key = (f->flags & AV_FRAME_FLAG_KEY) != 0;
-        bool should = (!only_key_frame_ || frame_is_key ||
-                       decoder_->last_packet_key());
+        // 关键帧过滤：FFmpeg 6.0 的 AVFrame 只有 key_frame 字段（AV_FRAME_FLAG_KEY
+        // 是 6.1 才加的），且 nvmpi 不设置它；统一用解码核心维护的
+        // “关键包后的第一帧”标志（软/硬解都适用）。
+        const bool frame_is_key = decoder_->last_packet_key();
+        bool should = (!only_key_frame_ || frame_is_key);
         // 限速：只按需转码/送槽，避免多路全速 1080p 转 BGR 打满 CPU 使
         // “最新帧”落后实时越来越远（延迟爬升）。decode_frame 取到的始终是
         // 最近一次转好的帧，落后有界（≤1/worker_max_fps_）。

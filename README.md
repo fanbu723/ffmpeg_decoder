@@ -25,7 +25,7 @@
 - CLI 按保存时刻命名图片：`YYYYMMDD_HHMMSS_mmm_seq.jpg`
 - JPEG 输出用 FFmpeg 内置 `mjpeg` 编码器，无第三方依赖
 - py 模块后台线程持续消费流（socket 不积压），`decode_frame()` 返回**最新一帧**（BGR numpy）
-- `only_key_frame` 用输入包关键帧标志过滤（兼容 nvmpi 不设置 AVFrame 关键帧标志）
+- `only_key_frame` 用“关键包后的第一帧”标记过滤（兼容 nvmpi 异步取帧、不设置 AVFrame 关键帧标志）
 - 可选 RTSP 传输协议、JPEG 质量、保存间隔/张数、输出分辨率
 
 ## 依赖
@@ -136,7 +136,8 @@ decoder.release()
 - 构造函数内释放 GIL，几十路并发构造不会在 GIL 上串行排队。
 - 后台线程持续 `read_frame` 全速消费，socket 不积压；`decode_frame()` 返回最新帧槽。
 - `target_fps` 只限制“转 BGR/送槽”频率，不减少解码量。
-- `only_key_frame=1` 用 `AV_PKT_FLAG_KEY` 过滤（nvmpi 的 `AVFrame` 不带关键帧标志）。
+- `only_key_frame=1` 用解码核心维护的“关键包后的第一帧”标记过滤（nvmpi 异步取帧，
+  且 `AVFrame` 不带关键帧标志；标记只由关键包置位，不会被后续非关键包清除）。
 - RTSP 打开时**不设置 `allowed_media_types`**（默认建全部轨），避免海康 openUrl 网关
   在 PLAY 阶段返回 500（详见 `docs/rtsp_play500/README.md`）。
 
@@ -205,7 +206,23 @@ captures/20260901_143523_012_0000.jpg
 3. CLI：按保存间隔选帧，`swscale` 转 JPEG 像素格式后用内置 `mjpeg` 编码器写文件
 4. py：后台线程持续解码，`convert` 转 BGR24 放入最新帧槽；`decode_frame()` 取最新帧
 5. RTSP 断流自动重连（带退避；预算耗尽抛 `RuntimeError` 或退出）
-6. `Ctrl+C` 安全退出并打印统计
+6. 本地文件到尾：先等待解码管线排空，再送 flush 包取尽尾帧
+7. `Ctrl+C` 安全退出并打印统计
+
+### 实现要点与坑
+
+- **不要给解复用器设 `AVFMT_FLAG_NOBUFFER`**：实测（JetPack 6 + 2024 版 nvmpi）会在解到
+  40+ 帧后让 NvMMLite 的 capture 线程报 `VideoErrorInfo_NullFrameBuffer` 并停止出帧，
+  后续包被静默丢弃。本仓库已移除该标志。
+- **nvmpi 是异步、非阻塞取帧**（内部 capture 线程 + 帧池），所以文件尾会丢极少量帧：
+  10s/30fps 测试片 300 帧可解 296，30 帧短片可解 22（`ffmpeg` CLI 同样转速下只有 5）。
+- **读包/收帧循环**先排空解码器已就绪的帧再读下一包，避免发送被逼到 `EAGAIN`
+  后丢包堆积（旧实现会一直丢包直到读失败）。
+- **关键帧标志**：FFmpeg 6.0 的 `AVFrame` 只有 `key_frame`，没有 `AV_FRAME_FLAG_KEY`
+  （6.1 才加），且 nvmpi 不设置它；`only_key_frame` 统一用解码核心维护的
+  “关键包后的第一帧”标志（软/硬解通用）。该标志**只由关键包置位，不因后续
+  非关键包清零**：nvmpi 送完关键包后往往先返回 `EAGAIN`，若按“最近送包”
+  更新，会把尚未吐出的关键帧误标成非关键帧（`only_key_frame=1` 时一直取不到帧）。
 
 > 解码始终是“全量解码 + 选择性输出”：H.264/H.265 的 P/B 帧依赖前序参考帧，
 > 无法只解码目标帧。具体见上文 `decode_mode` 说明。

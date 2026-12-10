@@ -78,8 +78,9 @@ public:
     bool is_rtsp() const { return is_rtsp_; }
     bool used_hw() const { return used_hw_; }
     const char* decoder_name() const { return decoder_name_; }
-    // 最近一次送入解码器的包是否为关键帧。nvmpi 不设置 AVFrame 关键帧标志，
-    // 因此 py 模块 only_key_frame 过滤用此标志（软解仍以 AV_FRAME_FLAG_KEY 为准）。
+    // 最近一次返回的帧是否来自关键包。nvmpi 不设置 AVFrame 关键帧标志，
+    // 因此 py 模块 only_key_frame 过滤用此标志（软解也用同一标志）。
+    // 实现：送入关键包后，解码器吐出的第一帧记为关键帧。
     bool last_packet_key() const { return last_pkt_key_; }
     int src_width() const { return src_w_; }
     int src_height() const { return src_h_; }
@@ -87,7 +88,7 @@ public:
 
 private:
     std::string av_err(int err);   // av_strerror 包装
-    int open_stream();             // 实际打开（open/reconnect 复用）
+    int open_stream(std::string* err = nullptr);   // 实际打开（open/reconnect 复用）
     int open_decoder();            // 选择并打开解码器
     void close_stream();           // 释放解码资源（保留网络引用）
     void free_sws();
@@ -114,6 +115,8 @@ private:
     AVFrame* frame_ = nullptr;
     bool is_rtsp_ = false;
     bool last_pkt_key_ = false;
+    bool draining_ = false;        // 已送 flush(NULL) 包，正在取尾帧
+    int pending_key_frame_ = 0;    // 刚送入关键包：下一帧标记为关键帧
 
     // 转换资源
     struct SwsContext* sws_ = nullptr;
