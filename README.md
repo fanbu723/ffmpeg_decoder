@@ -31,19 +31,34 @@
 ## 依赖
 
 - **FFmpeg**：`ffmpeg_nvmpi_aarch64`（FFmpeg 6.0 + nvmpi 解码器）
-  默认路径 `/home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64`
-  （`include/` + `new-libs/`：`libavcodec.so.60`、`libnvmpi.so.1` 等）
+  默认优先使用本仓库自编版本 `temp/ffmpeg/build/ffmpeg-nvmpi`
+  （由 `temp/ffmpeg/ffmpeg_build.jetson.sh` 生成，`include/` + `lib/`），
+  其次旧预编译包 `/home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64`
+  （`include/` + `new-libs/`）。两种库目录布局都支持。
 - Jetson Multimedia API 运行库（`libnvbufsurface`、`libnvjpeg`、V4L2 NVDEC 等，
   位于 `/usr/lib/aarch64-linux-gnu/nvidia`）
 - CMake >= 3.10，GCC（C++14）
-- py 模块额外需要：`python3`、`numpy`、`pybind11`（`pip install pybind11` 或
-  `apt install pybind11-dev`）、`g++`、`make`
+- py 模块额外需要：`python3-dev`、`python3-numpy`、`pybind11-dev`（或 `pip install pybind11`）
 
 可用 `FFMPEG_ROOT` 环境变量或 `-DFFMPEG_ROOT=...` 覆盖 FFmpeg 路径。
-构建产物带 `rpath` 指向 `${FFMPEG_ROOT}/new-libs` 与 `$ORIGIN`，运行时无需额外配置即可加载。
+构建产物带 `rpath` 指向 `${FFMPEG_ROOT}` 的库目录与 `$ORIGIN`，运行时无需额外配置即可加载。
 
 ## 构建
 
+在容器 `ffmpeg_decoder` 内（项目挂载在 `/work`，与 `docker-compose.yaml` 一致）：
+
+```bash
+docker exec -it ffmpeg_decoder bash
+docker exec ffmpeg_decoder bash -lc 'cd /work && bash build.sh all'
+```
+
+首次构建 py 模块前，在容器内装依赖：
+
+```bash
+apt-get update && apt-get install -y python3-dev python3-numpy pybind11-dev
+```
+
+构建命令：
 ```bash
 bash build.sh           # 默认 cli
 bash build.sh cli       # CLI：build/jetson_decoder + build/libjetson_decoder.so
@@ -128,7 +143,7 @@ decoder.release()
 ### 部署
 
 把 `py_jetson_decoder.so` 与 `libjetson_decoder.so` 一起拷贝到目标机同一目录
-（如某个 PYTHONPATH 目录），确认能加载 `${FFMPEG_ROOT}/new-libs` 与 Jetson multimedia
+（如某个 PYTHONPATH 目录），确认能加载 `${FFMPEG_ROOT}` 下的库与 Jetson multimedia
 库后重启业务即可。模块已去掉 Python ABI 后缀，文件名固定为 `py_jetson_decoder.so`。
 
 ### 解码模式（decode_mode）说明

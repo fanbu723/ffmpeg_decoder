@@ -13,11 +13,18 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${JETSON_OUTPUT_DIR})
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${JETSON_OUTPUT_DIR})
 
 # ---- FFmpeg（Jetson nvmpi 定制版，FFmpeg 6.0）----
-# 使用 FFMPEG_ROOT 指向包含 include/ 与 new-libs/ 的安装目录。
-# 优先命令行 -DFFMPEG_ROOT=...，其次环境变量 FFMPEG_ROOT，最后用默认路径。
+# FFMPEG_ROOT 解析顺序：
+#   1) -DFFMPEG_ROOT=...
+#   2) 环境变量 FFMPEG_ROOT
+#   3) 本仓库内自编 FFmpeg：temp/ffmpeg/build/ffmpeg-nvmpi
+#      （由 temp/ffmpeg/ffmpeg_build.jetson.sh 生成；容器内挂载为 /work）
+#   4) 旧默认路径（nfr-alg-rt 的预编译包）
 if(NOT FFMPEG_ROOT)
     if(DEFINED ENV{FFMPEG_ROOT})
         set(FFMPEG_ROOT "$ENV{FFMPEG_ROOT}")
+    elseif(EXISTS
+           "${CMAKE_CURRENT_SOURCE_DIR}/temp/ffmpeg/build/ffmpeg-nvmpi/include/libavcodec/avcodec.h")
+        set(FFMPEG_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/temp/ffmpeg/build/ffmpeg-nvmpi")
     else()
         set(FFMPEG_ROOT
             "/home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64")
@@ -26,11 +33,27 @@ endif()
 message(STATUS "使用 FFmpeg: ${FFMPEG_ROOT}")
 
 set(FFMPEG_INCLUDE_DIR "${FFMPEG_ROOT}/include")
-set(FFMPEG_LIB_DIR "${FFMPEG_ROOT}/new-libs")
+
+# 库目录布局：预编译包用 new-libs/，本仓库自编 FFmpeg 用 lib/，两者都支持。
+set(FFMPEG_LIB_DIR "")
+foreach(_ff_lib_candidate "${FFMPEG_ROOT}/new-libs" "${FFMPEG_ROOT}/lib")
+    if(EXISTS "${_ff_lib_candidate}")
+        file(GLOB _ff_probe "${_ff_lib_candidate}/libavcodec.so*")
+        if(_ff_probe)
+            set(FFMPEG_LIB_DIR "${_ff_lib_candidate}")
+            break()
+        endif()
+    endif()
+endforeach()
 
 if(NOT EXISTS "${FFMPEG_INCLUDE_DIR}/libavcodec/avcodec.h")
     message(FATAL_ERROR "找不到 FFmpeg 头文件: ${FFMPEG_INCLUDE_DIR}")
 endif()
+if(NOT FFMPEG_LIB_DIR)
+    message(FATAL_ERROR
+        "在 ${FFMPEG_ROOT} 下找不到 new-libs/ 或 lib/（libavcodec.so*）")
+endif()
+message(STATUS "使用 FFmpeg 库目录: ${FFMPEG_LIB_DIR}")
 
 find_library(AVCODEC_LIB avcodec PATHS "${FFMPEG_LIB_DIR}" NO_DEFAULT_PATH)
 find_library(AVFORMAT_LIB avformat PATHS "${FFMPEG_LIB_DIR}" NO_DEFAULT_PATH)

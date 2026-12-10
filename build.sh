@@ -20,14 +20,27 @@
 #   build/py_jetson_decoder.so  pybind11 模块
 #
 # 依赖：
-#   - Jetson nvmpi FFmpeg（FFmpeg 6.0，含 h264_nvmpi/hevc_nvmpi 硬解），
-#     默认 /home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64
-#   - py 模块额外需要 python3 + numpy + pybind11 + g++/make
+#   - Jetson nvmpi FFmpeg（FFmpeg 6.0，含 h264_nvmpi/hevc_nvmpi 硬解）
+#     默认优先本仓库自编的 temp/ffmpeg/build/ffmpeg-nvmpi，
+#     否则回退 /home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64
+#   - py 模块额外需要 python3-dev + python3-numpy + pybind11-dev + g++/make
 # =============================================================
 set -e
 cd "$(dirname "$0")"
 
-FFMPEG_ROOT="${FFMPEG_ROOT:-/home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64}"
+# FFmpeg 路径解析：
+#   1) 环境变量 FFMPEG_ROOT
+#   2) 本仓库自编 FFmpeg：temp/ffmpeg/ffmpeg_build.jetson.sh 的产物
+#      （容器内即 /work/temp/ffmpeg/build/ffmpeg-nvmpi）
+#   3) 旧默认预编译包路径
+if [ -z "${FFMPEG_ROOT:-}" ]; then
+    if [ -f "$PWD/temp/ffmpeg/build/ffmpeg-nvmpi/include/libavcodec/avcodec.h" ]; then
+        FFMPEG_ROOT="$PWD/temp/ffmpeg/build/ffmpeg-nvmpi"
+    else
+        FFMPEG_ROOT=/home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64
+    fi
+fi
+echo "==> 使用 FFmpeg: $FFMPEG_ROOT"
 
 build_lib() {
     echo "==> 构建共享库: libjetson_decoder.so"
@@ -63,7 +76,7 @@ build_py() {
     echo "============================================================"
     echo "产物: ${PWD}/build/py_jetson_decoder.so, ${PWD}/build/libjetson_decoder.so"
     echo "部署：两者一起拷贝到目标机（libjetson_decoder.so 须与 py_jetson_decoder.so 同目录）。"
-    echo "      构建产物已带 rpath 指向 ${FFMPEG_ROOT}/new-libs；"
+    echo "      构建产物已带 rpath 指向 ${FFMPEG_ROOT} 的库目录；"
     echo "      若目录变化，需设置 LD_LIBRARY_PATH 包含该目录及 Jetson multimedia 库。"
     echo "============================================================"
 }

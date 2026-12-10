@@ -1,0 +1,31 @@
+services:
+  ffmpeg_decoder:
+    image: ubuntu:22.04
+    pull_policy: never
+    container_name: ffmpeg_decoder
+    restart: unless-stopped
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "200m"
+        max-file: "7"
+        compress: "true"
+    network_mode: host
+    ipc: host
+    runtime: nvidia
+    cap_add:
+      - SYS_TIME
+      - SYS_ADMIN
+    volumes:
+      - .:/work
+      - /home:/home
+      - /etc/localtime:/etc/localtime.host:ro
+      - /usr/src/jetson_multimedia_api:/usr/src/jetson_multimedia_api:ro
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - TZ=:/etc/localtime.host
+    working_dir: /work
+    command: tail -f /dev/null
+    # command: bash run.sh
