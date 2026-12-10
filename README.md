@@ -167,6 +167,13 @@ python3 test/repro_py_videodec_jetson.py --url rtsp://ip:554/openUrl/xxxx
 
 # 并发硬解上限探针
 python3 test/probe_hw_concurrency.py --url rtsp://ip:554/openUrl/xxxx --streams 8
+
+# 统计流的 I/P/B 帧占比（根治 “为什么有 B 帧/是否有 B 帧” 的疑问）
+# 编译：见 test/bframe_ratio.cpp 头部注释
+/tmp/bframe_ratio rtsp://ip:554/Streaming/Channels/1401 15 tcp
+
+# 只解复用（不解码）：测包到达速率 / 码率，区分“源端帧率不足”与“本机解码跟不上”
+/tmp/bframe_ratio rtsp://ip:554/Streaming/Channels/1401 15 tcp --no-decode
 ```
 
 ## 图片命名
