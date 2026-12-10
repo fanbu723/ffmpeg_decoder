@@ -191,6 +191,11 @@ nvmpi/NVDEC 在**单次硬解会话内**会缓慢累积 NvBuffer / dma-buf 与 `
 python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
     --streams 60 --target-fps 2 --runtime 150 --inject-every 20 --decoder auto
 
+# “N 路 + 固定 2fps” 容量阶梯（逐级加压，输出每级硬解数与实际交付帧率）
+python3 test/probe_fps_capacity.py \
+    --url rtsp://192.168.6.20:8556/nfr265/0002 \
+    --levels 8,16,24,32,36 --target-fps 2 --warmup 12 --measure 12 --stop-on-fail
+
 # 现场复现 / 出帧验证
 python3 test/repro_py_videodec_jetson.py --url rtsp://ip:554/openUrl/xxxx
 
@@ -204,6 +209,32 @@ python3 test/probe_hw_concurrency.py --url rtsp://ip:554/openUrl/xxxx --streams 
 # 只解复用（不解码）：测包到达速率 / 码率，区分“源端帧率不足”与“本机解码跟不上”
 /tmp/bframe_ratio rtsp://ip:554/Streaming/Channels/1401 15 tcp --no-decode
 ```
+
+## 容量参考（实测）
+
+环境：Orin NX 16G（8 核，1×NVDEC），容器 `ffmpeg_decoder`，源流
+`rtsp://192.168.6.20:8556/nfr265/0002`（**HEVC 1920×1080@25fps**），
+`target_fps=2`，逐级常驻加压（
+`test/probe_fps_capacity.py --levels 4,...,40 --stop-on-fail`）：
+
+| 并发 | 硬解 | 实际交付 | 开流后可用内存 | 备注 |
+|------|------|----------|----------------|------|
+| 8   | 8/8   | 2.0 fps | ~3.7 GB | 稳 |
+| 16  | 16/16 | ~1.9 fps | ~2.2 GB | 稳 |
+| 24  | 24/24 | ~1.8 fps | ~1.3 GB | 稳 |
+| 32  | 32/32 | ~1.75 fps | ~0.37 GB | **技术上限**（全硬解、交付达标，但内存已很紧）|
+| 36  | 36/36 | 0.33~0.66 fps | ~0.28 GB | 越过拐点：NVDEC 吞吐不足，源端出现 RTP cseq 告警 |
+
+说明：
+
+- 这里每一路都是**全量硬解**（源 25fps 全部解码），`target_fps` 只限制“转 BGR/送槽”，
+  所以 2fps 场景不会降低 VDEC 负载。
+- 拐点由两个因素共同决定：**NVDEC 吞吐**（≈800 fps@1080p，32×25=800 已打满；
+  36×25=900 超出就会掉帧）与**内存**（nvmpi 每路固定分配帧池 + capture buffer，
+  1080p 约 60~100MB/路）。降分辨率（如 720p）或空闲机器可再多开。
+- 测试用的是同一个 URL，36 路时源端开始报 `RTP: PT=60: bad cseq`，真实多摄像头
+  场景每路一个源，网络侧压力另计；本机解码侧上限不变。
+- 探针带 `--min-free-mb` 保护，避免把整机内存吃穿。
 
 ## 图片命名
 
@@ -264,10 +295,16 @@ ascend_decoder/
 
 ## 验证记录
 
-在 `nofar-ai-box_jetson-test-20261124` 容器内、链接仓库指定的
-`ffmpeg_nvmpi_aarch64` 实测：
+2026-12 在容器 `ffmpeg_decoder` 内（JP6 / Orin，链接仓库自编的
+`temp/ffmpeg/build/ffmpeg-nvmpi`）实测：
 
-- CLI：本地 H.264 / H.265 测试片，`--hw` 成功调用 `h264_nvmpi` / `hevc_nvmpi` 解码并输出 JPEG。
-- `py_jetson_decoder`：`hw` 模式解码本地 H.264/H.265，返回 `(H,W,3) uint8` BGR；
-  `sw` 模式与 `only_key_frame=1` 均正常。
-- RTSP 打开参数：`timeout=5000000` 生效，连接拒绝时快速失败。
+- 构建：`bash build.sh cli` / `bash build.sh py` 均一次通过（py 需 `python3-dev`、
+  `python3-numpy`、`pybind11-dev`）。
+- CLI：1080p H.264 测试片 `--hw` 调用 `h264_nvmpi` 解码并输出 JPEG；
+  完整文件解码 296/300 帧（与 `ffmpeg` CLI 一致，尾帧受 nvmpi 异步取帧限制）；
+  30 帧短片解码 22 帧（`ffmpeg` CLI 仅 5 帧，本实现的排空+flush 已明显优于它）。
+- 周期性重建：`JETSON_DEC_REBUILD_SEC=0.2` 连续重建十几轮，解码持续可用、不崩溃。
+- `only_key_frame=1` 与高频重建（`0.2s`）组合下持续取帧正常（异步取帧导致的
+  关键帧漏标已修复）。
+- `py_jetson_decoder`：`hw` 模式解码本地 H.264，`decode_frame()` 返回
+  `(H,W,3) uint8` BGR；持续 2.5s 解码 225 帧；`release()` 正常释放。
