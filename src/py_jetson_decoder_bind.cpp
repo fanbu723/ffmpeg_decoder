@@ -258,6 +258,12 @@ PYBIND11_MODULE(py_jetson_decoder, m) {
     // 60 路并发时 FFmpeg 的 swscaler 等 WARNING 会刷屏；只保留 ERROR。
     av_log_set_level(AV_LOG_ERROR);
 
+    // 预加载 numpy：pybind11 的 numpy 接口是“首次用到时才 import”的懒初始化。
+    // 如果首次 import 发生在后台线程里（多路并发构造/取帧时很常见），CPython 的
+    // 导入锁 + GIL 会死锁：多个线程全卡在 numpy/core/multiarray.py 的导入链上，
+    // 主线程也拿不到 GIL。在模块导入（通常主线程）时先 import 一次即可规避。
+    py::module_::import("numpy");
+
     py::class_<RtspDecoder>(m, "RtspDecoder")
         .def(py::init([](const std::string& url,
                          int decoder_type,

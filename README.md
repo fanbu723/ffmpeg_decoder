@@ -231,6 +231,10 @@ captures/20260901_143523_012_0000.jpg
   10s/30fps 测试片 300 帧可解 296，30 帧短片可解 22（`ffmpeg` CLI 同样转速下只有 5）。
 - **读包/收帧循环**先排空解码器已就绪的帧再读下一包，避免发送被逼到 `EAGAIN`
   后丢包堆积（旧实现会一直丢包直到读失败）。
+- **numpy 首次导入死锁**：pybind11 的 numpy 接口是懒初始化，多路并发构造时若首次
+  import numpy 发生在后台线程，CPython 导入锁 + GIL 会死锁（线程全卡在
+  `numpy/core/multiarray.py` 导入链，主线程也拿不到 GIL）。模块在
+  `PYBIND11_MODULE` 里预加载 numpy 规避。
 - **关键帧标志**：FFmpeg 6.0 的 `AVFrame` 只有 `key_frame`，没有 `AV_FRAME_FLAG_KEY`
   （6.1 才加），且 nvmpi 不设置它；`only_key_frame` 统一用解码核心维护的
   “关键包后的第一帧”标志（软/硬解通用）。该标志**只由关键包置位，不因后续
