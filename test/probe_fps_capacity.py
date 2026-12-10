@@ -20,6 +20,7 @@
 
 import argparse
 import os
+import resource
 import sys
 import threading
 import time
@@ -29,6 +30,30 @@ if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
 import py_jetson_decoder  # noqa: E402
+
+
+def ensure_nofile(target=65536):
+    """nvmpi 每路流会占几十个 dma-buf fd（capture + 帧池），容器里默认
+    nofile 软限常为 1024，多路时会在 18~20 路左右直接 Bad address/崩溃。
+    这里在硬限允许内自动抬升软限。"""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard == resource.RLIM_INFINITY or hard < 0:
+        want = target
+    else:
+        want = min(target, hard)
+    if soft < want:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        except Exception:
+            pass
+    return resource.getrlimit(resource.RLIMIT_NOFILE)
+
+
+def fd_count():
+    try:
+        return len(os.listdir("/proc/self/fd"))
+    except Exception:
+        return -1
 
 
 def read_meminfo():
@@ -57,10 +82,11 @@ def rss_mb():
 class Stream:
     """一路流:构造解码器后持续 decode_frame,统计交付帧数。"""
 
-    def __init__(self, idx, url, target_fps, stop_evt):
+    def __init__(self, idx, url, target_fps, stop_evt, decode_mode=-1):
         self.idx = idx
         self.url = url
         self.target_fps = target_fps
+        self.decode_mode = decode_mode
         self.stop = stop_evt
         self.decoder = None
         self.opened = False
@@ -75,7 +101,8 @@ class Stream:
     def _run(self):
         try:
             self.decoder = py_jetson_decoder.RtspDecoder(
-                self.url, 0, 50, float(self.target_fps), 0, 0)
+                self.url, 0, 50, float(self.target_fps), 0, 0,
+                decode_mode=self.decode_mode)
             self.hw = bool(self.decoder.used_hw())
             self.name = self.decoder.decoder_name()
             self.opened = True
@@ -99,13 +126,13 @@ class Stream:
         self._th.join(timeout)
 
 
-def run_level(url, n, target_fps, warmup, measure, stagger_ms):
+def run_level(url, n, target_fps, warmup, measure, stagger_ms, decode_mode=-1):
     stop = threading.Event()
     streams = []
     mem_start = read_meminfo().get("MemAvailable", 0)
     t_open0 = time.time()
     for i in range(n):
-        streams.append(Stream(i, url, target_fps, stop))
+        streams.append(Stream(i, url, target_fps, stop, decode_mode))
         if stagger_ms > 0:
             time.sleep(stagger_ms / 1000.0)
 
@@ -122,6 +149,7 @@ def run_level(url, n, target_fps, warmup, measure, stagger_ms):
     failed = sum(1 for s in streams if not s.opened)
     open_sec = time.time() - t_open0
     mem = read_meminfo()
+    fd_open = fd_count()   # 开流后（释放前）的 fd 数，反映每路 dma-buf fd 占用
 
     time.sleep(max(0.0, warmup))
     base = [s.frames for s in streams]
@@ -147,7 +175,8 @@ def run_level(url, n, target_fps, warmup, measure, stagger_ms):
     print(f"[N={n:>2}] 打开={opened} 硬解={hw} 软解={sw} 失败={failed} "
           f"打开耗时={open_sec:.1f}s 可用内存={mem.get('MemAvailable', 0):.0f}MB "
           f"(开流消耗={mem_start - mem.get('MemAvailable', 0):.0f}MB) "
-          f"CmaFree={mem.get('CmaFree', 0):.0f}MB 进程RSS={rss_mb():.0f}MB")
+          f"CmaFree={mem.get('CmaFree', 0):.0f}MB 进程RSS={rss_mb():.0f}MB "
+          f"fd(开流后)={fd_open}")
     print(f"      实际出帧率: 中位={fps_med:.2f} 最小={fps_min:.2f} "
           f"目标={target_fps} (硬解路中位={sorted(good)[len(good)//2] if good else 0:.2f}) "
           f"运行期错误={errs}")
@@ -175,9 +204,14 @@ def main():
                     help="某一级不达标就停止(默认继续跑完所有级)")
     ap.add_argument("--min-free-mb", type=float, default=1000.0,
                     help="可用内存低于该值就不再加压(保护整机,默认 1000MB)")
+    ap.add_argument("--decode-mode", type=int, default=-1,
+                    help="解码帧型: 0=全解 1=仅I/P 2=仅关键帧(稀疏,解复用层丢包); "
+                         "-1=默认。低频取帧建议 2")
     args = ap.parse_args()
 
     levels = [int(x) for x in args.levels.split(",") if x.strip()]
+    soft, hard = ensure_nofile()
+    print(f"nofile soft/hard = {soft}/{hard}")
     print(f"URL={args.url} target_fps={args.target_fps} "
           f"预热={args.warmup}s 测量={args.measure}s 模块={py_jetson_decoder.__file__}")
     print(f"起始可用内存={read_meminfo().get('MemAvailable', 0):.0f}MB")
@@ -189,7 +223,7 @@ def main():
             print(f"--> 可用内存仅 {free:.0f}MB < {args.min_free_mb:.0f}MB，停止加压")
             break
         if run_level(args.url, n, args.target_fps, args.warmup, args.measure,
-                     args.stagger_ms):
+                     args.stagger_ms, args.decode_mode):
             last_ok = n
         elif args.stop_on_fail:
             print(f"--> N={n} 不达标,停止")

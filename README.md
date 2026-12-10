@@ -16,7 +16,7 @@
 | 解码输出像素格式 | 通常 NV12 | `YUV420P` |
 | RTSP 超时选项 | `stimeout`（旧版本） | `timeout`（FFmpeg 6.0） |
 | `device_id` / `channel_id` | 有效 | 保留 API，nvmpi 单设备忽略 |
-| `decode_mode`（skip_frame） | 硬解生效 | 硬解不生效（nvmpi 未实现 skip_frame），仅软解回退生效 |
+| `decode_mode`（skip_frame） | 硬解生效 | `0/1` 硬解不生效；`2` 在**解复用层**丢非关键包，硬/软解都生效 |
 
 ## 功能特性
 
@@ -26,6 +26,9 @@
 - JPEG 输出用 FFmpeg 内置 `mjpeg` 编码器，无第三方依赖
 - py 模块后台线程持续消费流（socket 不积压），`decode_frame()` 返回**最新一帧**（BGR numpy）
 - `only_key_frame` 用“关键包后的第一帧”标记过滤（兼容 nvmpi 异步取帧、不设置 AVFrame 关键帧标志）
+- **关键帧锚定稀疏解码**（`decode_mode=2` / CLI `--key-only`）：解复用层全速读包但只把
+  关键帧（+可选 `--sparse-tail N` 个 P 帧）送进解码器，低频取帧时解码量降到约 1/GOP，
+  同时 socket 不积压、延迟不随并发/时长爬升
 - 可选 RTSP 传输协议、JPEG 质量、保存间隔/张数、输出分辨率
 
 ## 依赖
@@ -105,6 +108,8 @@ PY
 | `--hw` | 强制 nvmpi 硬解 | 关闭 |
 | `--sw` | 强制软解（对比验证用） | 关闭 |
 | `--device-id` | 保留参数（nvmpi 单设备，忽略） | `0` |
+| `--key-only` | 只解关键帧（解复用层丢弃非关键包） | 关闭 |
+| `--sparse-tail` | 稀疏模式下每个关键帧后额外解的 P 帧数 | `0` |
 | `-v, --verbose` | 显示解码器等详细信息 | 关闭 |
 | `-h, --help` | 显示帮助 | — |
 
@@ -126,7 +131,8 @@ decoder = py_jetson_decoder.RtspDecoder(
     output_width=0,        # 0 = 源宽度
     output_height=0,       # 0 = 源高度
     channel_id=-1,         # 保留参数，nvmpi 忽略
-    decode_mode=-1,        # 0=全解 1=仅I/P 2=仅关键帧；nvmpi 硬解不生效
+    decode_mode=-1,        # 0=全解 1=仅I/P 2=仅关键帧(解复用层丢包，硬解也生效)
+    sparse_tail=-1,        # decode_mode=2 时：-1=自动(按 target_fps×GOP 算)，>=0=手动指定
 )
 frame = decoder.decode_frame()   # numpy uint8 BGR (H,W,3)；空帧 None；重连耗尽抛 RuntimeError
 decoder.release()
@@ -136,7 +142,9 @@ decoder.release()
 
 - 构造函数内释放 GIL，几十路并发构造不会在 GIL 上串行排队。
 - 后台线程持续 `read_frame` 全速消费，socket 不积压；`decode_frame()` 返回最新帧槽。
-- `target_fps` 只限制“转 BGR/送槽”频率，不减少解码量。
+- 默认 `target_fps` 只限制“转 BGR/送槽”频率，不减少解码量。
+- `decode_mode=2`（仅关键帧）时解码核心已按关键帧限流，后台不再叠加转换限速
+ （否则会把“隔一个关键帧才转”量化成交付率腰斩）。
 - `only_key_frame=1` 用解码核心维护的“关键包后的第一帧”标记过滤（nvmpi 异步取帧，
   且 `AVFrame` 不带关键帧标志；标记只由关键包置位，不会被后续非关键包清除）。
 - RTSP 打开时**不设置 `allowed_media_types`**（默认建全部轨），避免海康 openUrl 网关
@@ -150,17 +158,27 @@ decoder.release()
 
 ### 解码模式（decode_mode）说明
 
-`decode_mode` 通过 `AVCodecContext.skip_frame` 控制解码帧型：
+`decode_mode` 选择解码帧型：
 
 | 值 | 语义 | nvmpi 硬解 | 软解回退 |
 |----|------|------------|----------|
 | 0 / `all` | 全解 I/P/B | 全解 | 全解 |
-| 1 / `ip` | 跳过非参考帧(B) | **仍全解**（nvmpi 未实现 skip_frame） | 生效 |
-| 2 / `i` | 只解关键帧(I) | **仍全解** | 生效 |
+| 1 / `ip` | 跳过非参考帧(B) | 仍全解（nvmpi 未实现 skip_frame） | 生效 |
+| 2 / `i` | 只解关键帧(I) | **解复用层丢弃非关键包**（真正省解码） | 生效 |
 
-环境变量 `PY_VIDEODEC_DECODE_MODE=all|ip|i|0|1|2`，旧开关 `PY_VIDEODEC_SKIP_B=1` 等价 `ip`。
-若需要在 nvmpi 硬解上真正减少解码量，只能由上游降低帧率/分辨率，或后续实现按 GOP
-seek/只取关键帧的方案。
+`decode_mode=2` 是实现要点：解复用仍然全速读取并丢弃包（socket 不积压），只把
+关键帧（及其后若干 P 帧）送进解码器。不同摄像头 GOP 不同（本仓库实测有
+0.4s/1.0s/2.0s/4.0s 多档），只解关键帧在很多源上不够 2fps，所以默认采用
+**自动 tail**：运行时用关键包 PTS 间隔测出该流 GOP，再按 target_fps 计算每 GOP
+保留帧数 `N = ceil(target_fps × GOP) + 1`（末位 +1 为余量，抵消源端丢包/抖动）。
+
+用法（**免填**，推荐）：`RtspDecoder(url, target_fps=2, decode_mode=2)`，
+`sparse_tail` 默认 `-1` 即自动；想强制手动再传 `sparse_tail=N`。
+对应环境变量 `PY_VIDEODEC_SPARSE_TAIL=N`（一旦设置会覆盖自动值）、
+CLI `--sparse-tail N`。
+
+> 注意：`only_key_frame=1` 与 `decode_mode=2` 不同。前者仍在全量解码后才过滤输出，
+> 后者直接减少送进解码器的包。低频取帧场景应使用 `decode_mode=2`。
 
 ## 环境变量
 
@@ -168,8 +186,9 @@ seek/只取关键帧的方案。
 |------|------|
 | `PY_VIDEODEC_DECODER` | `auto`（默认）/ `hw`（强制硬解）/ `sw`（强制软解） |
 | `PY_VIDEODEC_VERBOSE` | `1`/`true` 打印解码器与分辨率 |
-| `PY_VIDEODEC_DECODE_MODE` | `all`/`ip`/`i` 或 `0`/`1`/`2`（默认全解） |
+| `PY_VIDEODEC_DECODE_MODE` | `all`/`ip`/`i` 或 `0`/`1`/`2`（默认全解；`2`=稀疏只解关键帧） |
 | `PY_VIDEODEC_SKIP_B` | `1` 等价 `ip`（旧开关） |
+| `PY_VIDEODEC_SPARSE_TAIL` | `decode_mode=2` 时每个关键帧后额外解的 P 帧数（默认 `0`） |
 | `PY_VIDEODEC_WORKER_FPS` | `target_fps=0` 时后台转 BGR 的自定义限速 |
 | `JETSON_DEC_REBUILD_SEC` | 周期性重建 nvmpi 解码器的间隔（秒，默认 `60`，`<=0` 关闭） |
 
@@ -184,6 +203,29 @@ nvmpi/NVDEC 在**单次硬解会话内**会缓慢累积 NvBuffer / dma-buf 与 `
 （保留 RTSP 连接与解复用状态），把累积封顶。重建瞬间解码器里在途的少量帧会丢失
 （实时码率下通常 1~2 帧），换来内存长期平稳。设 `0` 可关闭。
 
+## 性能 / 容量参考（实测）
+
+测试环境：Jetson（6 核容器）、源为 `1920×1080 HEVC 25fps`（关键帧每 0.4s，GOP=10），
+目标 2fps 取帧。
+
+| 模式 | 并发 | 结果 |
+|------|------|------|
+| 全解 `decode_mode=0` | 9 路 | 稳定，p95 ≤0.36s |
+| 全解 `decode_mode=0` | 10 路 | 解不动：2 分钟内延迟涨到 8~9s（全量解码吞吐不足） |
+| 稀疏 `decode_mode=2` | 24 路 | **10 分钟稳定：p50 −0.38~0.22s，p95 460~763ms，max ≤1.1s，无漂移** |
+| 稀疏 `decode_mode=2` | 28 路 | 30s 窗口达标：p95 752ms，每路 3.5fps |
+| 稀疏 `decode_mode=2` | **30 路** | **30s 窗口达标：p95 400ms，每路 3.57fps（min 3.40）** |
+| 稀疏 `decode_mode=2` | 32 路 | 延迟 ~4.9s（复测两次均不达标）→ **超出上限** |
+
+结论：低频（2fps）取帧务必用 `decode_mode=2`，解码量从“全帧率”降到“关键帧率”，
+同一台机器 2fps 并发从 9 路提升到 **30 路**（延迟 p95 0.4~0.75s，远低于 3s）。
+生产建议留余量用 **≤28 路**（24 路已做 10 分钟长稳验证）。
+
+稀疏模式上限受**内存/CPU**共同约束（实测约 150MB/路）：30 路时可用内存约 1.1GB，
+32 路时降到 ~0.8GB 并出现延迟悬崖。nvmpi 每个解码器固定分配 32 个 1080p 输出缓冲
+（源码 `MAX_BUFFERS`，约 100MB/路）是主要内存开销；若需更高并发，可评估降低
+`MAX_BUFFERS`（需用远端同版本 nvmpi 源码重编 libnvmpi）或使用子码流/`resize`。
+
 ## 测试 / 压测（test/）
 
 ```bash
@@ -191,10 +233,15 @@ nvmpi/NVDEC 在**单次硬解会话内**会缓慢累积 NvBuffer / dma-buf 与 `
 python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
     --streams 60 --target-fps 2 --runtime 150 --inject-every 20 --decoder auto
 
-# “N 路 + 固定 2fps” 容量阶梯（逐级加压，输出每级硬解数与实际交付帧率）
+# “N 路 + 固定 2fps” 容量阶梯（解码量按关键帧稀疏，输出每级硬解数与实际交付帧率）
 python3 test/probe_fps_capacity.py \
     --url rtsp://192.168.6.20:8556/nfr265/0002 \
-    --levels 8,16,24,32,36 --target-fps 2 --warmup 12 --measure 12 --stop-on-fail
+    --levels 16,24,32 --target-fps 2 --decode-mode 2 --warmup 12 --measure 12 --stop-on-fail
+
+# 容量+延迟阶梯（推荐：低频取帧用稀疏模式，同时看 fps 与端到端延迟）
+python3 test/probe_capacity_latency.py \
+    --urls rtsp://.../0000,rtsp://.../0001,rtsp://.../0002 \
+    --levels 16,24,32 --target-fps 2 --decode-mode 2 --latency-max-ms 3000
 
 # 现场复现 / 出帧验证
 python3 test/repro_py_videodec_jetson.py --url rtsp://ip:554/openUrl/xxxx
@@ -210,7 +257,11 @@ python3 test/probe_hw_concurrency.py --url rtsp://ip:554/openUrl/xxxx --streams 
 /tmp/bframe_ratio rtsp://ip:554/Streaming/Channels/1401 15 tcp --no-decode
 ```
 
-## 容量参考（实测）
+## 对照：全量解码模式（decode_mode=0，旧数据）
+
+> 以下数据是**全量硬解**（每一帧都解码）下只按“交付帧率”判定的结果，
+> 并不代表低延迟：`target_fps` 只限输出，交付的帧可能是积压的旧帧。
+> 低频取帧请改用上文 `decode_mode=2`（稀疏），延迟结论见本节末尾。
 
 环境：Orin NX 16G（8 核，1×NVDEC），容器 `ffmpeg_decoder`，源流
 `rtsp://192.168.6.20:8556/nfr265/0002`（**HEVC 1920×1080@25fps**），
@@ -235,6 +286,30 @@ python3 test/probe_hw_concurrency.py --url rtsp://ip:554/openUrl/xxxx --streams 
 - 测试用的是同一个 URL，36 路时源端开始报 `RTP: PT=60: bad cseq`，真实多摄像头
   场景每路一个源，网络侧压力另计；本机解码侧上限不变。
 - 探针带 `--min-free-mb` 保护，避免把整机内存吃穿。
+
+### 延迟约束（全量解码，2fps 取帧，水印法）
+
+`target_fps=2` 
+**不降低解码负载**（仍然是全量硬解），所以并发上限由“实时解码吞吐”决定，而不是内存。
+用两路探针（`test/probe_latency_watermark.py` 读右上角毫秒水印，
+`test/probe_capacity_latency.py` 做容量+延迟阶梯）在 JP6 Orin NX 8G 上实测：
+
+| 并发 | 硬解 | 延迟 p50 | 延迟 p95 | 备注 |
+|---|---|---|---|---|
+| 8 | 8/8 | ≈0 | ≤0.22s | 30s 窗口 |
+| 9 | 9/9 | ≈-0.1s | ≤0.36s | **10 分钟稳定，漂移噪声级** |
+| 10 | 10/10 | 8~9s 且持续增长 | — | 超出解码吞吐 |
+
+原因：全速取帧实测，8 路每路 25.8fps（共 ~206fps），10 路每路只剩 17.6fps
+（共 ~176fps）——本机 HEVC 1080p **硬解总吞吐约 200~225fps**。
+9×25=225 恰好在边缘，10×25=250 明显超出，TCP/解复用积压导致延迟无界增长。
+
+> 注意：水印钟与本机存在约 -0.1~-0.2s 的固定偏差，表中 p50 出现负值属正常；
+> 关键是看 p95 与漂移。若需要留 10% 余量，生产建议 ≤8 路。
+
+**改用 `decode_mode=2`（稀疏只解关键帧）后**，同样的 2fps 与延迟口径下可稳定跑到
+**30 路**（30s 窗口 p95 400ms，24 路已做 10 分钟长稳 p95 ≤0.76s），详见前文
+“性能 / 容量参考（实测）”。
 
 ## 图片命名
 
