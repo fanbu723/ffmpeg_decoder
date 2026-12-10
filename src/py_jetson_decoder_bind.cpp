@@ -195,7 +195,7 @@ py::object RtspDecoder::decode_frame() {
     // 返回“最新一帧”：后台线程持续全速消费（socket 不积压），画面接近实时，
     // 低频调用也不会因读取积压旧帧而滞后。等待期间释放 GIL，多路互不阻塞。
     bool empty = false;
-    std::vector<uint8_t> out;
+    std::vector<uint8_t> out;   // 先从槽 swap 出来，避免锁内拷 6MB
     int w = 0, h = 0;
     {
         py::gil_scoped_release rel;   // 释放 GIL（析构时自动重获）
@@ -215,7 +215,8 @@ py::object RtspDecoder::decode_frame() {
                 last_returned_seq_ = latest_seq_;
                 w = latest_w_;
                 h = latest_h_;
-                out = latest_bgr_;
+                out.swap(latest_bgr_);   // O(1)
+                if (out.empty()) empty = true;
             }
         }
     }  // 重新获取 GIL
@@ -232,11 +233,21 @@ py::object RtspDecoder::decode_frame() {
         return py::none();
     }
     if (w <= 0 || h <= 0) return py::none();
+    const size_t need = (size_t)w * (size_t)h * 3u;
+    if (out.size() < need) return py::none();
 
     py::array_t<uint8_t> arr(
         {static_cast<py::ssize_t>(h), static_cast<py::ssize_t>(w),
          static_cast<py::ssize_t>(3)});
-    std::memcpy(arr.mutable_data(), out.data(), out.size());
+    uint8_t* dst = arr.mutable_data();
+    {
+        // 拷贝 1080p BGR 约 6MB：不占 GIL，多路取帧不互相阻塞
+        py::gil_scoped_release rel;
+        std::memcpy(dst, out.data(), need);
+        std::lock_guard<std::mutex> lk(mtx_);
+        // 归还缓冲（期间若 worker 已写入新帧，就不覆盖槽，避免新帧被旧缓冲覆盖）
+        if (latest_bgr_.empty() && !released_) latest_bgr_.swap(out);
+    }
     return arr;
 }
 
