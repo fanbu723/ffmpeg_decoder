@@ -103,6 +103,7 @@ PY
 | `-q, --quality` | JPEG 质量 1-31，越小越清晰 | `2` |
 | `-t, --transport` | RTSP 传输协议（`tcp` / `udp`） | `tcp` |
 | `--hw` | 强制 nvmpi 硬解 | 关闭 |
+| `--sw` | 强制软解（对比验证用） | 关闭 |
 | `--device-id` | 保留参数（nvmpi 单设备，忽略） | `0` |
 | `-v, --verbose` | 显示解码器等详细信息 | 关闭 |
 | `-h, --help` | 显示帮助 | — |

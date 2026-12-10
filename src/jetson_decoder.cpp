@@ -44,6 +44,7 @@ static void print_help(const char* prog) {
         "  -q <1-31>       JPEG 质量，越小越清晰（默认 2）\n"
         "  -t <tcp|udp>    RTSP 传输协议（默认 tcp）\n"
         "  --hw            强制使用 nvmpi 硬件解码器（找不到则报错退出）\n"
+        "  --sw            强制软解（用于对比验证）\n"
         "  --device-id <id> 保留参数（nvmpi 单设备，忽略）\n"
         "  -v              详细日志\n"
         "  -h, --help      显示帮助\n",
@@ -168,7 +169,7 @@ int main(int argc, char* argv[]) {
     std::string input, outdir = "captures", transport = "tcp";
     int interval_s = 1, max_saves = 0, quality = 2, reconnect_n = 3;
     int device_id = 0;                     // 保留参数（nvmpi 单设备，忽略）
-    bool force_hw = false, verbose = false;
+    bool force_hw = false, force_sw = false, verbose = false;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -183,6 +184,7 @@ int main(int argc, char* argv[]) {
         else if (a == "-q") quality = atoi(next("-q").c_str());
         else if (a == "-t") transport = next("-t");
         else if (a == "--hw") force_hw = true;
+        else if (a == "--sw") force_sw = true;
         else if (a == "--device-id") device_id = atoi(next("--device-id").c_str());
         else if (a == "-v") verbose = true;
         else if (a == "-h" || a == "--help") { print_help(argv[0]); return 0; }
@@ -197,7 +199,9 @@ int main(int argc, char* argv[]) {
     // ---------- 解码器：共享核心 VideoDecoder ----------
     VideoDecoder decoder;
     decoder.set_transport(transport);
-    decoder.set_decoder_choice(force_hw ? DecoderChoice::Hw : DecoderChoice::Auto);
+    decoder.set_decoder_choice(force_sw   ? DecoderChoice::Sw
+                               : force_hw ? DecoderChoice::Hw
+                                          : DecoderChoice::Auto);
     decoder.set_device_id(device_id);
     decoder.set_verbose(verbose);
     decoder.set_max_reconnect(reconnect_n);
