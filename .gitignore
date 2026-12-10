@@ -1,5 +1,6 @@
 build/
 build_py/
+temp/ffmpeg/build/
 ascend_decoder
 libascend_decoder.so
 py_ascend_decoder*.so

@@ -32,7 +32,7 @@
 
 - **FFmpeg**：`ffmpeg_nvmpi_aarch64`（FFmpeg 6.0 + nvmpi 解码器）
   默认优先使用本仓库自编版本 `temp/ffmpeg/build/ffmpeg-nvmpi`
-  （由 `temp/ffmpeg/ffmpeg_build.jetson.sh` 生成，`include/` + `lib/`），
+  （由 `ffmpeg/ffmpeg_build.jetson.sh` 生成，产物在 `temp/ffmpeg/build/`，`include/` + `lib/`），
   其次旧预编译包 `/home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64`
   （`include/` + `new-libs/`）。两种库目录布局都支持。
 - Jetson Multimedia API 运行库（`libnvbufsurface`、`libnvjpeg`、V4L2 NVDEC 等，
@@ -288,6 +288,7 @@ ascend_decoder/
 │   ├── jetson_decoder.cpp         # CLI（JPEG 取帧）
 │   └── py_jetson_decoder_bind.cpp # pybind11 模块
 ├── test/                          # 压测 / 复现 / 硬解探针
+├── ffmpeg/                        # 自编 FFmpeg+nvmpi 脚本（产物在 temp/ffmpeg/build/）
 ├── CMakeLists.txt
 ├── build.sh
 └── README.md

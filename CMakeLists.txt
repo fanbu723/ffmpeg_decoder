@@ -17,7 +17,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${JETSON_OUTPUT_DIR})
 #   1) -DFFMPEG_ROOT=...
 #   2) 环境变量 FFMPEG_ROOT
 #   3) 本仓库内自编 FFmpeg：temp/ffmpeg/build/ffmpeg-nvmpi
-#      （由 temp/ffmpeg/ffmpeg_build.jetson.sh 生成；容器内挂载为 /work）
+#      （由 ffmpeg/ffmpeg_build.jetson.sh 生成；容器内挂载为 /work）
 #   4) 旧默认路径（nfr-alg-rt 的预编译包）
 if(NOT FFMPEG_ROOT)
     if(DEFINED ENV{FFMPEG_ROOT})

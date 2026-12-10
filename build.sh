@@ -30,7 +30,7 @@ cd "$(dirname "$0")"
 
 # FFmpeg 路径解析：
 #   1) 环境变量 FFMPEG_ROOT
-#   2) 本仓库自编 FFmpeg：temp/ffmpeg/ffmpeg_build.jetson.sh 的产物
+#   2) 本仓库自编 FFmpeg：ffmpeg/ffmpeg_build.jetson.sh 的产物
 #      （容器内即 /work/temp/ffmpeg/build/ffmpeg-nvmpi）
 #   3) 旧默认预编译包路径
 if [ -z "${FFMPEG_ROOT:-}" ]; then
