@@ -170,6 +170,18 @@ seek/只取关键帧的方案。
 | `PY_VIDEODEC_DECODE_MODE` | `all`/`ip`/`i` 或 `0`/`1`/`2`（默认全解） |
 | `PY_VIDEODEC_SKIP_B` | `1` 等价 `ip`（旧开关） |
 | `PY_VIDEODEC_WORKER_FPS` | `target_fps=0` 时后台转 BGR 的自定义限速 |
+| `JETSON_DEC_REBUILD_SEC` | 周期性重建 nvmpi 解码器的间隔（秒，默认 `60`，`<=0` 关闭） |
+
+### 周期性重建解码器（JETSON_DEC_REBUILD_SEC）
+
+nvmpi/NVDEC 在**单次硬解会话内**会缓慢累积 NvBuffer / dma-buf 与 `/dev/nvdec` 句柄，
+这部分内存不体现在普通堆统计里，光靠析构回收不掉；症状是多路 7x24 运行后
+整机可用内存缓慢下降，停/重连越多掉得越快（与参考项目
+`videocodec/utils_jetson/MEMORY_LEAK_FIX.md` 的结论一致）。
+
+本库的做法：按 `JETSON_DEC_REBUILD_SEC` 间隔，在**关键帧上**释放并重建解码器
+（保留 RTSP 连接与解复用状态），把累积封顶。重建瞬间解码器里在途的少量帧会丢失
+（实时码率下通常 1~2 帧），换来内存长期平稳。设 `0` 可关闭。
 
 ## 测试 / 压测（test/）
 
@@ -207,7 +219,8 @@ captures/20260901_143523_012_0000.jpg
 4. py：后台线程持续解码，`convert` 转 BGR24 放入最新帧槽；`decode_frame()` 取最新帧
 5. RTSP 断流自动重连（带退避；预算耗尽抛 `RuntimeError` 或退出）
 6. 本地文件到尾：先等待解码管线排空，再送 flush 包取尽尾帧
-7. `Ctrl+C` 安全退出并打印统计
+7. 按 `JETSON_DEC_REBUILD_SEC` 周期性重建硬解解码器（只在关键帧上，回收 dma-buf/fd）
+8. `Ctrl+C` 安全退出并打印统计
 
 ### 实现要点与坑
 

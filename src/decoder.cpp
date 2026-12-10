@@ -28,6 +28,16 @@ void net_dec() {
     if (g_net_refs > 0 && --g_net_refs == 0) avformat_network_deinit();
 }
 
+// 周期性重建间隔（秒）：默认 60s，JETSON_DEC_REBUILD_SEC<=0 关闭。
+// nvmpi/NVDEC 在单会话内会缓慢累积 NvBuffer/dma-buf 与 /dev/nvdec 句柄，
+// 这部分内存不体现在普通堆统计里，只能靠周期性重建解码器兜底。
+int64_t rebuild_interval_from_env() {
+    const char* s = getenv("JETSON_DEC_REBUILD_SEC");
+    double sec = 60.0;
+    if (s && *s) sec = atof(s);
+    return sec > 0.0 ? (int64_t)(sec * 1000000.0) : 0;
+}
+
 // 按编码类型返回 nvmpi 硬解解码器名（Jetson NVDEC）；不支持返回 nullptr。
 // 说明：h264_nvmpi / hevc_nvmpi 输出 AV_PIX_FMT_YUV420P。
 const char* nvmpi_decoder_name(AVCodecID id) {
@@ -46,6 +56,7 @@ const char* nvmpi_decoder_name(AVCodecID id) {
 
 VideoDecoder::VideoDecoder() {
     frame_ = av_frame_alloc();
+    rebuild_interval_us_ = rebuild_interval_from_env();
 }
 
 VideoDecoder::~VideoDecoder() {
@@ -69,6 +80,11 @@ void VideoDecoder::set_max_reconnect(int n) {
 void VideoDecoder::set_backoff_us(int64_t us) {
     backoff_initial_ = std::max<int64_t>(0, us);
     backoff_us_ = backoff_initial_;
+}
+
+void VideoDecoder::set_rebuild_interval_sec(double sec) {
+    rebuild_interval_us_ =
+        sec > 0.0 ? (int64_t)(sec * 1000000.0) : 0;
 }
 
 std::string VideoDecoder::av_err(int err) {
@@ -112,6 +128,7 @@ void VideoDecoder::close_stream() {
     last_pkt_key_ = false;
     draining_ = false;
     pending_key_frame_ = 0;
+    dec_opened_us_ = 0;
 }
 
 void VideoDecoder::free_sws() {
@@ -124,7 +141,7 @@ void VideoDecoder::free_sws() {
     sws_buf_size_ = 0;
 }
 
-int VideoDecoder::open_decoder() {
+int VideoDecoder::open_decoder(bool rebuilding) {
     AVCodecParameters* par = ifmt_->streams[video_idx_]->codecpar;
     const AVCodec* hw = nullptr;
     const AVCodec* sw = avcodec_find_decoder(par->codec_id);
@@ -158,10 +175,10 @@ int VideoDecoder::open_decoder() {
     const AVDiscard discard = (mode == 2) ? AVDISCARD_NONKEY
                             : (mode == 1) ? AVDISCARD_NONREF
                                           : AVDISCARD_NONE;
-    if (mode == 1)
+    if (!rebuilding && mode == 1)
         fprintf(stderr, "%s[decode_mode] ip：跳过非参考帧(B)，仅解 I/P\n",
                 prefix_.c_str());
-    else if (mode == 2)
+    else if (!rebuilding && mode == 2)
         fprintf(stderr, "%s[decode_mode] i：仅解关键帧(I)\n", prefix_.c_str());
 
     // 尝试硬解（auto/hw 且存在 nvmpi 解码器）
@@ -183,6 +200,7 @@ int VideoDecoder::open_decoder() {
                 if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_YUV420P;
                 used_hw_ = true;
                 dec_ctx_ = dc;
+                dec_opened_us_ = av_gettime();
                 return 0;
             }
             avcodec_free_context(&dc);
@@ -219,6 +237,7 @@ int VideoDecoder::open_decoder() {
     }
     if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_YUV420P;
     dec_ctx_ = dc;
+    dec_opened_us_ = av_gettime();
     return 0;
 }
 
@@ -305,6 +324,26 @@ int VideoDecoder::open_stream(std::string* err) {
     return 0;
 }
 
+bool VideoDecoder::rebuild_due() const {
+    if (rebuild_interval_us_ <= 0 || !used_hw_ || dec_opened_us_ <= 0)
+        return false;
+    return av_gettime() - dec_opened_us_ >= rebuild_interval_us_;
+}
+
+int VideoDecoder::rebuild_decoder() {
+    if (verbose_)
+        fprintf(stderr, "%s周期性重建解码器（回收 nvmpi dma-buf/fd）\n",
+                prefix_.c_str());
+    avcodec_free_context(&dec_ctx_);
+    dec_ctx_ = nullptr;
+    if (open_decoder(/*rebuilding=*/true) < 0) return -1;
+    src_w_ = dec_ctx_->width;
+    src_h_ = dec_ctx_->height;
+    src_pix_fmt_ = dec_ctx_->pix_fmt;
+    decoder_name_ = dec_ctx_->codec ? dec_ctx_->codec->name : "none";
+    return 0;
+}
+
 int VideoDecoder::read_frame() {
     if (!ifmt_ || !dec_ctx_) return 0;   // 未打开 / 已断开
 
@@ -367,6 +406,16 @@ int VideoDecoder::read_frame() {
         }
 
         const bool pkt_key = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
+
+        // 周期性重建解码器：只在关键帧上做。此时解码器队列已排空，重建
+        // 不会丢帧；从关键帧重新起解也不会因缺参考帧花屏。
+        if (pkt_key && rebuild_due()) {
+            if (rebuild_decoder() < 0) {
+                av_packet_unref(pkt_);
+                close_stream();
+                return 0;
+            }
+        }
 
         ret = avcodec_send_packet(dec_ctx_, pkt_);
         av_packet_unref(pkt_);

@@ -86,12 +86,21 @@ public:
     int src_height() const { return src_h_; }
     AVPixelFormat src_pix_fmt() const { return src_pix_fmt_; }
 
+    // 周期性重建解码器的间隔（秒）。nvmpi/NVDEC 在单会话内会缓慢累积
+    // NvBuffer/dma-buf 与 /dev/nvdec 句柄，靠引用计数回收不掉，需要周期性
+    // 重建解码器兜底（只重建 codec，保留 RTSP 连接）。0 = 关闭。
+    // 默认取环境变量 JETSON_DEC_REBUILD_SEC（默认 60，<=0 关闭）。
+    void set_rebuild_interval_sec(double sec);
+    int64_t rebuild_interval_us() const { return rebuild_interval_us_; }
+
 private:
     std::string av_err(int err);   // av_strerror 包装
     int open_stream(std::string* err = nullptr);   // 实际打开（open/reconnect 复用）
-    int open_decoder();            // 选择并打开解码器
+    int open_decoder(bool rebuilding = false);     // 选择并打开解码器
     void close_stream();           // 释放解码资源（保留网络引用）
     void free_sws();
+    bool rebuild_due() const;      // 到了周期性重建时间？（仅硬解）
+    int rebuild_decoder();         // 关键帧上重建 codec（回收 dma-buf/fd）
 
     // 配置
     std::string input_;
@@ -117,6 +126,8 @@ private:
     bool last_pkt_key_ = false;
     bool draining_ = false;        // 已送 flush(NULL) 包，正在取尾帧
     int pending_key_frame_ = 0;    // 刚送入关键包：下一帧标记为关键帧
+    int64_t dec_opened_us_ = 0;    // 当前解码器打开时刻（周期性重建计时）
+    int64_t rebuild_interval_us_ = 60000000;   // 周期性重建间隔，0=关闭
 
     // 转换资源
     struct SwsContext* sws_ = nullptr;
