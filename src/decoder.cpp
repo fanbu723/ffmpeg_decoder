@@ -7,6 +7,7 @@
 #include "decoder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -71,6 +72,12 @@ void VideoDecoder::set_channel_id(int id) { channel_id_ = id; }
 void VideoDecoder::set_decode_mode(int mode) {
     decode_mode_ = (mode < 0) ? -1 : (mode > 2 ? 2 : mode);
 }
+void VideoDecoder::set_keyframe_only(bool on, int tail) {
+    keyframe_only_ = on;
+    // tail<0 表示自动（按 target_fps+GOP 算）；>=0 为显式值
+    sparse_tail_ = (tail < 0) ? -1 : tail;
+    tail_left_ = 0;
+}
 void VideoDecoder::set_verbose(bool v) { verbose_ = v; }
 void VideoDecoder::set_log_prefix(const char* p) { prefix_ = p ? p : ""; }
 void VideoDecoder::set_max_reconnect(int n) {
@@ -128,6 +135,9 @@ void VideoDecoder::close_stream() {
     last_pkt_key_ = false;
     draining_ = false;
     pending_key_frame_ = 0;
+    tail_left_ = 0;
+    prev_key_pts_ = AV_NOPTS_VALUE;
+    last_gop_sec_ = 0.0;
     dec_opened_us_ = 0;
 }
 
@@ -154,8 +164,8 @@ int VideoDecoder::open_decoder(bool rebuilding) {
     // 解码帧型模式：0=全解(I/P/B) 1=仅I/P(丢B) 2=仅关键帧I。
     // 优先级：程序 set_decode_mode() > 环境 PY_VIDEODEC_DECODE_MODE(all|ip|i / 0|1|2)
     //        > 旧开关 PY_VIDEODEC_SKIP_B=1(=ip) > 默认全解。
-    // 实现：仅设 decoder skip_frame。注意：nvmpi 硬解（h264_nvmpi/hevc_nvmpi）
-    // 未实现 skip_frame，硬解路径仍会全量解码；该开关仅对软解回退路径生效。
+    // mode=1 仅设 decoder skip_frame（nvmpi 未实现，实际只对软解回退生效）；
+    // mode=2 改为在解复用层丢非关键包（硬/软解都真正减少解码量，见下）。
     int mode = decode_mode_;
     if (mode < 0) {
         if (const char* s = getenv("PY_VIDEODEC_DECODE_MODE")) {
@@ -172,14 +182,33 @@ int VideoDecoder::open_decoder(bool rebuilding) {
         const char* b = getenv("PY_VIDEODEC_SKIP_B");
         if (b && std::string(b) == "1") mode = 1;   // 兼容旧开关
     }
+    // mode=2：关键帧锚定稀疏解码。nvmpi 硬解不实现 skip_frame，而低频取帧
+    // 场景下全量解码是吞吐瓶颈，故改为【解复用层】丢非关键包：socket 仍全速
+    // 排空（不积压/不涨延迟），送进解码器的只剩关键帧(+tail 个 P 帧)。
+    // tail 可用环境变量 PY_VIDEODEC_SPARSE_TAIL 指定，适配长 GOP 源。
+    if (mode == 2) {
+        keyframe_only_ = true;
+        // 仅在当前还是“只解关键帧”(tail<0=自动 或 0) 时才接受环境变量；
+        // 调用方已显式 set_keyframe_only(on, N>=1) 的，不被环境变量覆盖。
+        if (sparse_tail_ <= 0) {
+            if (const char* t = getenv("PY_VIDEODEC_SPARSE_TAIL")) {
+                int n = atoi(t);
+                if (n >= 0) sparse_tail_ = n;   // 显式环境变量生效
+            }
+        }
+    }
     const AVDiscard discard = (mode == 2) ? AVDISCARD_NONKEY
                             : (mode == 1) ? AVDISCARD_NONREF
                                           : AVDISCARD_NONE;
-    if (!rebuilding && mode == 1)
+    if (!rebuilding && keyframe_only_)
+        fprintf(stderr,
+                "%s[decode_mode] keyframe-only：每关键帧解 1+tail 帧 (tail=%s)"
+                "，解复用层丢弃其余包\n",
+                prefix_.c_str(),
+                sparse_tail_ < 0 ? "自动(按 target_fps×GOP)" : std::to_string(sparse_tail_).c_str());
+    else if (!rebuilding && mode == 1)
         fprintf(stderr, "%s[decode_mode] ip：跳过非参考帧(B)，仅解 I/P\n",
                 prefix_.c_str());
-    else if (!rebuilding && mode == 2)
-        fprintf(stderr, "%s[decode_mode] i：仅解关键帧(I)\n", prefix_.c_str());
 
     // 尝试硬解（auto/hw 且存在 nvmpi 解码器）
     if (!force_sw && hw) {
@@ -406,6 +435,50 @@ int VideoDecoder::read_frame() {
         }
 
         const bool pkt_key = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
+        if (keyframe_only_ && pkt_key && getenv("JETSON_DEC_DEBUG")) {
+            const AVRational tb = ifmt_->streams[video_idx_]->time_base;
+            fprintf(stderr, "%s[key] pts=%.3f wall=%.3f\n", prefix_.c_str(),
+                    pkt_->pts * av_q2d(tb), av_gettime() / 1000000.0);
+        }
+
+        // 关键帧锚定稀疏解码：只放行关键帧及其后 tail 个 P 帧，其余包直接丢弃。
+        // 因为每次起解都从关键帧开始，参考链完整；解复用仍全速读包，socket 不积压。
+        if (keyframe_only_) {
+            if (pkt_key) {
+                // 自动 tail<0：用关键包 PTS 间隔测 GOP，按 target_fps 算
+                // 每 GOP 保留帧数 N=ceil(fps*GOP)，tail=N-1。首个关键帧先按只解
+                // 关键帧，第二个关键帧起自动生效（不同 GOP 源无需人工配置）。
+                if (sparse_tail_ < 0) {
+                    if (pkt_->pts != AV_NOPTS_VALUE && prev_key_pts_ != AV_NOPTS_VALUE) {
+                        const AVRational tb = ifmt_->streams[video_idx_]->time_base;
+                        const double gop = (pkt_->pts - prev_key_pts_) * av_q2d(tb);
+                        if (gop > 0.0 && gop < 30.0) {
+                            last_gop_sec_ = gop;
+                            // 每 GOP 保留帧数 N = ceil(target_fps*GOP) + 1（余量），
+                            // 抵消源端偶发丢包/TCP抖动，保证稳定 >= 目标 fps；
+                            // 只解关键帧时（target_fps<=0）N=1。
+                            int N = (target_fps_ > 0.0)
+                                        ? (int)std::ceil(target_fps_ * gop - 1e-6) + 1
+                                        : 1;
+                            if (N < 1) N = 1;
+                            tail_left_ = N - 1;
+                        } else {
+                            tail_left_ = 0;
+                        }
+                    } else {
+                        tail_left_ = 0;   // 首个关键帧，尚无 GOP 估计
+                    }
+                } else {
+                    tail_left_ = sparse_tail_;
+                }
+                if (pkt_->pts != AV_NOPTS_VALUE) prev_key_pts_ = pkt_->pts;
+            } else if (tail_left_ > 0) {
+                --tail_left_;
+            } else {
+                av_packet_unref(pkt_);
+                continue;
+            }
+        }
 
         // 周期性重建解码器：只在关键帧上做。此时解码器队列已排空，重建
         // 不会丢帧；从关键帧重新起解也不会因缺参考帧花屏。

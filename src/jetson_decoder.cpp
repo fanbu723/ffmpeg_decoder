@@ -46,6 +46,8 @@ static void print_help(const char* prog) {
         "  --hw            强制使用 nvmpi 硬件解码器（找不到则报错退出）\n"
         "  --sw            强制软解（用于对比验证）\n"
         "  --device-id <id> 保留参数（nvmpi 单设备，忽略）\n"
+        "  --key-only      只解关键帧（解复用层丢弃非关键包，省解码/降延迟）\n"
+        "  --sparse-tail <n> 每关键帧后额外解的 P 帧数；默认 -1=自动（未给 target_fps 时等价只解关键帧）\n"
         "  -v              详细日志\n"
         "  -h, --help      显示帮助\n",
         prog);
@@ -169,7 +171,8 @@ int main(int argc, char* argv[]) {
     std::string input, outdir = "captures", transport = "tcp";
     int interval_s = 1, max_saves = 0, quality = 2, reconnect_n = 3;
     int device_id = 0;                     // 保留参数（nvmpi 单设备，忽略）
-    bool force_hw = false, force_sw = false, verbose = false;
+    int sparse_tail = -1;
+    bool key_only = false, force_hw = false, force_sw = false, verbose = false;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -186,6 +189,8 @@ int main(int argc, char* argv[]) {
         else if (a == "--hw") force_hw = true;
         else if (a == "--sw") force_sw = true;
         else if (a == "--device-id") device_id = atoi(next("--device-id").c_str());
+        else if (a == "--key-only") key_only = true;
+        else if (a == "--sparse-tail") sparse_tail = atoi(next("--sparse-tail").c_str());
         else if (a == "-v") verbose = true;
         else if (a == "-h" || a == "--help") { print_help(argv[0]); return 0; }
         else { fprintf(stderr, "未知参数: %s\n", a.c_str()); print_help(argv[0]); return 1; }
@@ -203,6 +208,7 @@ int main(int argc, char* argv[]) {
                                : force_hw ? DecoderChoice::Hw
                                           : DecoderChoice::Auto);
     decoder.set_device_id(device_id);
+    if (key_only) decoder.set_keyframe_only(true, sparse_tail);
     decoder.set_verbose(verbose);
     decoder.set_max_reconnect(reconnect_n);
     decoder.set_backoff_us(0);   // CLI 原行为：断流立即重连，无退避

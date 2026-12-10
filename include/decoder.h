@@ -43,7 +43,18 @@ public:
     void set_device_id(int id);                 // 保留 API 兼容；nvmpi 单设备，忽略
     void set_channel_id(int id);                // 保留 API 兼容；nvmpi 不需要，忽略
     void set_decode_mode(int mode);             // 解码帧型：0=全解 1=仅I/P(丢B) 2=仅关键帧I；<0=用环境/默认
-                                                // 注：nvmpi 硬解不实现 skip_frame，硬解路径仍全解；软解回退路径生效
+                                                // 注：mode=2 在解复用层丢非关键包（硬/软解都生效），可配
+                                                // set_sparse_tail() 额外解关键帧后的若干 P 帧
+    // 关键帧锚定稀疏解码（低频取帧的关键优化）：只在解复用层把关键帧及其后
+    // tail 个 P 帧送进解码器，其余包直接丢弃。解复用仍全速读包 → socket 不
+    // 积压、延迟不爬升；解码量降为原来的约 1/(GOP*fps/目标帧率)。tail=0 只解关键帧。
+    // tail=-1 表示【自动】：运行时测出源 GOP，再按 target_fps 自动算每 GOP 保留帧数
+    // N=ceil(target_fps*GOP)+1（末位 +1 为余量），tail=N-1（不同摄像头 GOP 不同也无需人工填）。
+    // 须在 open(target_fps) 之前调用；decode_mode=2 时等价于自动开启。
+    void set_keyframe_only(bool on, int tail = 0);
+    // 稀疏自动模式所需的目标帧率（tail<0 时用）。须在 open() 之前设置。
+    void set_target_fps(double fps) { target_fps_ = fps; }
+    bool keyframe_only() const { return keyframe_only_; }
     void set_verbose(bool v);                   // 打印解码器信息到 stderr
     void set_log_prefix(const char* p);         // stderr 日志前缀（默认空）
     void set_max_reconnect(int n);              // 单次断流最大重连次数，默认 3
@@ -109,6 +120,12 @@ private:
     int device_id_ = 0;
     int channel_id_ = -1;          // <0 表示不设置（插件默认）
     int decode_mode_ = -1;         // <0 表示用环境 PY_VIDEODEC_DECODE_MODE / 默认全解
+    bool keyframe_only_ = false;   // 解复用层只放行关键帧(+tail 个 P 帧)
+    int sparse_tail_ = 0;          // 每个关键帧后额外解的 P 帧数（-1=自动按 target_fps+GOP 算）
+    int tail_left_ = 0;            // 当前关键帧后还可解的 P 帧计数
+    double target_fps_ = 0.0;      // 稀疏自动模式的目标帧率（<=0 时自动模式退化为只解关键帧）
+    int64_t prev_key_pts_ = AV_NOPTS_VALUE;  // 上一个关键包 PTS（测 GOP 用）
+    double last_gop_sec_ = 0.0;    // 最近一次测得的 GOP 秒数
     bool verbose_ = false;
     std::string prefix_;           // stderr 日志前缀
     int max_reconnect_ = 3;

@@ -37,7 +37,8 @@ public:
                 int output_width = 0,
                 int output_height = 0,
                 int channel_id = -1,
-                int decode_mode = -1);
+                int decode_mode = -1,
+                int sparse_tail = -1);
     ~RtspDecoder();
 
     RtspDecoder(const RtspDecoder&) = delete;
@@ -64,6 +65,7 @@ private:
     int device_id_ = 0;
     int channel_id_ = -1;
     int decode_mode_ = -1;  // 0=全解 1=仅I/P 2=仅关键帧；<0=环境/默认
+    int sparse_tail_ = -1;  // decode_mode=2 时每个关键帧后额外解的 P 帧数；<0=用环境/默认
     int output_width_ = 0;
     int output_height_ = 0;
     std::string decoder_choice_ = "auto";  // auto|hw|sw

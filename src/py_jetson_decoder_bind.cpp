@@ -40,7 +40,8 @@ RtspDecoder::RtspDecoder(const std::string& url,
                          int output_width,
                          int output_height,
                          int channel_id,
-                         int decode_mode) {
+                         int decode_mode,
+                         int sparse_tail) {
     url_ = url;
     decoder_type_ = decoder_type;
     timeout_reconnect_ = std::max(0, timeout_reconnect);
@@ -49,6 +50,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
     device_id_ = device_id;
     channel_id_ = channel_id;
     decode_mode_ = decode_mode;
+    sparse_tail_ = sparse_tail;
     output_width_ = std::max(0, output_width);
     output_height_ = std::max(0, output_height);
     // 后台转换限速：默认随 target_fps（生产 decoderFps≈1，只需低频帧，避免 46 路
@@ -78,6 +80,11 @@ RtspDecoder::RtspDecoder(const std::string& url,
     decoder_->set_device_id(device_id_);
     decoder_->set_channel_id(channel_id_);   // nvmpi 忽略（保留 API 兼容）
     decoder_->set_decode_mode(decode_mode_); // 0=全解 1=仅I/P 2=仅关键帧；<0=环境/默认
+    // decode_mode=2 时开启稀疏；sparse_tail>=0 显式值，<0 自动（按 target_fps×GOP）
+    if (decode_mode_ == 2) {
+        decoder_->set_target_fps(target_fps_);
+        decoder_->set_keyframe_only(true, sparse_tail_);
+    }
     decoder_->set_verbose(verbose_);
     decoder_->set_log_prefix("[py_jetson_decoder] ");
     decoder_->set_max_reconnect(max_reconnect_);
@@ -91,6 +98,9 @@ RtspDecoder::RtspDecoder(const std::string& url,
     if (!decoder_->open(url_, &err)) {
         fail("InitRtspClientInstance failed, errCode=1");
     }
+    // 稀疏解码（decode_mode=2）已在解码核心按关键帧限流（关键帧率≈目标 fps），
+    // 不能再叠加转 BGR 限速，否则会量化成“隔一个关键帧才转”导致交付率腰斩。
+    if (decoder_->keyframe_only()) worker_max_fps_ = 0.0;
     if (verbose_) {
         fprintf(stderr,
                 "[py_jetson_decoder] 解码器=%s(%s) 分辨率=%dx%d 输出=%dx%d\n",
@@ -285,11 +295,12 @@ PYBIND11_MODULE(py_jetson_decoder, m) {
                          int output_width,
                          int output_height,
                          int channel_id,
-                         int decode_mode) {
+                         int decode_mode,
+                         int sparse_tail) {
                  return std::unique_ptr<RtspDecoder>(new RtspDecoder(
                      url, decoder_type, timeout_reconnect, target_fps,
                      only_key_frame, device_id, output_width, output_height,
-                     channel_id, decode_mode));
+                     channel_id, decode_mode, sparse_tail));
              }),
              py::arg("url"),
              py::arg("decoder_type") = 0,
@@ -300,7 +311,8 @@ PYBIND11_MODULE(py_jetson_decoder, m) {
              py::arg("output_width") = 0,
              py::arg("output_height") = 0,
              py::arg("channel_id") = -1,
-             py::arg("decode_mode") = -1)
+             py::arg("decode_mode") = -1,
+             py::arg("sparse_tail") = -1)
         .def("decode_frame", &RtspDecoder::decode_frame,
              "解码下一帧，返回 BGR uint8 numpy (H,W,3)；空帧返回 None")
         .def("release", &RtspDecoder::release, "释放解码资源")
