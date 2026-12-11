@@ -229,6 +229,12 @@ nvmpi/NVDEC 在**单次硬解会话内**会缓慢累积 NvBuffer / dma-buf 与 `
 ## 测试 / 压测（test/）
 
 ```bash
+# 单路 RTSP 码流指纹诊断（新客户流第一件事）：codec/profile/pix_fmt/分辨率/fps/
+# 关键帧间隔(GOP秒+GOP帧)/B帧占比/真实帧率/是否硬解/单路延迟/建议配置
+python3 test/probe_stream_profile.py "rtsp://user:pass@host:port/path"
+python3 test/probe_stream_profile.py "URL" --json          # 机器可读
+python3 test/probe_stream_profile.py "URL" --no-ocr        # 不测水印延迟
+
 # 60 路并发 + 断流注入
 python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
     --streams 60 --target-fps 2 --runtime 150 --inject-every 20 --decoder auto
