@@ -1,17 +1,18 @@
 // =============================================================
-// jetson_decoder — 基于 FFmpeg 的 Jetson nvmpi 硬解码取帧工具
+// sophon_decoder — 基于 FFmpeg 的 Sophon VPU 硬解码取帧工具
 //
-// 使用 Jetson nvmpi 硬件解码器（h264_nvmpi / hevc_nvmpi，基于 NVDEC + VIC）
-// 解码本地视频或 RTSP 流，按“保存时刻”命名，把画面保存为 JPEG 图片到本地目录。
+// 使用 Sophon 硬件解码器（h264_bm / hevc_bm，底层 BM VPU）解码本地视频或
+// RTSP 流，按“保存时刻”命名，把画面保存为 JPEG 图片到本地目录。
+// JPEG 优先用 Sophon 硬件编码器 jpeg_bm（JPU，非 DMA 输入），不可用时回退软 mjpeg。
 //
 // 解码核心（打开/硬解/重连/转换）见 decoder.h / decoder.cpp，
-// 与 py_jetson_decoder 共用；本文件只负责 CLI 参数解析、JPEG 编码与存图。
+// 与 py_sophon_decoder 共用；本文件只负责 CLI 参数解析、JPEG 编码与存图。
 //
 // 用法示例：
-//   jetson_decoder -i input.mp4                 # 本地文件，每秒存 1 张
-//   jetson_decoder -i rtsp://ip:8554/live -o s  # RTSP 流，存到 s/
-//   jetson_decoder -i input.mp4 -f 0 -n 10      # 保存前 10 帧（每帧都存）
-//   jetson_decoder -i input.mp4 --hw            # 强制 nvmpi 硬解
+//   sophon_decoder -i input.mp4                 # 本地文件，每秒存 1 张
+//   sophon_decoder -i rtsp://ip:8554/live -o s  # RTSP 流，存到 s/
+//   sophon_decoder -i input.mp4 -f 0 -n 10      # 保存前 10 帧（每帧都存）
+//   sophon_decoder -i input.mp4 --hw            # 强制 bm 硬解
 // =============================================================
 #include "decoder.h"
 
@@ -33,7 +34,7 @@ void signal_handler(int sig) {
 static void print_help(const char* prog) {
     printf(
         "用法: %s -i <输入> [选项]\n"
-        "基于 FFmpeg/Jetson nvmpi 的硬解码取帧工具：解码后按保存时间命名保存 JPEG 图片。\n"
+        "基于 FFmpeg/Sophon VPU 的硬解码取帧工具：解码后按保存时间命名保存 JPEG 图片。\n"
         "\n"
         "必填:\n"
         "  -i <input>      输入：本地视频文件 或 rtsp:// 地址\n"
@@ -43,9 +44,10 @@ static void print_help(const char* prog) {
         "  -n <count>      最多保存张数，0 = 不限（默认 0）\n"
         "  -q <1-31>       JPEG 质量，越小越清晰（默认 2）\n"
         "  -t <tcp|udp>    RTSP 传输协议（默认 tcp）\n"
-        "  --hw            强制使用 nvmpi 硬件解码器（找不到则报错退出）\n"
+        "  --hw            强制使用 bm 硬件解码器（找不到则报错退出）\n"
         "  --sw            强制软解（用于对比验证）\n"
-        "  --device-id <id> 保留参数（nvmpi 单设备，忽略）\n"
+        "  --device-id <id> Sophon 设备索引（bm sophon_idx，SoC 恒 0）\n"
+        "  --core-id <id>  指定 VPU 解码核 core_idx（1684X 最大 1，默认自动）\n"
         "  --key-only      只解关键帧（解复用层丢弃非关键包，省解码/降延迟）\n"
         "  --sparse-tail <n> 每关键帧后额外解的 P 帧数；默认 -1=自动（未给 target_fps 时等价只解关键帧）\n"
         "  -v              详细日志\n"
@@ -95,35 +97,75 @@ static AVCodecContext* g_jctx = nullptr;
 static AVFrame* g_out_frame = nullptr;
 static AVPixelFormat g_jfmt = AV_PIX_FMT_NONE;
 static int g_jw = 0, g_jh = 0;
+static bool g_jhw = false;   // 是否用了 Sophon 硬件 JPEG 编码器 jpeg_bm
 
 static void free_jpeg() {
     avcodec_free_context(&g_jctx);
     av_frame_free(&g_out_frame);
     g_jfmt = AV_PIX_FMT_NONE;
+    g_jhw = false;
 }
 
-// 按当前解码分辨率初始化 JPEG 编码器与输出帧
+// 按当前解码分辨率初始化 JPEG 编码器与输出帧。
+// 优先 Sophon 硬件编码器 jpeg_bm（JPU），失败则回退软 mjpeg。
+// 质量参数 quality 为 1-31（越小越清晰，兼容旧 CLI 语义）；
+// jpeg_bm 用 qf=0-100（越大越清晰），这里做线性换算。
+static int open_jpeg(bool hw, int quality) {
+    const AVCodec* jenc =
+        hw ? avcodec_find_encoder_by_name("jpeg_bm") : nullptr;
+    if (hw && !jenc) return -1;
+    if (!jenc) jenc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
+    if (!jenc) return -1;
+
+    AVDictionary* opts = nullptr;
+    AVCodecContext* ctx = avcodec_alloc_context3(jenc);
+    ctx->width = g_jw;
+    ctx->height = g_jh;
+    ctx->time_base = {1, 25};
+    if (hw) {
+        // 输入是 swscale 输出的 CPU 内存，不是 dma-buf，必须置 0。
+        av_dict_set(&opts, "is_dma_buffer", "0", 0);
+        int qf = 100 - (quality - 1) * 3;   // 1->100, 31->~10
+        if (qf < 1) qf = 1;
+        if (qf > 98) qf = 98;
+        char b[16];
+        snprintf(b, sizeof(b), "%d", qf);
+        av_dict_set(&opts, "qf", b, 0);
+        ctx->pix_fmt = AV_PIX_FMT_YUVJ420P;   // jpeg_bm 支持的输入格式
+    } else {
+        ctx->pix_fmt = jenc->pix_fmts ? jenc->pix_fmts[0] : AV_PIX_FMT_YUVJ420P;
+        ctx->qmin = 2;
+        ctx->qmax = quality;                // 1-31，越小越清晰
+    }
+    int r = avcodec_open2(ctx, jenc, &opts);
+    av_dict_free(&opts);
+    if (r < 0) {
+        avcodec_free_context(&ctx);
+        return -1;
+    }
+    g_jctx = ctx;
+    g_jfmt = ctx->pix_fmt;
+    g_jhw = hw;
+    return 0;
+}
+
 static int init_jpeg(VideoDecoder* dec, int quality) {
     free_jpeg();
-    const AVCodec* jenc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
-    if (!jenc) { fprintf(stderr, "找不到 MJPEG 编码器\n"); return -1; }
+    if (quality < 1) quality = 1;
+    if (quality > 31) quality = 31;
     g_jw = dec->src_width() & ~1;      // JPEG 需要偶数宽高
     g_jh = dec->src_height() & ~1;
     if (g_jw <= 0) g_jw = 2;
     if (g_jh <= 0) g_jh = 2;
-    g_jctx = avcodec_alloc_context3(jenc);
-    g_jctx->width = g_jw;
-    g_jctx->height = g_jh;
-    g_jctx->time_base = {1, 25};
-    g_jctx->pix_fmt = jenc->pix_fmts ? jenc->pix_fmts[0] : AV_PIX_FMT_YUVJ420P;
-    g_jctx->qmin = 2;
-    g_jctx->qmax = quality;                 // 1-31，越小越清晰
-    if (avcodec_open2(g_jctx, jenc, nullptr) < 0) {
-        fprintf(stderr, "打开 JPEG 编码器失败\n");
-        free_jpeg();
-        return -1;
+
+    // 优先硬件 JPEG；失败（无设备/格式不支持）静默回退软件 mjpeg。
+    if (open_jpeg(/*hw=*/true, quality) < 0) {
+        if (open_jpeg(/*hw=*/false, quality) < 0) {
+            fprintf(stderr, "打开 JPEG 编码器失败\n");
+            free_jpeg();
+            return -1;
+        }
     }
-    g_jfmt = g_jctx->pix_fmt;
     g_out_frame = av_frame_alloc();
     g_out_frame->format = g_jfmt;
     g_out_frame->width = g_jw;
@@ -139,8 +181,10 @@ static int save_frame(VideoDecoder* dec, const AVFrame* frame,
     int linesize = 0, ow = 0, oh = 0;
     if (!dec->convert(frame, g_jfmt, g_jw, g_jh, &data, &linesize, &ow, &oh))
         return -1;
+    // 注意：与 decoder.convert() 一致用 32 字节对齐计算 linesize，
+    // 否则宽不是 32 倍数时与真实 stride 不一致会导致花屏/越界。
     av_image_fill_arrays(g_out_frame->data, g_out_frame->linesize,
-                         const_cast<uint8_t*>(data), g_jfmt, g_jw, g_jh, 1);
+                         const_cast<uint8_t*>(data), g_jfmt, g_jw, g_jh, 32);
     if (avcodec_send_frame(g_jctx, g_out_frame) < 0) return -1;
     int wrote = 0;
     int ret;
@@ -170,7 +214,8 @@ int main(int argc, char* argv[]) {
     // ---------- 参数解析（手动解析，无第三方依赖） ----------
     std::string input, outdir = "captures", transport = "tcp";
     int interval_s = 1, max_saves = 0, quality = 2, reconnect_n = 3;
-    int device_id = 0;                     // 保留参数（nvmpi 单设备，忽略）
+    int device_id = 0;                     // Sophon 设备索引（SoC 恒 0）
+    int core_id = -1;                      // VPU 解码核，<0 = 自动
     int sparse_tail = -1;
     bool key_only = false, force_hw = false, force_sw = false, verbose = false;
 
@@ -189,6 +234,7 @@ int main(int argc, char* argv[]) {
         else if (a == "--hw") force_hw = true;
         else if (a == "--sw") force_sw = true;
         else if (a == "--device-id") device_id = atoi(next("--device-id").c_str());
+        else if (a == "--core-id") core_id = atoi(next("--core-id").c_str());
         else if (a == "--key-only") key_only = true;
         else if (a == "--sparse-tail") sparse_tail = atoi(next("--sparse-tail").c_str());
         else if (a == "-v") verbose = true;
@@ -208,6 +254,7 @@ int main(int argc, char* argv[]) {
                                : force_hw ? DecoderChoice::Hw
                                           : DecoderChoice::Auto);
     decoder.set_device_id(device_id);
+    decoder.set_channel_id(core_id);
     if (key_only) decoder.set_keyframe_only(true, sparse_tail);
     decoder.set_verbose(verbose);
     decoder.set_max_reconnect(reconnect_n);
@@ -221,9 +268,10 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "%s\n", open_err.empty() ? "打开输入失败" : open_err.c_str());
         return 1;
     }
-    fprintf(stderr, "分辨率: %dx%d | 输出格式: JPEG\n",
-            decoder.src_width(), decoder.src_height());
     if (init_jpeg(&decoder, quality) < 0) return 1;
+    fprintf(stderr, "分辨率: %dx%d | 解码器: %s(%s) | JPEG: %s\n",
+            decoder.src_width(), decoder.src_height(), decoder.decoder_name(),
+            decoder.used_hw() ? "hard" : "soft", g_jhw ? "jpeg_bm" : "mjpeg");
 
     AVPacket* jpkt = av_packet_alloc();
     int64_t start = 0, last_save = 0, last_progress = 0;

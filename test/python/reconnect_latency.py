@@ -43,7 +43,7 @@ try:
 except Exception:  # noqa: BLE001
     np = None
 
-import py_jetson_decoder  # noqa: E402
+import py_sophon_decoder  # noqa: E402
 
 
 def rss_mb():
@@ -117,7 +117,7 @@ class Worker:
 
     def _open(self):
         t0 = time.monotonic()
-        d = py_jetson_decoder.RtspDecoder(
+        d = py_sophon_decoder.RtspDecoder(
             self.url, 0, 50, float(self.target_fps), 0, 0)
         self.open_costs.append(time.monotonic() - t0)
         self.dec = d
@@ -219,7 +219,7 @@ def main():
     print(f"[压测] 路数={n} urls={len(urls)} 运行={args.runtime:.0f}s "
           f"decoder={args.decoder} target_fps={args.target_fps} "
           f"重建=每{args.reconnect_every:.0f}s {args.reconnect_batch}路")
-    print(f"[压测] py_jetson_decoder={py_jetson_decoder.__file__}")
+    print(f"[压测] py_sophon_decoder={py_sophon_decoder.__file__}")
     for w in workers:
         w.start()
 

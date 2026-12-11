@@ -1,15 +1,40 @@
 build/
 build_py/
-temp/ffmpeg/build/
+temp/
 ascend_decoder
 libascend_decoder.so
 py_ascend_decoder*.so
 jetson_decoder
 libjetson_decoder.so
 py_jetson_decoder*.so
+sophon_decoder
+libsophon_decoder.so
+py_sophon_decoder*.so
 py_videodec*.so
 captures/
 test_captures/
 
 __pycache__/
 *.pyc
+
+# --- 构建/CMake 临时文件 ---
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+*.o
+*.a
+
+# --- 日志与临时输出 ---
+*.log
+*.tmp
+*.swp
+core
+core.*
+
+# --- 编辑器 / 操作系统 ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.code-workspace

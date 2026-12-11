@@ -2,11 +2,20 @@
 // decoder.h — 共享解码核心 VideoDecoder
 //
 // 基于 FFmpeg 的视频解码器，被两个程序共用：
-//   - jetson_decoder              （CLI：本地文件 / RTSP → JPEG 取帧）
-//   - py_jetson_decoder_bind      （pybind11：RTSP → BGR numpy）
+//   - sophon_decoder              （CLI：本地文件 / RTSP → JPEG 取帧）
+//   - py_sophon_decoder_bind      （pybind11：RTSP → BGR numpy）
 //
-// 职责：打开输入、选择 Jetson nvmpi 硬解（h264_nvmpi / hevc_nvmpi）、
+// 职责：打开输入、选择 Sophon VPU 硬解（h264_bm / hevc_bm）、
 // 读取解码帧、按需像素格式 / 分辨率转换、RTSP 断流重连。
+//
+// Sophon（BM1684X / libsophon）平台要点：
+//   - 硬解解码器名为 h264_bm / hevc_bm（FFmpeg 4.1.3-sophon）；
+//   - bm 硬解输出 AV_PIX_FMT_NV12（不是 YUV420P），swscale 可直接转 BGR/JPEG；
+//   - bm 硬解把每一帧 AVFrame.key_frame 都置 1，**不能**用它判断关键帧；
+//     本类改用 AVFrame.pict_type==I 或“关键包→首个输出帧”标记；
+//   - bm 解码器有内部帧延迟（实测约 6 帧），EOF/断流需送 NULL flush 取尾帧；
+//   - avcodec_find_decoder(id) 在本平台默认返回硬解（h264_bm/h265_bm），
+//     强制软解必须按名找（h264 / hevc / ...）。
 // =============================================================
 #pragma once
 
@@ -24,8 +33,8 @@ extern "C" {
 
 // 解码器选择策略
 enum class DecoderChoice {
-    Auto,  // 优先 Jetson nvmpi 硬解，失败回退软解（默认）
-    Hw,    // 强制 nvmpi 硬解，找不到则失败
+    Auto,  // 优先 Sophon VPU 硬解（h264_bm/hevc_bm），失败回退软解（默认）
+    Hw,    // 强制 bm 硬解，找不到则失败
     Sw,    // 强制软解
 };
 
@@ -40,8 +49,8 @@ public:
     // ---- 配置（须在 open() 之前设置） ----
     void set_transport(const std::string& t);   // RTSP 传输协议 tcp/udp，默认 tcp
     void set_decoder_choice(DecoderChoice c);   // 默认 Auto
-    void set_device_id(int id);                 // 保留 API 兼容；nvmpi 单设备，忽略
-    void set_channel_id(int id);                // 保留 API 兼容；nvmpi 不需要，忽略
+    void set_device_id(int id);                 // Sophon 设备索引（bm sophon_idx；SoC 恒为 0）
+    void set_channel_id(int id);                // VPU 解码核 core_idx（>=0 时生效；1684X 最大 1）
     void set_decode_mode(int mode);             // 解码帧型：0=全解 1=仅I/P(丢B) 2=仅关键帧I；<0=用环境/默认
                                                 // 注：mode=2 在解复用层丢非关键包（硬/软解都生效），可配
                                                 // set_sparse_tail() 额外解关键帧后的若干 P 帧
@@ -89,18 +98,19 @@ public:
     bool is_rtsp() const { return is_rtsp_; }
     bool used_hw() const { return used_hw_; }
     const char* decoder_name() const { return decoder_name_; }
-    // 最近一次返回的帧是否来自关键包。nvmpi 不设置 AVFrame 关键帧标志，
-    // 因此 py 模块 only_key_frame 过滤用此标志（软解也用同一标志）。
-    // 实现：送入关键包后，解码器吐出的第一帧记为关键帧。
+    // 最近一次返回的帧是否为关键帧（I 帧）。
+    // bm 硬解把 AVFrame.key_frame 全置 1，不可用；本类用两个来源之一：
+    //   - AVFrame.pict_type == AV_PICTURE_TYPE_I（bm 实测准确）；
+    //   - “送入关键包后吐出的首个输出帧”标记（兜底，兼容不填 pict_type 的解码器）。
     bool last_packet_key() const { return last_pkt_key_; }
     int src_width() const { return src_w_; }
     int src_height() const { return src_h_; }
     AVPixelFormat src_pix_fmt() const { return src_pix_fmt_; }
 
-    // 周期性重建解码器的间隔（秒）。nvmpi/NVDEC 在单会话内会缓慢累积
-    // NvBuffer/dma-buf 与 /dev/nvdec 句柄，靠引用计数回收不掉，需要周期性
-    // 重建解码器兜底（只重建 codec，保留 RTSP 连接）。0 = 关闭。
-    // 默认取环境变量 JETSON_DEC_REBUILD_SEC（默认 60，<=0 关闭）。
+    // 周期性重建解码器的间隔（秒）。bm VPU 会话会持有 dma-buf/ion 内存与 /dev/
+    // bm-vpp 句柄；长时间单会话若观察到设备内存只增不减，可开启周期性重建兜底
+    // （只重建 codec，保留 RTSP 连接，在关键帧上重建）。0 = 关闭。
+    // 默认取环境变量 SOPHON_DEC_REBUILD_SEC（默认 0=关闭；实测 bm 开/关无 fd 泄漏）。
     void set_rebuild_interval_sec(double sec);
     int64_t rebuild_interval_us() const { return rebuild_interval_us_; }
 
@@ -144,7 +154,8 @@ private:
     bool draining_ = false;        // 已送 flush(NULL) 包，正在取尾帧
     int pending_key_frame_ = 0;    // 刚送入关键包：下一帧标记为关键帧
     int64_t dec_opened_us_ = 0;    // 当前解码器打开时刻（周期性重建计时）
-    int64_t rebuild_interval_us_ = 60000000;   // 周期性重建间隔，0=关闭
+    int64_t rebuild_interval_us_ = 0;          // 周期性重建间隔，0=关闭（bm 默认关闭）
+    bool hw_lies_key_frame_ = false;  // 硬解按 pict_type 判关键帧（bm 的 key_frame 全 1）
 
     // 转换资源
     struct SwsContext* sws_ = nullptr;

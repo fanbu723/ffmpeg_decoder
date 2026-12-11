@@ -14,7 +14,7 @@
 - OSD ROI：192.168.2.32 在左上；其余在右上。时间戳只到秒。
 
 用法（容器内）：
-  export PYTHONPATH=/app/libs:/home/nvidia/dongfan/jetson_decoder_probe/py312_cfg
+  export PYTHONPATH=/app/libs:/data/dongfan/ffmpeg_decoder/build
   export LD_LIBRARY_PATH=/app/ffmpeg/lib:/app/libs:/usr/local/cuda-12.6/lib64:/usr/lib/aarch64-linux-gnu/nvidia
   python3 probe_config_streams.py --urls "url1|4,url2|2" --n 16 --duration 300
 """
@@ -30,7 +30,7 @@ import time
 
 import cv2
 import numpy as np
-import py_jetson_decoder
+import py_sophon_decoder
 from rapidocr_onnxruntime import RapidOCR
 
 ROI_LEFT = (0, 0, 900, 90)
@@ -156,7 +156,7 @@ class Worker:
             self._oth.join(t)
 
     def _open(self):
-        self.decoder = py_jetson_decoder.RtspDecoder(
+        self.decoder = py_sophon_decoder.RtspDecoder(
             self.url, 0, 50, float(self.target_fps), 0, 0,
             decode_mode=2, sparse_tail=self.tail)
         self.hw = bool(self.decoder.used_hw())
@@ -269,7 +269,7 @@ def main():
     rnd.shuffle(sessions)
 
     ensure_nofile()
-    print(f"模块={py_jetson_decoder.__file__}", flush=True)
+    print(f"模块={py_sophon_decoder.__file__}", flush=True)
     print(f"唯一流={len(unique)}，目标并发={args.n}，时长={args.duration:.0f}s，tcp/2fps/sparse，"
           f"ocr_streams={args.ocr_streams}", flush=True)
     for i, (u, t) in enumerate(sessions):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-60 路并发 + 断流注入 压测脚本（针对新 py_jetson_decoder.so）
+60 路并发 + 断流注入 压测脚本（针对新 py_sophon_decoder.so）
 =========================================================
 验证：多路并发解码的内存稳定性、断流重连健壮性、异常重建是否正常、RSS 是否平稳。
 
@@ -34,13 +34,13 @@ import sys
 import threading
 import time
 
-# 确保能 import 到 py_jetson_decoder（构建产物在 build/ 或项目根目录）
+# 确保能 import 到 py_sophon_decoder（构建产物在 build/ 或项目根目录）
 BASE = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
-import py_jetson_decoder  # noqa: E402
+import py_sophon_decoder  # noqa: E402
 
 
 def rss_mb():
@@ -91,7 +91,7 @@ class Worker:
 
     def _open(self):
         # 构造参数与 decoder.py 一致：RtspDecoder(url, type, timeout, fps, key, dev)
-        self.decoder = py_jetson_decoder.RtspDecoder(
+        self.decoder = py_sophon_decoder.RtspDecoder(
             self.url, 0, 10, float(self.target_fps), 0, self.device_id
         )
 
@@ -200,7 +200,7 @@ def main():
                for i in range(n)]
     print(f"[压测] 路数={n} target_fps={args.target_fps} 运行={args.runtime:.0f}s "
           f"decoder={args.decoder} inject_every={args.inject_every} device={args.device_id}")
-    print(f"[压测] py_jetson_decoder={py_jetson_decoder.__file__}")
+    print(f"[压测] py_sophon_decoder={py_sophon_decoder.__file__}")
 
     t_start = time.monotonic()
     t0 = t_start

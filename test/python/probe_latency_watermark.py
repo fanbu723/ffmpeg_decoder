@@ -7,7 +7,7 @@
 “本地接收时刻 - 水印时刻”得到端到端延迟。
 
 用法（容器内）：
-  export PYTHONPATH=/app/libs:/home/nvidia/dongfan/jetson_decoder_probe/py312
+  export PYTHONPATH=/app/libs:/data/dongfan/ffmpeg_decoder/build
   export LD_LIBRARY_PATH=/app/ffmpeg/lib:/app/libs:/usr/local/cuda-12.6/lib64:/usr/lib/aarch64-linux-gnu/nvidia
   python3 probe_latency_10min.py \
       --urls rtsp://192.168.6.20:8556/nfr265/0000,rtsp://.../0001,rtsp://.../0002 \
@@ -32,7 +32,7 @@ import cv2
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 
-import py_jetson_decoder
+import py_sophon_decoder
 
 # 1080p 下右上角毫秒水印的区域（含少量边距）
 ROI_Y0, ROI_Y1 = 0, 44
@@ -122,7 +122,7 @@ class StreamWorker(threading.Thread):
         while not self.stop.is_set():
             try:
                 if self.decoder is None:
-                    self.decoder = py_jetson_decoder.RtspDecoder(
+                    self.decoder = py_sophon_decoder.RtspDecoder(
                         self.url, 0, 50, float(self.target_fps), 0, 0,
                         decode_mode=self.decode_mode)
                     self.hw = bool(self.decoder.used_hw())

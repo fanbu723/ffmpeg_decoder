@@ -1,19 +1,21 @@
 // =============================================================
-// py_jetson_decoder_bind.cpp — pybind11 模块 py_jetson_decoder：RtspDecoder 实现
+// py_sophon_decoder_bind.cpp — pybind11 模块 py_sophon_decoder：RtspDecoder 实现
 //
-// 类声明见 py_jetson_decoder_bind.hpp；解码核心见 decoder.h / decoder.cpp。
+// 类声明见 py_sophon_decoder_bind.hpp；解码核心见 decoder.h / decoder.cpp。
 // API 兼容旧 py_videodec.so：
 //   frame = decoder.decode_frame()   # numpy uint8 BGR (H, W, 3)，空帧返回 None
 //   decoder.release()
 //
-// 硬件解码：Jetson nvmpi（h264_nvmpi / hevc_nvmpi），输出 YUV420P，由 swscale 转 BGR24。
+// 硬件解码：Sophon VPU（h264_bm / hevc_bm），输出 NV12，由 swscale 转 BGR24。
+// 注：bm 硬解把 AVFrame.key_frame 全置 1，关键帧过滤依赖解码核心维护的
+//     last_packet_key()（pict_type==I）。
 //
 // 关键：打开 RTSP 时【不设置 allowed_media_types】（默认建全部轨），
 // 解决海康 openUrl 网关"单轨 PLAY 500"问题（见 docs/rtsp_play500/README.md）。
 //
 // 构建：见 build.sh py。
 // =============================================================
-#include "py_jetson_decoder_bind.hpp"
+#include "py_sophon_decoder_bind.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -78,7 +80,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
     else
         decoder_->set_decoder_choice(DecoderChoice::Auto);
     decoder_->set_device_id(device_id_);
-    decoder_->set_channel_id(channel_id_);   // nvmpi 忽略（保留 API 兼容）
+    decoder_->set_channel_id(channel_id_);   // bm core_idx（>=0 时生效）
     decoder_->set_decode_mode(decode_mode_); // 0=全解 1=仅I/P 2=仅关键帧；<0=环境/默认
     // decode_mode=2 时开启稀疏；sparse_tail>=0 显式值，<0 自动（按 target_fps×GOP）
     if (decode_mode_ == 2) {
@@ -86,7 +88,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
         decoder_->set_keyframe_only(true, sparse_tail_);
     }
     decoder_->set_verbose(verbose_);
-    decoder_->set_log_prefix("[py_jetson_decoder] ");
+    decoder_->set_log_prefix("[py_sophon_decoder] ");
     decoder_->set_max_reconnect(max_reconnect_);
     decoder_->set_backoff_us(1000000);
 
@@ -103,7 +105,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
     if (decoder_->keyframe_only()) worker_max_fps_ = 0.0;
     if (verbose_) {
         fprintf(stderr,
-                "[py_jetson_decoder] 解码器=%s(%s) 分辨率=%dx%d 输出=%dx%d\n",
+                "[py_sophon_decoder] 解码器=%s(%s) 分辨率=%dx%d 输出=%dx%d\n",
                 decoder_->decoder_name(),
                 decoder_->used_hw() ? "hard" : "soft",
                 decoder_->src_width(), decoder_->src_height(),
@@ -169,9 +171,8 @@ void RtspDecoder::worker_loop() {
         const int r = decoder_->read_frame();   // 全速消费，socket 不积压
         if (r != 1) continue;                   // 断流：下轮重连
         const AVFrame* f = decoder_->frame();
-        // 关键帧过滤：FFmpeg 6.0 的 AVFrame 只有 key_frame 字段（AV_FRAME_FLAG_KEY
-        // 是 6.1 才加的），且 nvmpi 不设置它；统一用解码核心维护的
-        // “关键包后的第一帧”标志（软/硬解都适用）。
+        // 关键帧过滤：bm 硬解把 AVFrame.key_frame 全置 1、不可用；统一用解码核心
+        // 维护的“关键帧”标志（bm 按 pict_type==I，软解按关键包锚定）。
         const bool frame_is_key = decoder_->last_packet_key();
         bool should = (!only_key_frame_ || frame_is_key);
         // 限速：只按需转码/送槽，避免多路全速 1080p 转 BGR 打满 CPU 使
@@ -271,10 +272,10 @@ std::string RtspDecoder::decoder_name() {
     return decoder_ ? std::string(decoder_->decoder_name()) : std::string("none");
 }
 
-PYBIND11_MODULE(py_jetson_decoder, m) {
-    m.doc() = "Jetson nvmpi 硬解码 py_jetson_decoder 实现（pybind11），替代旧 py_videodec，"
+PYBIND11_MODULE(py_sophon_decoder, m) {
+    m.doc() = "Sophon bm 硬解码 py_sophon_decoder 实现（pybind11），替代旧 py_videodec，"
               "修复海康 openUrl 单轨 PLAY 500（不限制 allowed_media_types）";
-    m.attr("__version__") = "2.1.0-jetson";
+    m.attr("__version__") = "2.1.0-sophon";
 
     // 60 路并发时 FFmpeg 的 swscaler 等 WARNING 会刷屏；只保留 ERROR。
     av_log_set_level(AV_LOG_ERROR);
@@ -317,7 +318,7 @@ PYBIND11_MODULE(py_jetson_decoder, m) {
              "解码下一帧，返回 BGR uint8 numpy (H,W,3)；空帧返回 None")
         .def("release", &RtspDecoder::release, "释放解码资源")
         .def("used_hw", &RtspDecoder::used_hw,
-             "当前是否 nvmpi 硬解（h264_nvmpi/hevc_nvmpi）")
+             "当前是否 bm 硬解（h264_bm/hevc_bm）")
         .def("decoder_name", &RtspDecoder::decoder_name,
-             "当前解码器名（如 hevc_nvmpi / hevc）");
+             "当前解码器名（如 hevc_bm / hevc）");
 }

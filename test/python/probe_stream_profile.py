@@ -9,10 +9,10 @@ probe_stream_profile.py — 单路 RTSP 码流指纹 + 能力/延迟诊断
 
 判断依据：
   - ffprobe：静态码流参数、包级关键帧间隔(GOP)、帧类型(I/P/B)
-  - py_jetson_decoder：能否 nvmpi 硬解、真实交付帧率、帧间隔抖动
+  - py_sophon_decoder：能否 bm 硬解、真实交付帧率、帧间隔抖动
   - cv2 + rapidocr（可选）：读画面水印算端到端延迟；无水印/无 OCR 自动跳过
 
-用法（容器内，PYTHONPATH 需指向 py_jetson_decoder；LD_LIBRARY_PATH 含 FFmpeg lib）：
+用法（容器内，PYTHONPATH 需指向 py_sophon_decoder；LD_LIBRARY_PATH 含 FFmpeg lib）：
   python3 probe_stream_profile.py "rtsp://user:pass@host:port/path"
   python3 probe_stream_profile.py "URL" --target-fps 2 --sample-sec 8 --measure-sec 5
   python3 probe_stream_profile.py "URL" --no-ocr          # 不测延迟
@@ -45,9 +45,8 @@ def find_ffprobe(explicit):
     here = os.path.dirname(os.path.abspath(__file__))
     repo = os.path.dirname(os.path.dirname(here))
     cands += [
-        os.path.join(repo, "temp/ffmpeg/build/ffmpeg-nvmpi/bin/ffprobe"),
-        "/work/temp/ffmpeg/build/ffmpeg-nvmpi/bin/ffprobe",
-        "/home/nvidia/jack/jetson-ffmpeg/build/install/bin/ffprobe",
+        "/opt/sophon/sophon-ffmpeg-latest/bin/ffprobe",
+        os.path.join(repo, "build/bin/ffprobe"),
     ]
     w = shutil.which("ffprobe")
     if w:
@@ -188,13 +187,13 @@ def probe_frames(ffprobe, url, sample_sec=3):
 def probe_module(url, measure_sec):
     r = {"ok": False}
     try:
-        import py_jetson_decoder
+        import py_sophon_decoder
     except Exception as exc:  # noqa: BLE001
-        r["error"] = "import py_jetson_decoder 失败: %s" % exc
+        r["error"] = "import py_sophon_decoder 失败: %s" % exc
         return r
-    r["module"] = py_jetson_decoder.__file__
+    r["module"] = py_sophon_decoder.__file__
     try:
-        d = py_jetson_decoder.RtspDecoder(url, 0, 50, 0.0, 0, 0, decode_mode=0)
+        d = py_sophon_decoder.RtspDecoder(url, 0, 50, 0.0, 0, 0, decode_mode=0)
     except Exception as exc:  # noqa: BLE001
         r["error"] = "打开解码器失败: %s" % exc
         return r
@@ -236,11 +235,11 @@ def probe_latency(url, target_fps, dur):
     try:
         import cv2
         from rapidocr_onnxruntime import RapidOCR
-        import py_jetson_decoder
+        import py_sophon_decoder
     except Exception as exc:  # noqa: BLE001
         return {"skipped": "无 cv2/rapidocr 或模块: %s" % exc}
     try:
-        d = py_jetson_decoder.RtspDecoder(url, 0, 50, float(target_fps), 0, 0,
+        d = py_sophon_decoder.RtspDecoder(url, 0, 50, float(target_fps), 0, 0,
                                           decode_mode=2)
     except Exception as exc:  # noqa: BLE001
         return {"skipped": "打开失败: %s" % exc}
@@ -304,22 +303,22 @@ def recommend(st, pk, fr, mod, target_fps):
     warnings = []
     rec = {"transport": "tcp"}
 
-    # 每路内存估算：nvmpi ~ 32 输出缓冲 + ~13 capture，按 yuv420p 帧大小折算
+    # 每路内存估算：bm ~ 32 输出缓冲 + ~13 capture，按 yuv420p 帧大小折算
     if width and height:
         frame_mb = width * height * 1.5 / 1e6
         rec["mem_per_ch_mb"] = int(round(frame_mb * 45))
 
     # 硬解能力
     if hw is False:
-        warnings.append("未走 nvmpi 硬解（软解）→ CPU 占用高、并发低，检查 pix_fmt/profile 是否支持")
+        warnings.append("未走 bm 硬解（软解）→ CPU 占用高、并发低，检查 pix_fmt/profile 是否支持")
     elif hw is None:
         warnings.append("未能验证硬解（模块打开失败，见上方错误）")
 
     # 位深/色度
     if pix and pix not in ("yuv420p", "yuvj420p", "nv12"):
-        warnings.append("像素格式 %s 可能不被 nvmpi 支持（常见 10bit/4:2:2），需实测" % pix)
+        warnings.append("像素格式 %s 可能不被 bm 支持（常见 10bit/4:2:2），需实测" % pix)
     if profile and ("10" in profile.lower()):
-        warnings.append("profile=%s 疑似 10bit，nvmpi 兼容性需确认" % profile)
+        warnings.append("profile=%s 疑似 10bit，bm 兼容性需确认" % profile)
 
     # 隔行
     if field and field not in ("progressive", "unknown", "?"):

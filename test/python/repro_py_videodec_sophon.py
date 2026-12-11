@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-用 py_videodec（Jetson nvmpi FFmpeg）直接复现线上 PLAY 500
+用 py_videodec（Sophon bm FFmpeg）直接复现线上 PLAY 500
 =====================================================
 
 目的
 ----
 线上 36 路失败报错是 `method PLAY failed: 500`，而标准 RTSP 客户端（TCP）
-48 路全成功。要确认是不是 py_videodec（Jetson nvmpi 定制 FFmpeg）与海康 openUrl
+48 路全成功。要确认是不是 py_videodec（Sophon bm 定制 FFmpeg）与海康 openUrl
 网关的兼容问题，就必须用 py_videodec 本身来打开流 —— 外部 ffmpeg 二进制
 行为不同，测不了。
 
@@ -20,26 +20,26 @@
 用法
 ----
 # 停掉线上程序后，串行测 url.txt 前 10 个摄像头：
-python3 test/python/repro_py_videodec_jetson.py --count 10 --device-id 0
+python3 test/python/repro_py_videodec_sophon.py --count 10 --device-id 0
 
 # 指定要测的摄像头 indexCode：
-python3 test/python/repro_py_videodec_jetson.py --indexes 000384,000385 --device-id 0
+python3 test/python/repro_py_videodec_sophon.py --indexes 000384,000385 --device-id 0
 
 # 单路持续解码 5 分钟（默认时长），并每隔 2 秒保存一帧 JPEG 核对真实出图：
-python3 test/python/repro_py_videodec_jetson.py --count 1 --duration 300 --save-dir /tmp/shots
+python3 test/python/repro_py_videodec_sophon.py --count 1 --duration 300 --save-dir /tmp/shots
 
 # 只存图、缩短时长快速验证：
-python3 test/python/repro_py_videodec_jetson.py --count 1 --duration 30 \
+python3 test/python/repro_py_videodec_sophon.py --count 1 --duration 30 \
     --save-dir /tmp/shots --save-interval 5
 
 # 直接指定一个 RTSP URL（跳过 indexCode 现申请）：
-python3 test/python/repro_py_videodec_jetson.py \
+python3 test/python/repro_py_videodec_sophon.py \
     --url rtsp://10.201.1.53:554/openUrl/xxxx --duration 60 --save-dir /tmp/shots
 
 注意
 ----
-* 必须在 Jetson 盒子上运行（能 import py_jetson_decoder、有 nvmpi 环境）。
-* 测试会真实占用 nvmpi 硬解资源，请先停掉线上程序，避免争抢。
+* 必须在 Sophon 盒子上运行（能 import py_sophon_decoder、有 bm 环境）。
+* 测试会真实占用 bm 硬解资源，请先停掉线上程序，避免争抢。
 * 串行执行（一路开完释放再开下一路），避免并发干扰。
 """
 
@@ -60,7 +60,7 @@ BASE = os.path.dirname(
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
-import py_jetson_decoder as py_videodec  # noqa: E402  Jetson nvmpi 封装，与线上 decoder.py 相同
+import py_sophon_decoder as py_videodec  # noqa: E402  Sophon bm 封装，与线上 decoder.py 相同
 
 
 def rewrite_url_to_proxy(url, proxy_port):
@@ -167,7 +167,7 @@ def main():
     )
     parser.add_argument(
         "--device-id", type=int, default=0,
-        help="硬解设备号 decoder_device_id（nvmpi 单设备，忽略；默认 0）",
+        help="硬解设备号 decoder_device_id（bm 单设备，忽略；默认 0）",
     )
     parser.add_argument(
         "--timeout", type=float, default=10.0,
@@ -255,7 +255,7 @@ def main():
     if ok > 0 and fail == 0:
         print("结论: py_videodec 全部能打开出帧，未复现线上 500 —— 需再排查。")
     elif fail > 0:
-        print("结论: py_videodec 打开失败，已复现线上现象 → 是 py_videodec(Jetson nvmpi FFmpeg) 与网关兼容问题。")
+        print("结论: py_videodec 打开失败，已复现线上现象 → 是 py_videodec(Sophon bm FFmpeg) 与网关兼容问题。")
     print("=" * 64)
 
 

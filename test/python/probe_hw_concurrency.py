@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-并发硬解通道上限探针：同时开 N 路，统计每路是否 nvmpi 硬解（used_hw），
-用于找到 Jetson 单设备硬解并发拐点。
+并发硬解通道上限探针：同时开 N 路，统计每路是否 bm 硬解（used_hw），
+用于找到 Sophon 单设备硬解并发拐点。
 
 用法（盒子上，在业务目录运行以 import modules/现申请 indexCode）：
   # 方式 A：同一个 URL 并发开 N 路（最快，每路占 1 个 vdec channel）
@@ -52,14 +52,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 try:
-    import py_jetson_decoder as pyv
+    import py_sophon_decoder as pyv
 except ImportError:
     # 与 repro 脚本一致：从上层目录补路径（盒子通常已配 PYTHONPATH）
     sys.path.insert(
         0,
         os.path.dirname(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    import py_jetson_decoder as pyv
+    import py_sophon_decoder as pyv
 
 
 def open_one(url, device_id, idx, stagger_ms=0):
@@ -152,7 +152,7 @@ def _make_dec(url, device_id, chn, target_fps=0.0, decode_mode=0):
                     return _try(kw)
                 except TypeError:
                     pass
-            print("  [提示] 当前 py_jetson_decoder.so 不支持 channel_id/decode_mode 参数，"
+            print("  [提示] 当前 py_sophon_decoder.so 不支持 channel_id/decode_mode 参数，"
                   "请部署新版 .so 后重测", file=sys.stderr)
     return pyv.RtspDecoder(*base)
 
@@ -483,9 +483,9 @@ def main():
     ap.add_argument("--indexes", default=None,
                     help="逗号分隔 indexCode（需业务 modules.utils.hik_rtsp）")
     ap.add_argument("--streams", type=int, default=8, help="并发路数（默认 8，均分到各 device）")
-    ap.add_argument("--device-id", type=int, default=0, help="设备号（nvmpi 单设备，忽略；默认 0）")
+    ap.add_argument("--device-id", type=int, default=0, help="Sophon 设备索引 sophon_idx（SoC 恒 0）")
     ap.add_argument("--devices", default=None,
-                    help="保留参数（nvmpi 单设备，忽略）")
+                    help="保留参数（兼容旧脚本；多设备 PCIe 场景用 --device-id）")
     ap.add_argument("--stagger-ms", type=int, default=0,
                     help="错峰启动间隔(毫秒/路，默认 0=同时全开)。瞬时并发竞争时加大到 80~150 可显著提升硬解命中")
     ap.add_argument("--ladder", action="store_true",

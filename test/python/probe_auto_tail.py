@@ -9,7 +9,7 @@ import argparse
 import threading
 import time
 
-import py_jetson_decoder
+import py_sophon_decoder
 
 
 def main():
@@ -20,12 +20,12 @@ def main():
     ap.add_argument("urls", nargs="+")
     a = ap.parse_args()
 
-    print("module:", py_jetson_decoder.__file__, flush=True)
+    print("module:", py_sophon_decoder.__file__, flush=True)
     decs, res = [], []
     for i, u in enumerate(a.urls):
         tag = u.split("@")[-1]
         # decode_mode=2, sparse_tail=-1(默认自动)。不传 sparse_tail，验证“免填”。
-        d = py_jetson_decoder.RtspDecoder(u, 0, 50, float(a.target_fps), 0, 0,
+        d = py_sophon_decoder.RtspDecoder(u, 0, 50, float(a.target_fps), 0, 0,
                                           decode_mode=2)
         decs.append((i, tag, d, bool(d.used_hw()), d.decoder_name()))
         res.append([0])

@@ -30,13 +30,12 @@ BASE = os.path.dirname(
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
-import py_jetson_decoder  # noqa: E402
+import py_sophon_decoder  # noqa: E402
 
 
 def ensure_nofile(target=65536):
-    """nvmpi 每路流会占几十个 dma-buf fd（capture + 帧池），容器里默认
-    nofile 软限常为 1024，多路时会在 18~20 路左右直接 Bad address/崩溃。
-    这里在硬限允许内自动抬升软限。"""
+    """bm 每路流会占一批 ion/dma-buf 帧池与网络 fd，容器里默认 nofile 软限
+    常为 1024，多路时可能直接 emfile/崩溃。这里在硬限允许内自动抬升软限。"""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if hard == resource.RLIM_INFINITY or hard < 0:
         want = target
@@ -101,7 +100,7 @@ class Stream:
 
     def _run(self):
         try:
-            self.decoder = py_jetson_decoder.RtspDecoder(
+            self.decoder = py_sophon_decoder.RtspDecoder(
                 self.url, 0, 50, float(self.target_fps), 0, 0,
                 decode_mode=self.decode_mode)
             self.hw = bool(self.decoder.used_hw())
@@ -188,7 +187,7 @@ def run_level(url, n, target_fps, warmup, measure, stagger_ms, decode_mode=-1):
                 break
 
     ok = (opened == n and hw == n and fps_min >= target_fps * 0.7 and errs == 0)
-    time.sleep(5.0)   # 给 nvmpi 析构/内存回收留时间
+    time.sleep(5.0)   # 给 bm 析构/内存回收留时间
     return ok
 
 
@@ -214,7 +213,7 @@ def main():
     soft, hard = ensure_nofile()
     print(f"nofile soft/hard = {soft}/{hard}")
     print(f"URL={args.url} target_fps={args.target_fps} "
-          f"预热={args.warmup}s 测量={args.measure}s 模块={py_jetson_decoder.__file__}")
+          f"预热={args.warmup}s 测量={args.measure}s 模块={py_sophon_decoder.__file__}")
     print(f"起始可用内存={read_meminfo().get('MemAvailable', 0):.0f}MB")
 
     last_ok = 0

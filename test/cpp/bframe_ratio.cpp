@@ -3,10 +3,10 @@
 //
 // 做法：libavformat 解复用 → 软件解码 → 统计 AVFrame.pict_type。
 // 不去解析码流 NAL/Slice Header，避免 H.264/H.265 各自的头字段差异，
-// 也不依赖 nvmpi 硬解（硬解不保证回填 pict_type）。
+// 也不依赖 bm 硬解（硬解不保证回填 pict_type）。
 //
-// 编译（FF 指向含 include/ 与 lib/（自编）或 new-libs/（预编译包）的目录）：
-//   FF=temp/ffmpeg/build/ffmpeg-nvmpi
+// 编译（FF 指向含 include/ 与 lib/ 的 Sophon FFmpeg 目录）：
+//   FF=/opt/sophon/sophon-ffmpeg-latest
 //   g++ -O2 -std=c++14 test/cpp/bframe_ratio.cpp -I$FF/include
 //       -L$FF/lib -lavformat -lavcodec -lavutil
 //       -Wl,-rpath,$FF/lib -o /tmp/bframe_ratio
@@ -57,7 +57,8 @@ int main(int argc, char** argv) {
 
     AVDictionary* opts = nullptr;
     av_dict_set(&opts, "rtsp_transport", transport, 0);
-    av_dict_set(&opts, "timeout", "5000000", 0);
+    // Sophon FFmpeg 4.1：RTSP socket 超时选项是 stimeout（微秒）。
+    av_dict_set(&opts, "stimeout", "5000000", 0);
 
     AVFormatContext* fmt = nullptr;
     int ret = avformat_open_input(&fmt, url, nullptr, &opts);
@@ -138,8 +139,8 @@ int main(int argc, char** argv) {
                 case AV_PICTURE_TYPE_B: ++n_b; break;
                 default: ++n_other; break;
             }
-            // FFmpeg 6.0 只有 AVFrame.key_frame；flags 里的 AV_FRAME_FLAG_KEY
-            // 是 6.1 才加的，这里按本仓库锁定的 6.0 判断。
+            // FFmpeg 4.1/6.0 都有 AVFrame.key_frame；flags 里的 AV_FRAME_FLAG_KEY
+            // 是 6.1 才加的；本仓库锁定 4.1，直接用 key_frame 即可。
             if (frm->key_frame) ++n_keys;
             const long long ts = frm->best_effort_timestamp;
             if (ts != AV_NOPTS_VALUE) {

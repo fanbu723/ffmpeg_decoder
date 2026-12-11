@@ -12,7 +12,7 @@
   - 硬解数不全、交付 fps < --min-fps、或延迟 p95 超阈值即判该级不达标。
 
 用法（容器内）：
-  export PYTHONPATH=/app/libs:/home/nvidia/dongfan/jetson_decoder_probe/py312
+  export PYTHONPATH=/app/libs:/data/dongfan/ffmpeg_decoder/build
   export LD_LIBRARY_PATH=/app/ffmpeg/lib:/app/libs:/usr/local/cuda-12.6/lib64:/usr/lib/aarch64-linux-gnu/nvidia
   python3 probe_capacity_latency.py \
       --urls rtsp://.../0000,rtsp://.../0001,rtsp://.../0002 \
@@ -29,7 +29,7 @@ import threading
 import time
 
 import cv2
-import py_jetson_decoder
+import py_sophon_decoder
 from rapidocr_onnxruntime import RapidOCR
 
 ROI_Y0, ROI_Y1 = 0, 44
@@ -129,7 +129,7 @@ class Stream(threading.Thread):
 
     def _run(self):
         try:
-            self.decoder = py_jetson_decoder.RtspDecoder(
+            self.decoder = py_sophon_decoder.RtspDecoder(
                 self.url, 0, 50, float(self.target_fps), 0, 0,
                 decode_mode=self.decode_mode)
             self.hw = bool(self.decoder.used_hw())
@@ -329,7 +329,7 @@ def main():
     print(f"URL 池={len(urls)} 条, target_fps={args.target_fps}, "
           f"decode_mode={args.decode_mode}, "
           f"延迟阈值 p95<={args.latency_max_ms:.0f}ms, "
-          f"模块={py_jetson_decoder.__file__}", flush=True)
+          f"模块={py_sophon_decoder.__file__}", flush=True)
     print(f"预热={args.warmup}s 测量={args.measure}s 每级")
 
     ocr = RapidOCR(det_limit_side_len=736, det_limit_type="max",

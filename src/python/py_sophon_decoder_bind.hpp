@@ -1,11 +1,11 @@
 // =============================================================
-// py_jetson_decoder_bind.hpp — pybind11 模块 py_jetson_decoder 的 RtspDecoder 声明
+// py_sophon_decoder_bind.hpp — pybind11 模块 py_sophon_decoder 的 RtspDecoder 声明
 //
-// 定义 py_jetson_decoder.RtspDecoder（API 兼容旧 py_videodec.so）的类接口；
-// 实现见 py_jetson_decoder_bind.cpp，解码核心见 decoder.h / decoder.cpp。
+// 定义 py_sophon_decoder.RtspDecoder（API 兼容旧 py_videodec.so）的类接口；
+// 实现见 py_sophon_decoder_bind.cpp，解码核心见 decoder.h / decoder.cpp。
 //
 // 注意：本头依赖 pybind11（py::object / py::gil_scoped_release），
-// 仅由 py_jetson_decoder_bind.cpp 使用，勿被非 pybind 目标 include。
+// 仅由 py_sophon_decoder_bind.cpp 使用，勿被非 pybind 目标 include。
 // =============================================================
 #pragma once
 
@@ -24,7 +24,7 @@
 
 namespace py = pybind11;
 
-// Jetson nvmpi 硬解码器 pybind11 封装：RTSP → BGR uint8 numpy (H, W, 3)。
+// Sophon bm 硬解码器 pybind11 封装：RTSP → BGR uint8 numpy (H, W, 3)。
 // API 与旧 py_videodec.RtspDecoder 兼容。
 class RtspDecoder {
 public:
@@ -50,8 +50,8 @@ public:
     py::object decode_frame();
 
     // ---- 诊断 / 软硬解判断（重连后可能变化）----
-    bool used_hw();                    // 当前是否 nvmpi 硬解（h264_nvmpi/hevc_nvmpi）
-    std::string decoder_name();        // 当前解码器名（如 hevc_nvmpi / hevc）
+    bool used_hw();                    // 当前是否 bm 硬解（h264_bm/hevc_bm）
+    std::string decoder_name();        // 当前解码器名（如 hevc_bm / hevc）
 
 private:
     void worker_loop();   // 后台消费线程：read_frame → convert → 更新最新帧槽
