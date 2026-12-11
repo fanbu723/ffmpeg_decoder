@@ -34,12 +34,18 @@ import sys
 import threading
 import time
 
-# 确保能 import 到 py_videodec（构建产物在项目根目录）
+# 确保能 import 到构建产物（py_<backend>_decoder.so 在 build/ 或项目根目录）
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if BASE not in sys.path:
-    sys.path.insert(0, BASE)
+for _p in (os.path.join(BASE, "build"), BASE):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-import py_videodec  # noqa: E402
+# 多后端：模块名随后端变化（py_ascend_decoder / py_jetson_decoder / py_sophon_decoder）。
+# 可用 PY_VIDEO_MODULE 显式指定，否则按 DECODER_BACKEND（默认 ascend）推导。
+import importlib  # noqa: E402
+_module_name = os.environ.get("PY_VIDEO_MODULE") or (
+    "py_%s_decoder" % os.environ.get("DECODER_BACKEND", "ascend"))
+py_videodec = importlib.import_module(_module_name)
 
 
 def rss_mb():

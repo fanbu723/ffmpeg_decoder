@@ -4,3 +4,34 @@ ascend_decoder
 py_videodec*.so
 captures/
 test_captures/
+
+# --- 多后端构建产物（build.sh 按后端命名）---
+# CLI: <backend>_decoder ; 核心库: lib<backend>_decoder.so ; py: py_<backend>_decoder.so
+*_decoder
+lib*_decoder.so
+py_*_decoder*.so
+
+# --- CMake / 编译临时文件 ---
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+*.o
+*.a
+
+# --- Python 字节码 ---
+__pycache__/
+*.pyc
+
+# --- 日志 / 临时输出 ---
+*.log
+temp/
+
+# --- 编辑器 / 操作系统 ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# --- agent skills（本地安装，不入库）---
+.agents/
