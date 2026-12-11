@@ -48,17 +48,31 @@
 
 ## 构建
 
-在容器 `ffmpeg_decoder` 内（项目挂载在 `/work`，与 `docker-compose.yaml` 一致）：
+镜像由仓库根 `Dockerfile` 构建（编译工具、FFmpeg 依赖、pybind11/numpy 都由 apt
+装好，不需要每次进容器装）：
+
+```bash
+docker compose build                                          # ubuntu:22.04 + Python 3.10
+BASE_IMAGE=ubuntu:24.04 PY_VERSION=3.12 docker compose build  # ubuntu:24.04 + Python 3.12
+APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports docker compose build
+                                                              # 附加：apt 换源
+docker compose up -d          # 启动容器，项目挂载到 /work
+```
+
+Python 版本由基础镜像决定（3.10 用 `ubuntu:22.04`，3.12 用 `ubuntu:24.04`，不装
+PPA、不用 pip 装解释器）；`PY_VERSION` 只做一致性校验，和基础镜像自带的
+`python3` 不一致会直接构建失败。构建出的 `py_jetson_decoder.so` 必须与目标机
+运行它的 Python 小版本一致。
+
+Jetson Multimedia API（`/usr/src/jetson_multimedia_api`）与 nvbuf 运行库仍由
+compose 从宿主机挂载，镜像里不带；FFmpeg 本身由 `ffmpeg/ffmpeg_build.jetson.sh`
+在容器内编译。
+
+在容器内构建（项目挂载在 `/work`）：
 
 ```bash
 docker exec -it ffmpeg_decoder bash
 docker exec ffmpeg_decoder bash -lc 'cd /work && bash build.sh all'
-```
-
-首次构建 py 模块前，在容器内装依赖：
-
-```bash
-apt-get update && apt-get install -y python3-dev python3-numpy pybind11-dev
 ```
 
 构建命令：
@@ -377,6 +391,8 @@ ffmpeg_decoder/
 │       └── bframe_ratio.cpp               # I/P/B 帧占比统计工具
 ├── ffmpeg/
 │   └── ffmpeg_build.jetson.sh             # 自编 FFmpeg+nvmpi（产物在 temp/ffmpeg/build/）
+├── Dockerfile                             # 构建/运行镜像（工具链与依赖已内置）
+├── .dockerignore                          # 镜像构建上下文排除项
 ├── CMakeLists.txt                         # 三个产物：core / CLI / py 模块
 ├── build.sh                               # 构建入口
 ├── docker-compose.yaml                    # 构建/运行容器

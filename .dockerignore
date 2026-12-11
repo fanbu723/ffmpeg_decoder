@@ -1,0 +1,7 @@
+.git
+build
+temp
+captures
+test_captures
+__pycache__
+*.pyc

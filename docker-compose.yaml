@@ -1,6 +1,13 @@
 services:
   ffmpeg_decoder:
-    image: ubuntu:22.04
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-ubuntu:22.04}
+        PY_VERSION: ${PY_VERSION:-3.10}
+        APT_MIRROR: ${APT_MIRROR:-}
+    image: ffmpeg_decoder:jp6
     pull_policy: never
     container_name: ffmpeg_decoder
     restart: unless-stopped
