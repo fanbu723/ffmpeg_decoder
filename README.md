@@ -231,32 +231,32 @@ nvmpi/NVDEC 在**单次硬解会话内**会缓慢累积 NvBuffer / dma-buf 与 `
 ```bash
 # 单路 RTSP 码流指纹诊断（新客户流第一件事）：codec/profile/pix_fmt/分辨率/fps/
 # 关键帧间隔(GOP秒+GOP帧)/B帧占比/真实帧率/是否硬解/单路延迟/建议配置
-python3 test/probe_stream_profile.py "rtsp://user:pass@host:port/path"
-python3 test/probe_stream_profile.py "URL" --json          # 机器可读
-python3 test/probe_stream_profile.py "URL" --no-ocr        # 不测水印延迟
+python3 test/python/probe_stream_profile.py "rtsp://user:pass@host:port/path"
+python3 test/python/probe_stream_profile.py "URL" --json          # 机器可读
+python3 test/python/probe_stream_profile.py "URL" --no-ocr        # 不测水印延迟
 
 # 60 路并发 + 断流注入
-python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
+python3 test/python/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
     --streams 60 --target-fps 2 --runtime 150 --inject-every 20 --decoder auto
 
 # “N 路 + 固定 2fps” 容量阶梯（解码量按关键帧稀疏，输出每级硬解数与实际交付帧率）
-python3 test/probe_fps_capacity.py \
+python3 test/python/probe_fps_capacity.py \
     --url rtsp://192.168.6.20:8556/nfr265/0002 \
     --levels 16,24,32 --target-fps 2 --decode-mode 2 --warmup 12 --measure 12 --stop-on-fail
 
 # 容量+延迟阶梯（推荐：低频取帧用稀疏模式，同时看 fps 与端到端延迟）
-python3 test/probe_capacity_latency.py \
+python3 test/python/probe_capacity_latency.py \
     --urls rtsp://.../0000,rtsp://.../0001,rtsp://.../0002 \
     --levels 16,24,32 --target-fps 2 --decode-mode 2 --latency-max-ms 3000
 
 # 现场复现 / 出帧验证
-python3 test/repro_py_videodec_jetson.py --url rtsp://ip:554/openUrl/xxxx
+python3 test/python/repro_py_videodec_jetson.py --url rtsp://ip:554/openUrl/xxxx
 
 # 并发硬解上限探针
-python3 test/probe_hw_concurrency.py --url rtsp://ip:554/openUrl/xxxx --streams 8
+python3 test/python/probe_hw_concurrency.py --url rtsp://ip:554/openUrl/xxxx --streams 8
 
 # 统计流的 I/P/B 帧占比（根治 “为什么有 B 帧/是否有 B 帧” 的疑问）
-# 编译：见 test/bframe_ratio.cpp 头部注释
+# 编译：见 test/cpp/bframe_ratio.cpp 头部注释
 /tmp/bframe_ratio rtsp://ip:554/Streaming/Channels/1401 15 tcp
 
 # 只解复用（不解码）：测包到达速率 / 码率，区分“源端帧率不足”与“本机解码跟不上”
@@ -272,7 +272,7 @@ python3 test/probe_hw_concurrency.py --url rtsp://ip:554/openUrl/xxxx --streams 
 环境：Orin NX 16G（8 核，1×NVDEC），容器 `ffmpeg_decoder`，源流
 `rtsp://192.168.6.20:8556/nfr265/0002`（**HEVC 1920×1080@25fps**），
 `target_fps=2`，逐级常驻加压（
-`test/probe_fps_capacity.py --levels 4,...,40 --stop-on-fail`）：
+`test/python/probe_fps_capacity.py --levels 4,...,40 --stop-on-fail`）：
 
 | 并发 | 硬解 | 实际交付 | 开流后可用内存 | 备注 |
 |------|------|----------|----------------|------|
@@ -297,8 +297,8 @@ python3 test/probe_hw_concurrency.py --url rtsp://ip:554/openUrl/xxxx --streams 
 
 `target_fps=2` 
 **不降低解码负载**（仍然是全量硬解），所以并发上限由“实时解码吞吐”决定，而不是内存。
-用两路探针（`test/probe_latency_watermark.py` 读右上角毫秒水印，
-`test/probe_capacity_latency.py` 做容量+延迟阶梯）在 JP6 Orin NX 8G 上实测：
+用两路探针（`test/python/probe_latency_watermark.py` 读右上角毫秒水印，
+`test/python/probe_capacity_latency.py` 做容量+延迟阶梯）在 JP6 Orin NX 8G 上实测：
 
 | 并发 | 硬解 | 延迟 p50 | 延迟 p95 | 备注 |
 |---|---|---|---|---|
@@ -360,18 +360,26 @@ captures/20260901_143523_012_0000.jpg
 ## 项目结构
 
 ```text
-ascend_decoder/
+ffmpeg_decoder/
 ├── include/
-│   ├── decoder.h                  # 共享解码核心声明
-│   └── py_jetson_decoder_bind.hpp # pybind11 模块声明
+│   └── decoder.h                          # 共享库公共 API
 ├── src/
-│   ├── decoder.cpp                # 共享解码核心（nvmpi 硬解/转换/重连）
-│   ├── jetson_decoder.cpp         # CLI（JPEG 取帧）
-│   └── py_jetson_decoder_bind.cpp # pybind11 模块
-├── test/                          # 压测 / 复现 / 硬解探针
-├── ffmpeg/                        # 自编 FFmpeg+nvmpi 脚本（产物在 temp/ffmpeg/build/）
-├── CMakeLists.txt
-├── build.sh
+│   ├── core/
+│   │   └── decoder.cpp                    # 共享解码核心 -> libjetson_decoder.so
+│   ├── cli/
+│   │   └── jetson_decoder.cpp             # 命令行取帧 -> jetson_decoder
+│   └── python/
+│       ├── py_jetson_decoder_bind.cpp     # pybind11 模块 -> py_jetson_decoder.so
+│       └── py_jetson_decoder_bind.hpp     # 模块内部声明（仅 python/ 使用）
+├── test/
+│   ├── python/                            # 压测 / 复现 / 硬解探针
+│   └── cpp/
+│       └── bframe_ratio.cpp               # I/P/B 帧占比统计工具
+├── ffmpeg/
+│   └── ffmpeg_build.jetson.sh             # 自编 FFmpeg+nvmpi（产物在 temp/ffmpeg/build/）
+├── CMakeLists.txt                         # 三个产物：core / CLI / py 模块
+├── build.sh                               # 构建入口
+├── docker-compose.yaml                    # 构建/运行容器
 └── README.md
 ```
 

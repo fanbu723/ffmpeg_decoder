@@ -20,20 +20,20 @@
 用法
 ----
 # 停掉线上程序后，串行测 url.txt 前 10 个摄像头：
-python3 test/repro_py_videodec_ascend.py --count 10 --device-id 0
+python3 test/python/repro_py_videodec_jetson.py --count 10 --device-id 0
 
 # 指定要测的摄像头 indexCode：
-python3 test/repro_py_videodec_ascend.py --indexes 000384,000385 --device-id 0
+python3 test/python/repro_py_videodec_jetson.py --indexes 000384,000385 --device-id 0
 
 # 单路持续解码 5 分钟（默认时长），并每隔 2 秒保存一帧 JPEG 核对真实出图：
-python3 test/repro_py_videodec_ascend.py --count 1 --duration 300 --save-dir /tmp/shots
+python3 test/python/repro_py_videodec_jetson.py --count 1 --duration 300 --save-dir /tmp/shots
 
 # 只存图、缩短时长快速验证：
-python3 test/repro_py_videodec_ascend.py --count 1 --duration 30 \
+python3 test/python/repro_py_videodec_jetson.py --count 1 --duration 30 \
     --save-dir /tmp/shots --save-interval 5
 
 # 直接指定一个 RTSP URL（跳过 indexCode 现申请）：
-python3 test/repro_py_videodec_ascend.py \
+python3 test/python/repro_py_videodec_jetson.py \
     --url rtsp://10.201.1.53:554/openUrl/xxxx --duration 60 --save-dir /tmp/shots
 
 注意
@@ -55,7 +55,8 @@ try:
 except ImportError:  # 不保存图片时无需 cv2
     cv2 = None
 
-BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 

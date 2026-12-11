@@ -8,15 +8,15 @@
 用法
 ----
 # 本地（同一路 RTSP，多路并发）：配合 mediamtx + rtsp_pusher 本地源
-python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
+python3 test/python/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
     --streams 60 --target-fps 2 --runtime 120 --inject-every 15 --decoder sw
 
 # 盒子（每行一个真实 openUrl / 摄像头 RTSP）
-python3 test/stress_decode.py --urls-file url.txt --streams 60 \
+python3 test/python/stress_decode.py --urls-file url.txt --streams 60 \
     --runtime 600 --inject-every 30 --decoder auto
 
 # 盒子真实场景 + 高并发名额占满
-PY_VIDEODEC_DECODER=auto python3 test/stress_decode.py --urls-file url.txt \
+PY_VIDEODEC_DECODER=auto python3 test/python/stress_decode.py --urls-file url.txt \
     --streams 48 --target-fps 2 --runtime 300 --inject-every 20 --device-id 0
 
 断流注入说明
@@ -35,7 +35,8 @@ import threading
 import time
 
 # 确保能 import 到 py_jetson_decoder（构建产物在 build/ 或项目根目录）
-BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 

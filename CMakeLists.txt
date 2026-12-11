@@ -77,7 +77,7 @@ set(MY_RPATH "\$ORIGIN;${FFMPEG_LIB_DIR}")
 
 # ---- 共享解码核心：libjetson_decoder.so ----
 # 编译 decoder.cpp 为共享库，CLI 与 py_jetson_decoder 模块共用，也可被外部 C++ 程序直接链接。
-add_library(jetson_core SHARED src/decoder.cpp)
+add_library(jetson_core SHARED src/core/decoder.cpp)
 target_include_directories(jetson_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(jetson_core PUBLIC
     ${FFMPEG_LIBS}
@@ -90,7 +90,7 @@ set_target_properties(jetson_core PROPERTIES
 )
 
 # ---- CLI：jetson_decoder（链接共享解码核心）----
-add_executable(jetson_decoder src/jetson_decoder.cpp)
+add_executable(jetson_decoder src/cli/jetson_decoder.cpp)
 target_link_libraries(jetson_decoder PRIVATE jetson_core)
 set_target_properties(jetson_decoder PROPERTIES
     BUILD_RPATH "${MY_RPATH}"
@@ -103,7 +103,7 @@ if(BUILD_PY_MODULE)
     find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
     # pybind11_DIR 由构建脚本提供：python3 -m pybind11 --cmakedir
     find_package(pybind11 CONFIG REQUIRED)
-    pybind11_add_module(py_jetson_decoder src/py_jetson_decoder_bind.cpp)
+    pybind11_add_module(py_jetson_decoder src/python/py_jetson_decoder_bind.cpp)
     target_link_libraries(py_jetson_decoder PRIVATE jetson_core)
     # 去掉 pybind11 默认的 Python ABI 后缀（.cpython-38-aarch64-linux-gnu.so），
     # 固定输出为 py_jetson_decoder.so，便于按固定文件名部署。

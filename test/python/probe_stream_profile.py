@@ -43,7 +43,7 @@ def find_ffprobe(explicit):
     if root:
         cands.append(os.path.join(root, "bin", "ffprobe"))
     here = os.path.dirname(os.path.abspath(__file__))
-    repo = os.path.dirname(here)
+    repo = os.path.dirname(os.path.dirname(here))
     cands += [
         os.path.join(repo, "temp/ffmpeg/build/ffmpeg-nvmpi/bin/ffprobe"),
         "/work/temp/ffmpeg/build/ffmpeg-nvmpi/bin/ffprobe",

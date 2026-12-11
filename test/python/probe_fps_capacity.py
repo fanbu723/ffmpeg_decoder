@@ -9,7 +9,7 @@
 用途:回答「某路流在 f fps 取帧下最多支持多少路」,而不是只看能否创建解码器。
 
 用法(容器内):
-  PYTHONPATH=/work/build python3 test/probe_fps_capacity.py \
+  PYTHONPATH=/work/build python3 test/python/probe_fps_capacity.py \
       --url rtsp://192.168.6.20:8556/nfr265/0002 \
       --levels 4,8,12,16,20,24 --target-fps 2 --warmup 15 --measure 10
 
@@ -25,7 +25,8 @@ import sys
 import threading
 import time
 
-BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 

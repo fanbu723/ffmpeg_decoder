@@ -19,7 +19,7 @@ decode_frame() 返回后台线程解码的最新帧，其等待时间反映“�
 
 用法
 ----
-python3 test/reconnect_latency.py \
+python3 test/python/reconnect_latency.py \
   --urls rtsp://192.168.6.20:8556/nfr265/0000,rtsp://192.168.6.20:8556/nfr265/0001,rtsp://192.168.6.20:8556/nfr265/0002 \
   --streams 15 --runtime 300 --reconnect-every 30 --reconnect-batch 5 --decoder hw
 """
@@ -32,7 +32,8 @@ import sys
 import threading
 import time
 
-BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 for p in (os.path.join(BASE, "build"), BASE):
     if p not in sys.path:
         sys.path.insert(0, p)

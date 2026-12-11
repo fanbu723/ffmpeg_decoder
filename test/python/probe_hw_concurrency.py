@@ -6,27 +6,27 @@
 
 用法（盒子上，在业务目录运行以 import modules/现申请 indexCode）：
   # 方式 A：同一个 URL 并发开 N 路（最快，每路占 1 个 vdec channel）
-  python3 test/probe_hw_concurrency.py --url "rtsp://10.201.1.53:554/openUrl/xxxx" \
+  python3 test/python/probe_hw_concurrency.py --url "rtsp://10.201.1.53:554/openUrl/xxxx" \
       --streams 8 --device-id 0
 
   # 方式 B：现申请不同摄像头 indexCode（更接近真实，需业务 modules）
-  python3 test/probe_hw_concurrency.py --indexes 0001,0002,... --streams 16 --device-id 1
+  python3 test/python/probe_hw_concurrency.py --indexes 0001,0002,... --streams 16 --device-id 1
 
   # 方式 C（最贴近生产 24h 常驻）：阶梯保持测试 -- 开一条保一条（不释放）逐路加到上限。
   # 同一 device 各路自动分配递增 channel_id（0,1,2,...），避开插件默认共用 channel 0 冲突。
-  python3 test/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
+  python3 test/python/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
       --ladder --batch 1 --rounds 24 --batch-gap 3
 
   # 方式 D（目测实际延迟）：拉 1 路连续解码并定时存帧，图内左上角叠加本机接收时刻，
   # 与画面里可见的时钟/相机OSD 对比即端到端延迟（Ctrl-C 结束）
-  python3 test/probe_hw_concurrency.py --url "rtsp://..." --watch \
+  python3 test/python/probe_hw_concurrency.py --url "rtsp://..." --watch \
       --device-id 0 --save-dir /tmp/lat --save-interval 1
   #   --watch 也可用 --index-file/--indexes 取一路（--watch-idx 选第几路，默认第 0 路）
-  python3 test/probe_hw_concurrency.py --index-file url.txt --watch \
+  python3 test/python/probe_hw_concurrency.py --index-file url.txt --watch \
       --watch-idx 0 --device-id 0 --save-dir /tmp/lat --duration 30
   # 方式 E（全部路同时看延迟）：打开 index-file/indexes 的全部路，每路按 device 分配递增
   # channel_id 并保持，各自每 --save-interval 存一帧到 --save-dir，共 --duration 秒
-  python3 test/probe_hw_concurrency.py --index-file url.txt --watch-all \
+  python3 test/python/probe_hw_concurrency.py --index-file url.txt --watch-all \
       --devices 0,1 --save-dir /tmp/lat --save-interval 1 --duration 30
 
 说明：
@@ -55,7 +55,10 @@ try:
     import py_jetson_decoder as pyv
 except ImportError:
     # 与 repro 脚本一致：从上层目录补路径（盒子通常已配 PYTHONPATH）
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    sys.path.insert(
+        0,
+        os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     import py_jetson_decoder as pyv
 
 

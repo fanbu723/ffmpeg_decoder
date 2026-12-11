@@ -7,7 +7,7 @@
 //
 // 编译（FF 指向含 include/ 与 new-libs/ 的 FFmpeg 安装目录）：
 //   FF=/home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64
-//   g++ -O2 -std=c++14 test/bframe_ratio.cpp -I$FF/include
+//   g++ -O2 -std=c++14 test/cpp/bframe_ratio.cpp -I$FF/include
 //       -L$FF/new-libs -lavformat -lavcodec -lavutil
 //       -Wl,-rpath,$FF/new-libs -o /tmp/bframe_ratio
 //
