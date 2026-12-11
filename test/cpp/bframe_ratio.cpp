@@ -5,11 +5,11 @@
 // 不去解析码流 NAL/Slice Header，避免 H.264/H.265 各自的头字段差异，
 // 也不依赖 nvmpi 硬解（硬解不保证回填 pict_type）。
 //
-// 编译（FF 指向含 include/ 与 new-libs/ 的 FFmpeg 安装目录）：
-//   FF=/home/nvidia/dongfan/nfr-alg-rt/3rdlibs/arm/ffmpeg_nvmpi_aarch64
+// 编译（FF 指向含 include/ 与 lib/（自编）或 new-libs/（预编译包）的目录）：
+//   FF=temp/ffmpeg/build/ffmpeg-nvmpi
 //   g++ -O2 -std=c++14 test/cpp/bframe_ratio.cpp -I$FF/include
-//       -L$FF/new-libs -lavformat -lavcodec -lavutil
-//       -Wl,-rpath,$FF/new-libs -o /tmp/bframe_ratio
+//       -L$FF/lib -lavformat -lavcodec -lavutil
+//       -Wl,-rpath,$FF/lib -o /tmp/bframe_ratio
 //
 // 运行：
 //   /tmp/bframe_ratio rtsp://user:pass@host:554/path [秒数=10] [tcp|udp] [--no-decode]
@@ -138,7 +138,9 @@ int main(int argc, char** argv) {
                 case AV_PICTURE_TYPE_B: ++n_b; break;
                 default: ++n_other; break;
             }
-            if (frm->flags & AV_FRAME_FLAG_KEY) ++n_keys;
+            // FFmpeg 6.0 只有 AVFrame.key_frame；flags 里的 AV_FRAME_FLAG_KEY
+            // 是 6.1 才加的，这里按本仓库锁定的 6.0 判断。
+            if (frm->key_frame) ++n_keys;
             const long long ts = frm->best_effort_timestamp;
             if (ts != AV_NOPTS_VALUE) {
                 if (first_ts == AV_NOPTS_VALUE) first_ts = ts;
