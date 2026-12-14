@@ -1,0 +1,4 @@
+# pybind11 模块的编译参数（含 python3.8 / pybind11 include）与 C++ 核心不同，
+# 使用 py 构建树的编译数据库；相对路径以本文件所在目录为基准。
+CompileFlags:
+  CompilationDatabase: ../../build/py

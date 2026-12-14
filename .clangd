@@ -1,0 +1,5 @@
+# clangd 配置：编译数据库由 CMake 生成（build.sh 已带 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON）。
+# 源码树的 .cpp 不在 build/cpp 的祖先目录下，必须显式指路；
+# 相对路径以本文件所在目录为基准。
+CompileFlags:
+  CompilationDatabase: build/cpp
