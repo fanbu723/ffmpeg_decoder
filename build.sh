@@ -48,7 +48,11 @@ build_cli() {
 build_py() {
     echo "==> 构建 Python 模块: py_ascend_decoder.so + libascend_decoder.so"
     PYBIND11_DIR="$(python3 -m pybind11 --cmakedir)"
-    export PKG_CONFIG_PATH="/app/ffmpeg-ascend/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+    # 默认用容器内 /app/ffmpeg-ascend；可用 ASCEND_FFMPEG_PREFIX 指向
+    # ffmpeg/ffmpeg_build.ascend.sh 编出的 temp/ffmpeg/build/ffmpeg-ascend。
+    ASCEND_FFMPEG_PREFIX="${ASCEND_FFMPEG_PREFIX:-/app/ffmpeg-ascend}"
+    echo "==> 使用 FFmpeg: ${ASCEND_FFMPEG_PREFIX}"
+    export PKG_CONFIG_PATH="${ASCEND_FFMPEG_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
 
     rm -rf build/py
     cmake -B build/py -S . \
