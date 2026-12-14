@@ -44,7 +44,11 @@ static void print_help(const char* prog) {
         "  -q <1-31>       JPEG 质量，越小越清晰（默认 2）\n"
         "  -t <tcp|udp>    RTSP 传输协议（默认 tcp）\n"
         "  --hw            强制使用昇腾硬件解码器（找不到则报错退出）\n"
+        "  --sw            强制软件解码\n"
         "  --device-id <id> 昇腾解码设备号（默认 0，多卡时指定用哪块 NPU）\n"
+        "  --decode-mode <0|1|2> 解码帧型：0=全解 1=仅I/P(软解) 2=稀疏(关键帧+tail)\n"
+        "  --sparse-tail <n> decode-mode=2 时每关键帧后额外解 n 个 P 帧（-1=按 target 自动）\n"
+        "  --keyframe-only  只解关键帧（等价 decode-mode=2 --sparse-tail 0）\n"
         "  -v              详细日志\n"
         "  -h, --help      显示帮助\n",
         prog);
@@ -168,7 +172,10 @@ int main(int argc, char* argv[]) {
     std::string input, outdir = "captures", transport = "tcp";
     int interval_s = 1, max_saves = 0, quality = 2, reconnect_n = 3;
     int device_id = 0;                     // 昇腾解码设备号（默认 0）
-    bool force_hw = false, verbose = false;
+    int decode_mode = -1;                  // 解码帧型：0/1/2；-1=默认
+    int sparse_tail = -1;                  // 稀疏解码每关键帧后额外解 P 帧数
+    bool force_hw = false, force_sw = false, keyframe_only = false;
+    bool verbose = false;
 
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -183,7 +190,11 @@ int main(int argc, char* argv[]) {
         else if (a == "-q") quality = atoi(next("-q").c_str());
         else if (a == "-t") transport = next("-t");
         else if (a == "--hw") force_hw = true;
+        else if (a == "--sw") force_sw = true;
         else if (a == "--device-id") device_id = atoi(next("--device-id").c_str());
+        else if (a == "--decode-mode") decode_mode = atoi(next("--decode-mode").c_str());
+        else if (a == "--sparse-tail") sparse_tail = atoi(next("--sparse-tail").c_str());
+        else if (a == "--keyframe-only") keyframe_only = true;
         else if (a == "-v") verbose = true;
         else if (a == "-h" || a == "--help") { print_help(argv[0]); return 0; }
         else { fprintf(stderr, "未知参数: %s\n", a.c_str()); print_help(argv[0]); return 1; }
@@ -197,8 +208,14 @@ int main(int argc, char* argv[]) {
     // ---------- 解码器：共享核心 VideoDecoder ----------
     VideoDecoder decoder;
     decoder.set_transport(transport);
-    decoder.set_decoder_choice(force_hw ? DecoderChoice::Hw : DecoderChoice::Auto);
+    decoder.set_decoder_choice(force_hw   ? DecoderChoice::Hw
+                               : force_sw ? DecoderChoice::Sw
+                                          : DecoderChoice::Auto);
     decoder.set_device_id(device_id);
+    decoder.set_decode_mode(decode_mode);
+    // decode-mode=2 / --keyframe-only：开启解复用层稀疏解码（硬解忽略 skip_frame）。
+    if (keyframe_only || decode_mode == 2)
+        decoder.set_keyframe_only(true, keyframe_only ? 0 : sparse_tail);
     decoder.set_verbose(verbose);
     decoder.set_max_reconnect(reconnect_n);
     decoder.set_backoff_us(0);   // CLI 原行为：断流立即重连，无退避

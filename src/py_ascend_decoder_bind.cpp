@@ -38,7 +38,8 @@ RtspDecoder::RtspDecoder(const std::string& url,
                          int output_width,
                          int output_height,
                          int channel_id,
-                         int decode_mode) {
+                         int decode_mode,
+                         int sparse_tail) {
     url_ = url;
     decoder_type_ = decoder_type;
     timeout_reconnect_ = std::max(0, timeout_reconnect);
@@ -47,6 +48,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
     device_id_ = device_id;
     channel_id_ = channel_id;
     decode_mode_ = decode_mode;
+    sparse_tail_ = sparse_tail;
     output_width_ = std::max(0, output_width);
     output_height_ = std::max(0, output_height);
     // 后台转换限速：默认随 target_fps（生产 decoderFps≈1，只需低频帧，避免 46 路
@@ -76,6 +78,12 @@ RtspDecoder::RtspDecoder(const std::string& url,
     decoder_->set_device_id(device_id_);
     decoder_->set_channel_id(channel_id_);   // <0 时不设（插件默认）；多路需给每路不同值
     decoder_->set_decode_mode(decode_mode_); // 0=全解 1=仅I/P 2=仅关键帧；<0=环境/默认
+    // decode_mode=2 时开启解复用层稀疏解码。昇腾插件忽略 skip_frame，纯靠
+    // skip_frame 对硬解无效；稀疏解码真正降低 VDEC 负载。sparse_tail<0=自动。
+    if (decode_mode_ == 2) {
+        decoder_->set_target_fps(target_fps_);
+        decoder_->set_keyframe_only(true, sparse_tail_);
+    }
     decoder_->set_verbose(verbose_);
     decoder_->set_log_prefix("[py_ascend_decoder] ");
     decoder_->set_max_reconnect(max_reconnect_);
@@ -157,7 +165,8 @@ void RtspDecoder::worker_loop() {
         const int r = decoder_->read_frame();   // 全速消费，socket 不积压
         if (r != 1) continue;                   // 断流：下轮重连
         const AVFrame* f = decoder_->frame();
-        bool should = (!only_key_frame_ || f->key_frame);
+        // 昇腾插件不设置 AVFrame.key_frame，改用解码核心维护的“关键包后的第一帧”标志。
+        bool should = (!only_key_frame_ || decoder_->last_packet_key());
         // 限速：只按需转码/送槽，避免多路全速 1080p 转 BGR 打满 CPU 使
         // “最新帧”落后实时越来越远（延迟爬升）。decode_frame 取到的始终是
         // 最近一次转好的帧，落后有界（≤1/worker_max_fps_）。
@@ -262,11 +271,12 @@ PYBIND11_MODULE(py_ascend_decoder, m) {
                          int output_width,
                          int output_height,
                          int channel_id,
-                         int decode_mode) {
+                         int decode_mode,
+                         int sparse_tail) {
                  return std::unique_ptr<RtspDecoder>(new RtspDecoder(
                      url, decoder_type, timeout_reconnect, target_fps,
                      only_key_frame, device_id, output_width, output_height,
-                     channel_id, decode_mode));
+                     channel_id, decode_mode, sparse_tail));
              }),
              py::arg("url"),
              py::arg("decoder_type") = 0,
@@ -277,7 +287,8 @@ PYBIND11_MODULE(py_ascend_decoder, m) {
              py::arg("output_width") = 0,
              py::arg("output_height") = 0,
              py::arg("channel_id") = -1,
-             py::arg("decode_mode") = -1)
+             py::arg("decode_mode") = -1,
+             py::arg("sparse_tail") = -1)
         .def("decode_frame", &RtspDecoder::decode_frame,
              "解码下一帧，返回 BGR uint8 numpy (H,W,3)；空帧返回 None")
         .def("release", &RtspDecoder::release, "释放解码资源")

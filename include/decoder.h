@@ -43,6 +43,12 @@ public:
     void set_device_id(int id);                 // 昇腾 device_id，默认 0
     void set_channel_id(int id);                // vdec channel_id（<0=不设置交插件默认；多路需各给不同值）
     void set_decode_mode(int mode);             // 解码帧型：0=全解 1=仅I/P(丢B) 2=仅关键帧I；<0=用环境/默认
+    // 解复用层稀疏解码：只放行关键帧及其后 tail 个 P 帧，其余包直接丢弃。
+    // 用于硬解忽略 skip_frame 的场景（如昇腾插件），真正降低 VDEC 负载。
+    // tail<0 = 自动（按 target_fps×GOP 计算每 GOP 保留帧数）。
+    void set_keyframe_only(bool on, int tail = 0);
+    void set_target_fps(double fps);            // 稀疏 tail 自动估算用
+    bool keyframe_only() const { return keyframe_only_; }
     void set_verbose(bool v);                   // 打印解码器信息到 stderr
     void set_log_prefix(const char* p);         // stderr 日志前缀（默认空）
     void set_max_reconnect(int n);              // 单次断流最大重连次数，默认 3
@@ -59,6 +65,9 @@ public:
     // 返回 -1 表示致命错误。
     int read_frame();
     AVFrame* frame() { return frame_; }
+    // 上一次 read_frame() 返回的帧是否来自关键包。昇腾插件不设置
+    // AVFrame.key_frame/pict_type，只能用“关键包后的第一帧”近似判定。
+    bool last_packet_key() const { return last_pkt_key_; }
 
     // 尝试一次断流重连（带退避）。成功返回 true 并复位重连预算。
     // 预算耗尽返回 false（用 reconnect_left() 判断是否还有剩余次数）。
@@ -96,6 +105,13 @@ private:
     int channel_id_ = -1;          // <0 表示不设置（插件默认）
     int decode_mode_ = -1;         // <0 表示用环境 PY_VIDEODEC_DECODE_MODE / 默认全解
     bool verbose_ = false;
+
+    // 解复用层稀疏解码（见 set_keyframe_only）
+    bool keyframe_only_ = false;
+    int sparse_tail_ = 0;          // 每关键帧后额外解 P 帧数（<0=自动）
+    int tail_left_ = 0;            // 当前关键帧后剩余可解 P 帧数
+    int64_t prev_key_pts_ = AV_NOPTS_VALUE;   // 上一个关键包 PTS（测 GOP）
+    double target_fps_ = 0.0;      // 目标取帧帧率（自动 tail 用）
     std::string prefix_;           // stderr 日志前缀
     int max_reconnect_ = 3;
     int reconnect_left_ = 3;
@@ -109,6 +125,16 @@ private:
     AVPacket* pkt_ = nullptr;
     AVFrame* frame_ = nullptr;
     bool is_rtsp_ = false;
+
+    // 异步解码（昇腾 VDEC 有自己的输出队列）状态：
+    //   draining_       解复用已 EOF，已向解码器送 flush(NULL)，正在排空尾帧
+    //   pending_key_frame_  已送出关键包、尚未取到对应帧
+    //   last_pkt_key_   上一次返回帧是否源自关键包（供 only_key_frame）
+    bool draining_ = false;
+    bool flush_pending_ = false;  // flush(NULL) 因 EAGAIN 未送出，待 receive 腾空后重试
+    bool pkt_pending_ = false;    // pkt_ 中有一个未成功送出的包（送包 EAGAIN 时保留重试）
+    int pending_key_frame_ = 0;
+    bool last_pkt_key_ = false;
 
     // 转换资源
     struct SwsContext* sws_ = nullptr;

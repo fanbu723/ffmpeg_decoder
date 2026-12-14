@@ -7,6 +7,7 @@
 #include "decoder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +46,15 @@ void VideoDecoder::set_device_id(int id) { device_id_ = id; }
 void VideoDecoder::set_channel_id(int id) { channel_id_ = id; }
 void VideoDecoder::set_decode_mode(int mode) {
     decode_mode_ = (mode < 0) ? -1 : (mode > 2 ? 2 : mode);
+}
+void VideoDecoder::set_keyframe_only(bool on, int tail) {
+    keyframe_only_ = on;
+    sparse_tail_ = (tail < 0) ? -1 : tail;
+    tail_left_ = 0;
+    prev_key_pts_ = AV_NOPTS_VALUE;
+}
+void VideoDecoder::set_target_fps(double fps) {
+    target_fps_ = (fps > 0.0) ? fps : 0.0;
 }
 void VideoDecoder::set_verbose(bool v) { verbose_ = v; }
 void VideoDecoder::set_log_prefix(const char* p) { prefix_ = p ? p : ""; }
@@ -95,6 +105,14 @@ void VideoDecoder::close_stream() {
     video_idx_ = -1;
     used_hw_ = false;
     decoder_name_ = "none";
+    draining_ = false;
+    flush_pending_ = false;
+    pkt_pending_ = false;
+    pending_key_frame_ = 0;
+    last_pkt_key_ = false;
+    // 稀疏解码运行态复位（配置 keyframe_only_/sparse_tail_/target_fps_ 保留）。
+    tail_left_ = 0;
+    prev_key_pts_ = AV_NOPTS_VALUE;
 }
 
 void VideoDecoder::free_sws() {
@@ -235,7 +253,10 @@ int VideoDecoder::open_stream() {
                 av_err(ret).c_str());
         return -1;
     }
-    i->flags |= AVFMT_FLAG_NOBUFFER;   // 低延迟：减少解复用器内部缓冲
+    // 低延迟：减少解复用器内部缓冲。仅对实时流有意义；本地 mp4/mov 若也设该标志，
+    // 解复用器会跳过“按 DTS 排序”的包缓冲，带 B 帧的码流会以 PTS 顺序送出，
+    // 硬解因参考帧顺序错乱大量丢帧（实测 50 帧只出 20 帧）。故仅 RTSP 设置。
+    if (is_rtsp_) i->flags |= AVFMT_FLAG_NOBUFFER;
     for (unsigned k = 0; k < i->nb_streams; k++) {
         if (i->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
             vidx = (int)k;
@@ -293,24 +314,138 @@ int VideoDecoder::open_stream() {
 
 int VideoDecoder::read_frame() {
     if (!ifmt_ || !dec_ctx_) return 0;   // 未打开 / 已断开
-    while (true) {
-        int ret = av_read_frame(ifmt_, pkt_);
-        if (ret < 0) {
-            av_packet_unref(pkt_);
-            // 读失败 = 流断开 / EOF：释放解码资源，调用方走 reconnect 或退出
+
+    for (;;) {
+        // 1) 先尝试取一帧。昇腾解码器是异步的：包送进去后帧要稍后才从内部
+        //    队列产出。send_packet 内部已消费的包所产出的帧会缓存在 FFmpeg
+        //    的 buffer_frame 里，这里取走即可，避免尾帧堆在解码器里丢失。
+        int r = avcodec_receive_frame(dec_ctx_, frame_);
+        if (r == 0) {
+            // 插件不填 key_frame，用“关键包之后取到的第一帧”近似标记。
+            last_pkt_key_ = (pending_key_frame_ > 0);
+            if (pending_key_frame_ > 0) pending_key_frame_ = 0;
+            return 1;
+        }
+        if (r == AVERROR_EOF) {            // flush 完成，尾帧已排空
             close_stream();
             return 0;
         }
-        if (pkt_->stream_index != video_idx_) {
+        if (r != AVERROR(EAGAIN)) {
+            // 坏包/解码出错：不直接断流，记录后继续取下一帧（与送包解耦）。
+            if (verbose_)
+                fprintf(stderr, "%s解码错误: %s\n", prefix_.c_str(),
+                        av_err(r).c_str());
+        }
+
+        if (draining_) {
+            if (!flush_pending_) {         // 已经 flush 且再取不到帧
+                close_stream();
+                return 0;
+            }
+            // flush(NULL) 上轮因 EAGAIN 未送出，此时输入已腾空，重试。
+            int fr = avcodec_send_packet(dec_ctx_, nullptr);
+            if (fr == AVERROR(EAGAIN)) continue;   // 下轮再 receive 后重试
+            if (fr < 0 && fr != AVERROR_EOF) {
+                if (verbose_)
+                    fprintf(stderr, "%sflush 失败: %s\n", prefix_.c_str(),
+                            av_err(fr).c_str());
+            }
+            flush_pending_ = false;
+            continue;
+        }
+
+        // 2) 供货：优先重发上轮因 EAGAIN 未送出的包，否则读下一个视频包。
+        if (!pkt_pending_) {
+            int ret = av_read_frame(ifmt_, pkt_);
+            if (ret == AVERROR_EOF) {
+                // 本地文件尾（RTSP 服务端正常收流也可能到此）：不能直接关流，
+                // 否则异步 VDEC 管线里尚未产出的帧会全部丢弃。先 flush 解码器
+                // （送 NULL 包），再逐帧排空，直到 receive 返回 AVERROR_EOF。
+                if (verbose_)
+                    fprintf(stderr, "%s解复用 EOF，flush 解码器排空尾帧\n",
+                            prefix_.c_str());
+                draining_ = true;
+                pending_key_frame_ = 0;
+                av_usleep(100000);   // 100ms，等 VDEC 把已送出的包解完
+                int fr = avcodec_send_packet(dec_ctx_, nullptr);
+                // EAGAIN：bsf 里还有包未消费，下轮先 receive 腾空再重发 flush。
+                flush_pending_ = (fr == AVERROR(EAGAIN));
+                continue;
+            }
+            if (ret < 0) {
+                // 读失败 = 断流：释放解码资源，调用方走 reconnect 或退出
+                if (verbose_)
+                    fprintf(stderr, "%s读包失败（断流）: %s\n", prefix_.c_str(),
+                            av_err(ret).c_str());
+                av_packet_unref(pkt_);
+                close_stream();
+                return 0;
+            }
+            if (pkt_->stream_index != video_idx_) {
+                av_packet_unref(pkt_);
+                continue;
+            }
+
+            // 解复用层稀疏解码：昇腾插件不实现 skip_frame，VDEC 会全量解码。
+            // 低帧率取帧场景下只放行关键帧及其后 tail 个 P 帧，其余包直接
+            // 丢弃，显著降低 VDEC 负载；每段都从关键帧起解，参考链完整。
+            if (keyframe_only_) {
+                const bool k = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
+                if (k) {
+                    if (sparse_tail_ < 0) {
+                        // 自动：用相邻关键包 PTS 间隔测 GOP，按 target_fps
+                        // 算每 GOP 保留帧数 N=ceil(target_fps*GOP)+1，
+                        // tail=N-1。首个关键帧尚无 GOP 估计，先只解关键帧。
+                        if (pkt_->pts != AV_NOPTS_VALUE &&
+                            prev_key_pts_ != AV_NOPTS_VALUE) {
+                            const AVRational tb =
+                                ifmt_->streams[video_idx_]->time_base;
+                            const double gop =
+                                (pkt_->pts - prev_key_pts_) * av_q2d(tb);
+                            if (gop > 0.0 && gop < 30.0) {
+                                int n = (target_fps_ > 0.0)
+                                            ? (int)std::ceil(target_fps_ * gop - 1e-6) + 1
+                                            : 1;
+                                if (n < 1) n = 1;
+                                tail_left_ = n - 1;
+                            } else {
+                                tail_left_ = 0;
+                            }
+                        } else {
+                            tail_left_ = 0;
+                        }
+                    } else {
+                        tail_left_ = sparse_tail_;
+                    }
+                    if (pkt_->pts != AV_NOPTS_VALUE) prev_key_pts_ = pkt_->pts;
+                } else if (tail_left_ > 0) {
+                    --tail_left_;
+                } else {
+                    av_packet_unref(pkt_);   // 稀疏间隔内的非关键包：丢弃
+                    continue;
+                }
+            }
+            pkt_pending_ = true;
+        }
+
+        // 3) 送包。EAGAIN 表示解码器输入暂时满（buffer_frame 尚有帧未取走），
+        //    必须保留本包、下次先 receive 腾空再重试，否则会丢包（实测快速
+        //    读文件时每几十帧丢 1 帧）。
+        int sr = avcodec_send_packet(dec_ctx_, pkt_);
+        if (sr == AVERROR(EAGAIN)) continue;   // 保留 pkt_，下轮重试
+        if (sr < 0) {
+            if (verbose_)
+                fprintf(stderr, "%s送包失败: %s\n", prefix_.c_str(),
+                        av_err(sr).c_str());
+            pkt_pending_ = false;
             av_packet_unref(pkt_);
             continue;
         }
-        int sr = avcodec_send_packet(dec_ctx_, pkt_);
+        // 关键帧标记只能由关键包置位，不被后续非关键包清零：插件送完关键包后
+        // 往往还取不到帧（异步），此时若清零会把该关键帧误标成非关键帧。
+        if (pkt_->flags & AV_PKT_FLAG_KEY) pending_key_frame_ = 1;
+        pkt_pending_ = false;
         av_packet_unref(pkt_);
-        if (sr < 0) continue;
-        while (avcodec_receive_frame(dec_ctx_, frame_) == 0) {
-            return 1;
-        }
     }
 }
 
