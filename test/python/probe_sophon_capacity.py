@@ -39,6 +39,7 @@ probe_sophon_capacity.py — Sophon 平台 RTSP 硬解容量 / 延迟 / 内存�
 """
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -46,6 +47,9 @@ import statistics
 import subprocess
 import sys
 import time
+
+# 同目录工具（decoder_utils：并行开流参考实现）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 FFMPEG_ROOT = os.environ.get("FFMPEG_ROOT", "/opt/sophon/sophon-ffmpeg-latest")
 FFPROBE = os.path.join(FFMPEG_ROOT, "bin", "ffprobe")
@@ -335,20 +339,20 @@ def cmd_capacity(args):
     results = []
     for n in levels:
         t_open0 = time.time()
-        decoders = []
-        opened = 0
-        failed = 0
-        for k in range(n):
-            u = urls[k % len(urls)]
-            try:
-                decoders.append(pysv.RtspDecoder(
-                    u, 0, 50, args.target_fps, 0, 0,
-                    decode_mode=args.decode_mode, sparse_tail=args.sparse_tail))
-                opened += 1
-            except Exception as exc:  # noqa: BLE001
-                failed += 1
-                if failed <= 3:
-                    print("  [open-fail] #%d %s" % (k, exc))
+        # 并行开流（参考实现见 decoder_utils.open_many）：
+        # 单路构造 ~1s（打开 RTSP + 读流信息 + 初始化 bm），构造期已释放 GIL，
+        # 线程并发可线性加速（实测 16 路 15.5s → 1.0s）。
+        open_urls = [urls[k % len(urls)] for k in range(n)]
+        from decoder_utils import open_many
+        decoders, errors = open_many(
+            open_urls, decoder_type=0, timeout_reconnect=50,
+            target_fps=args.target_fps, only_key_frame=False, device_id=0,
+            channel_id=-1, decode_mode=args.decode_mode,
+            sparse_tail=args.sparse_tail)
+        opened = len(decoders)
+        failed = len(errors)
+        for k, (u, exc) in enumerate(errors[:3]):
+            print("  [open-fail] #%d %s" % (k, exc))
         open_cost = time.time() - t_open0
         after_open = read_proc_status()
         cpu_at_open = after_open["cpu_s"]
@@ -434,6 +438,59 @@ def cmd_capacity(args):
     return results
 
 
+def cmd_latency_frames(args):
+    """对已有截图目录做 OSD 延迟分析（供 C++ 探针/官方库存图复用）。
+
+    文件名需包含 10 或 13 位保存墙钟（秒 / 毫秒），如 shot_000_1796984646123.jpg。
+    """
+    ocr = load_ocr()
+    if not ocr:
+        print("[latency-frames] 无 OCR，退出。")
+        return None
+    files = sorted(glob.glob(os.path.join(args.dir, "*.jpg")))
+    if not files:
+        print("[latency-frames] 目录下没有 .jpg：", args.dir)
+        return None
+    lat = []
+    names = []
+    for path in files:
+        m = re.search(r"_(\d{10,13})\.[A-Za-z]+$", os.path.basename(path))
+        if m:
+            ms = int(m.group(1))
+            if len(m.group(1)) == 10:
+                ms *= 1000
+        else:
+            ms = int(os.path.getmtime(path) * 1000)
+        osd = ocr_osd(ocr, path)
+        if osd is None:
+            continue
+        wall = time.localtime(ms / 1000.0)
+        wall_sec = wall.tm_hour * 3600 + wall.tm_min * 60 + wall.tm_sec + \
+            (ms % 1000) / 1000.0
+        lat.append(wall_sec - osd)
+        names.append(os.path.basename(path))
+    if not lat:
+        print("[latency-frames] 未识别到 OSD 时间（画面无水印/OCR 失败）。")
+        return None
+    mean_raw = statistics.mean(lat)
+    est = mean_raw - 0.5
+    result = {
+        "dir": args.dir, "samples": len(lat),
+        "e2e_raw_mean_s": round(mean_raw, 3),
+        "e2e_latency_est_ms": round(est * 1000.0),
+        "e2e_raw_min_s": round(min(lat), 3),
+        "e2e_raw_max_s": round(max(lat), 3),
+        "note": "含摄像头时钟偏差；同源不同实现的相对差异可靠",
+    }
+    print("[latency-frames] n=%d 端到端(OSD) 估计≈%.0fms（raw 均值 %.0fms，区间 %.0f..%.0fms）"
+          % (len(lat), est * 1000.0, mean_raw * 1000.0, min(lat) * 1000.0, max(lat) * 1000.0))
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2)
+        print("JSON 写入", args.json)
+    return result
+
+
 # ---------------- main ----------------
 def main():
     ap = argparse.ArgumentParser(description="Sophon RTSP 硬解容量/延迟/内存探针")
@@ -473,6 +530,10 @@ def main():
     p_cap.add_argument("--min-fps", type=float, default=0.8,
                        help="判定该路达标的每路帧率下限")
 
+    p_latf = sub.add_parser("latency-frames", help="对已有截图目录做 OSD 延迟分析")
+    p_latf.add_argument("--dir", required=True, help="截图目录（文件名含 10/13 位墙钟）")
+    p_latf.add_argument("--json", help="结果写入 JSON 文件")
+
     args = ap.parse_args()
     if args.cmd == "latency" and not args.url:
         ap.error("latency 模式需要 --url")
@@ -480,6 +541,8 @@ def main():
         cmd_info(args)
     elif args.cmd == "latency":
         cmd_latency(args)
+    elif args.cmd == "latency-frames":
+        cmd_latency_frames(args)
     else:
         cmd_capacity(args)
 
