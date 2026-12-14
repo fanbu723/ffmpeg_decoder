@@ -93,6 +93,14 @@ public:
     bool convert(const AVFrame* src, AVPixelFormat fmt, int req_w, int req_h,
                  const uint8_t** data, int* linesize, int* out_w, int* out_h);
 
+    // 零中间拷贝版本：直接写入调用方 buffer（内部不再分配 sws_buf_）。
+    // buffer 大小须 >= converted_buffer_size(fmt, req_w, req_h)（按 32 字节对齐计算）。
+    // 成功后返回主平面 linesize / 实际输出宽高；linesize 可能大于 req_w*bytes
+    // （宽不是 32 倍数时），拷贝到紧凑 numpy/文件时需按行用 linesize。
+    size_t converted_buffer_size(AVPixelFormat fmt, int req_w, int req_h) const;
+    bool convert_into(const AVFrame* src, AVPixelFormat fmt, int req_w, int req_h,
+                      uint8_t* dst, int* linesize, int* out_w, int* out_h);
+
     // ---- 元数据 ----
     bool opened() const { return ifmt_ != nullptr; }
     bool is_rtsp() const { return is_rtsp_; }
@@ -119,9 +127,17 @@ private:
     int open_stream(std::string* err = nullptr);   // 实际打开（open/reconnect 复用）
     int open_decoder(bool rebuilding = false);     // 选择并打开解码器
     void close_stream();           // 释放解码资源（保留网络引用）
-    void free_sws();
+    void free_sws_ctx();           // 只释放 sws 上下文（不动转换缓冲）
+    void free_sws();               // 释放 sws 上下文 + 转换缓冲
     bool rebuild_due() const;      // 到了周期性重建时间？（仅硬解）
     int rebuild_decoder();         // 关键帧上重建 codec（回收 dma-buf/fd）
+    void dst_dims(int req_w, int req_h, int* w, int* h) const;  // 计算输出尺寸
+    bool ensure_sws(const AVFrame* src, AVPixelFormat fmt, int dst_w, int dst_h);
+    // bmcv 硬件 CSC 路径（NV12 → BGR24/RGB24）。不满足条件或初始化失败返回
+    // false，由调用方回退 swscale。dst_linesize 为调用方缓冲的行字节数。
+    bool convert_into_bmcv(const AVFrame* src, AVPixelFormat fmt, int dst_w,
+                           int dst_h, uint8_t* dst, int dst_linesize);
+    void free_bmcv();
 
     // 配置
     std::string input_;
@@ -165,6 +181,14 @@ private:
     AVPixelFormat sws_dst_fmt_ = AV_PIX_FMT_NONE;
     uint8_t* sws_buf_ = nullptr;   // av_malloc，SIMD 对齐
     size_t sws_buf_size_ = 0;
+
+    // bmcv 硬件 CSC（NV12 → BGR/RGB，走 VPP 核，CPU 只做 H2D/D2H 拷贝）。
+    // 实测 1080p 每帧 7.5ms，而 swscale 为 62ms（约 8 倍）。
+    // SOPHON_DEC_CSC=sws 可强制回退 swscale（排障 / 对比用）。
+    struct BmcvCtx;
+    BmcvCtx* bmcv_ = nullptr;
+    bool csc_bmcv_enabled_ = true;
+    bool csc_bmcv_failed_ = false;   // 初始化/运行失败后本次会话不再尝试
 
     // 网络引用计数（进程级共享，多实例安全）
     bool net_inited_ = false;

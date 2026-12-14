@@ -100,9 +100,15 @@ RtspDecoder::RtspDecoder(const std::string& url,
     if (!decoder_->open(url_, &err)) {
         fail("InitRtspClientInstance failed, errCode=1");
     }
-    // 稀疏解码（decode_mode=2）已在解码核心按关键帧限流（关键帧率≈目标 fps），
-    // 不能再叠加转 BGR 限速，否则会量化成“隔一个关键帧才转”导致交付率腰斩。
-    if (decoder_->keyframe_only()) worker_max_fps_ = 0.0;
+    // deadline 限速（包括稀疏模式）：稳定交付 target_fps，避免稀疏模式关键帧
+    // 到达 2~3fps 时超出目标帧率多转（每帧 63ms/1080p，32 路约省一半 CPU）。
+    // 实测端到端延迟与不限速基本一致（3228ms vs 3280ms），且抖动更小；
+    // 保留 PY_VIDEODEC_PACE_SPARSE=0 作为回退开关（稀疏模式不限速）。
+    if (decoder_->keyframe_only()) {
+        const char* pace = getenv("PY_VIDEODEC_PACE_SPARSE");
+        if (pace && (std::string(pace) == "0" || std::string(pace) == "false"))
+            worker_max_fps_ = 0.0;
+    }
     if (verbose_) {
         fprintf(stderr,
                 "[py_sophon_decoder] 解码器=%s(%s) 分辨率=%dx%d 输出=%dx%d\n",
@@ -145,11 +151,13 @@ void RtspDecoder::release() {
 }
 
 void RtspDecoder::worker_loop() {
-    const uint8_t* data = nullptr;
-    int w = 0, h = 0;
-    // 转 BGR/送槽限速间隔（worker_max_fps_>0 时生效；<=0 则每帧都转=旧行为）
-    const double min_interval = (worker_max_fps_ > 0.0) ? (1.0 / worker_max_fps_) : 0.0;
-    auto last_convert_at = std::chrono::steady_clock::now();
+    // deadline 调度：首个新帧立即转换，之后每 1/worker_max_fps_ 最多一轮；
+    // 用绝对截止时间避免“固定间隔比较 + 帧到达相位”造成的交付抖动/腰斩。
+    const double period = (worker_max_fps_ > 0.0) ? (1.0 / worker_max_fps_) : 0.0;
+    const auto period_dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(period));
+    auto next_deadline = std::chrono::steady_clock::now();
+    std::vector<uint8_t> work_buf;   // worker 私有转换缓冲（从池里租用）
     for (;;) {
         {   // 检查是否被要求退出（不持锁调用解码器）
             std::lock_guard<std::mutex> lk(mtx_);
@@ -166,6 +174,8 @@ void RtspDecoder::worker_loop() {
                 cv_.notify_all();
                 return;
             }
+            // 重连后分辨率可能变化，下次转换按新尺寸重新租缓冲
+            next_deadline = std::chrono::steady_clock::now();
             continue;
         }
         const int r = decoder_->read_frame();   // 全速消费，socket 不积压
@@ -175,28 +185,52 @@ void RtspDecoder::worker_loop() {
         // 维护的“关键帧”标志（bm 按 pict_type==I，软解按关键包锚定）。
         const bool frame_is_key = decoder_->last_packet_key();
         bool should = (!only_key_frame_ || frame_is_key);
-        // 限速：只按需转码/送槽，避免多路全速 1080p 转 BGR 打满 CPU 使
-        // “最新帧”落后实时越来越远（延迟爬升）。decode_frame 取到的始终是
-        // 最近一次转好的帧，落后有界（≤1/worker_max_fps_）。
-        if (should && worker_max_fps_ > 0.0) {
+        // deadline 限速：只按需转码/送槽，避免多路全速 1080p 转 BGR 打满 CPU，
+        // 也避免稀疏模式（关键帧到达 2~3fps）超出目标帧率多转。
+        if (should && period > 0.0) {
             const auto now = std::chrono::steady_clock::now();
-            const double since =
-                std::chrono::duration<double>(now - last_convert_at).count();
-            if (since < min_interval) {
+            if (now < next_deadline) {
                 should = false;
             } else {
-                last_convert_at = now;
+                next_deadline += period_dur;
+                // 落后超过一个周期（断流/长时间阻塞）：重新对齐，避免突发补帧
+                if (next_deadline < now) next_deadline = now + period_dur;
             }
         }
-        if (should && decoder_->convert(f, AV_PIX_FMT_BGR24,
-                                        output_width_, output_height_,
-                                        &data, nullptr, &w, &h)) {
-            std::lock_guard<std::mutex> lk(mtx_);
-            latest_bgr_.assign(data, data + (size_t)w * (size_t)h * 3u);
-            latest_w_ = w;
-            latest_h_ = h;
-            latest_seq_++;
-            cv_.notify_all();
+        if (should) {
+            // 按目标输出尺寸从池里租一块缓冲（与解码核心对齐 32 字节计算大小）
+            const size_t need = decoder_->converted_buffer_size(
+                AV_PIX_FMT_BGR24, output_width_, output_height_);
+            if (need == 0) {
+                av_frame_unref(decoder_->frame());
+                continue;
+            }
+            if (work_buf.size() < need) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (!free_bufs_.empty()) {
+                        work_buf.swap(free_bufs_.back());
+                        free_bufs_.pop_back();
+                    }
+                }
+                if (work_buf.size() < need) work_buf.resize(need);   // 池中无合适块
+            }
+            int ls = 0, w = 0, h = 0;
+            if (decoder_->convert_into(f, AV_PIX_FMT_BGR24, output_width_,
+                                       output_height_, work_buf.data(), &ls, &w, &h)) {
+                {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    // 槽与 worker 私有缓冲 O(1) 交换（不拷 6MB）
+                    latest_bgr_.swap(work_buf);
+                    latest_w_ = w;
+                    latest_h_ = h;
+                    latest_linesize_ = ls;
+                    latest_seq_++;
+                    cv_.notify_all();
+                }
+                // 换回来的旧槽内容（可能为空）下次循环继续利用；
+                // 若尺寸不匹配，下轮会重新 resize。
+            }
         }
         av_frame_unref(decoder_->frame());
     }
@@ -207,7 +241,7 @@ py::object RtspDecoder::decode_frame() {
     // 低频调用也不会因读取积压旧帧而滞后。等待期间释放 GIL，多路互不阻塞。
     bool empty = false;
     std::vector<uint8_t> out;   // 先从槽 swap 出来，避免锁内拷 6MB
-    int w = 0, h = 0;
+    int w = 0, h = 0, ls = 0;
     {
         py::gil_scoped_release rel;   // 释放 GIL（析构时自动重获）
         std::unique_lock<std::mutex> lk(mtx_);
@@ -226,6 +260,7 @@ py::object RtspDecoder::decode_frame() {
                 last_returned_seq_ = latest_seq_;
                 w = latest_w_;
                 h = latest_h_;
+                ls = latest_linesize_;
                 out.swap(latest_bgr_);   // O(1)
                 if (out.empty()) empty = true;
             }
@@ -244,20 +279,31 @@ py::object RtspDecoder::decode_frame() {
         return py::none();
     }
     if (w <= 0 || h <= 0) return py::none();
-    const size_t need = (size_t)w * (size_t)h * 3u;
-    if (out.size() < need) return py::none();
+    const size_t row = (size_t)w * 3u;
+    const size_t need = row * (size_t)h;
+    if (ls <= 0 || (size_t)ls < row || out.size() < (size_t)ls * (size_t)(h - 1) + row)
+        return py::none();
 
     py::array_t<uint8_t> arr(
         {static_cast<py::ssize_t>(h), static_cast<py::ssize_t>(w),
          static_cast<py::ssize_t>(3)});
     uint8_t* dst = arr.mutable_data();
     {
-        // 拷贝 1080p BGR 约 6MB：不占 GIL，多路取帧不互相阻塞
+        // 拷贝 1080p BGR 约 6MB：不占 GIL，多路取帧不互相阻塞。
+        // linesize 可能大于 w*3（宽非 32 倍数），需按行拷成紧凑 numpy。
         py::gil_scoped_release rel;
-        std::memcpy(dst, out.data(), need);
+        if ((size_t)ls == row) {
+            std::memcpy(dst, out.data(), need);
+        } else {
+            for (int y = 0; y < h; ++y)
+                std::memcpy(dst + (size_t)y * row,
+                            out.data() + (size_t)y * (size_t)ls, row);
+        }
         std::lock_guard<std::mutex> lk(mtx_);
-        // 归还缓冲（期间若 worker 已写入新帧，就不覆盖槽，避免新帧被旧缓冲覆盖）
-        if (latest_bgr_.empty() && !released_) latest_bgr_.swap(out);
+        // 归还缓冲到池（限 1 块：latest + worker 工作缓冲 + 消费者各一块，
+        // 多余块直接释放，避免消费者慢时内存持续上涨）。
+        if (!out.empty() && free_bufs_.empty())
+            free_bufs_.push_back(std::move(out));
     }
     return arr;
 }

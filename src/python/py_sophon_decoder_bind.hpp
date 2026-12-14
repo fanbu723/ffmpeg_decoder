@@ -85,4 +85,8 @@ private:
     uint64_t last_returned_seq_ = 0;// 上次 decode_frame 返回序号
     std::vector<uint8_t> latest_bgr_;
     int latest_w_ = 0, latest_h_ = 0;
+    int latest_linesize_ = 0;       // BGR 主平面行字节数（宽非 32 倍数时 > w*3）
+    // 零拷贝交接用的缓冲池（mtx_ 保护）：worker 转换直接写池中缓冲，
+    // 槽与消费者之间只做 O(1) swap；池最多保留 1 块，内存有界。
+    std::vector<std::vector<uint8_t>> free_bufs_;
 };

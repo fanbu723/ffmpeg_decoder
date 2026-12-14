@@ -50,6 +50,10 @@
 7. **`handle_packet_loss=1`**：稀疏/丢包后参考链不连续时仍能继续解码，已默认开启。
 8. **libsophon 日志**：`so addr / vpu firmware / VERSION` 等行由 libbmvideo 直接打印到
    stdout（`bmlib_log_set_level` 无法抑制），每开一路会出现一次，属正常现象。
+9. **硬件 CSC（bmcv）**：NV12 → BGR24/RGB24 默认走 bmcv VPP 核（`bmcv_image_vpp_convert`，
+   同时完成缩放），CPU 只做 H2D/D2H 拷贝；实测 1080p 每帧 **7.5ms**，而 swscale **62.7ms**。
+   源/目标尺寸为奇数、目标行跨度不能被 3 整除等场景自动回退 swscale；
+   `SOPHON_DEC_CSC=sws` 可强制全部走 swscale（排障/对比）。
 
 ## 依赖
 
@@ -89,6 +93,11 @@ bash build.sh all
 ```
 
 构建树在 `build/cpp`、`build/py`，最终产物统一输出到 `build/`。
+
+构建同时导出 `compile_commands.json`（`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`）；
+仓库根的 `.clangd` 与 `src/python/.clangd` 已分别指向 `build/cpp`、`build/py`，
+clangd（Zed / VS Code / 命令行）可直接得到准确的补全、跳转与诊断。
+编辑器侧需自备 clangd：`sudo apt install clangd-18`（arm64 上 Zed 无法自动下载）。
 
 ## 快速开始
 
@@ -161,7 +170,9 @@ decoder.release()
 
 - 构造函数内释放 GIL，几十路并发构造不会在 GIL 上串行排队。
 - 后台线程持续 `read_frame` 全速消费，socket 不积压；`decode_frame()` 返回最新帧槽。
-- 稀疏模式（`decode_mode=2`）下后台不再叠加转换限速，按关键帧(+tail)交付。
+- 后台转 BGR 用 **deadline 限速**（含稀疏模式）：稳定交付 `target_fps`，不会超发；
+  稀疏模式如需恢复旧行为可设 `PY_VIDEODEC_PACE_SPARSE=0`。
+- 转换走 `convert_into()` 直写交接缓冲（零中间拷贝），缓冲池上限 1 块，内存有界。
 - 关键帧过滤依赖解码核心的 `last_packet_key()`（bm 走 `pict_type==I`）。
 
 ## 实测（本机 BM1684X，libsophon 0.5.1 + sophon-ffmpeg 0.12.0）
@@ -212,6 +223,8 @@ PYTHONPATH="$PWD/build:$PWD/temp/pylibs" python3 test/python/probe_sophon_capaci
 ```
 
 ### 4) 并发容量：全解码（`decode_mode=0`）
+
+> 本节数值为**第 1 组优化前**的基线；优化后 16/32 路复测数据见第 8 节。
 
 **（a）全解码 + 低频出图（`target_fps=1`）**——VPU 解码全部帧，每秒只转 1 帧 BGR：
 
@@ -268,6 +281,8 @@ NV12→BGR24（63ms/帧）**，而非 VPU：
 
 ### 5) 并发容量：稀疏取帧（`decode_mode=2`, `target_fps=1`）
 
+> 本节数值为**第 1 组优化前**的基线；优化后 16/32 路复测数据见第 8 节。
+
 同一本地摄像头重复开流，隔离网络带宽：
 
 | 路数 | 每路交付 fps | CPU（8 核合计） | 进程 RSS | 每路内存 | 线程 | fd |
@@ -293,16 +308,153 @@ NV12→BGR24（63ms/帧）**，而非 VPU：
 | ≤32 路、要求低延迟/稳定 | `decode_mode=0` + `target_fps=1..2` | 延迟最低且稳定，VPU 富余，CPU 更低 |
 | 路数多（40+）、低频取图 | `decode_mode=2` + `target_fps=1..2` | 只解关键帧(+tail)，解码量降到 ~1/GOP |
 | 只需关键帧、延迟可容忍 1–2 GOP | `decode_mode=2` + `target_fps=0` | 解码量最小，但延迟最高 |
-| 消费端要每路 25fps BGR | `decode_mode=0` + `target_fps=0` | swscale CPU 受限，建议降输出分辨率 |
+| 消费端要每路 25fps BGR | `decode_mode=0` + `target_fps=0` | 默认 bmcv 硬件 CSC：单路 1080p 可达 26fps；8 路约 23fps/路，16 路约 11fps/路（CPU 满） |
+
+### 7) 与业务预编译库 `libvideodec-c++.so` 对比
+
+业务侧 `nfr-alg-rt` 自带的 Sophon 预编译解码库（`/data/dongfan/nfr-alg-rt/api/libs/sophon/cpp-libs/`）
+用 `test/cpp/ref_videodec_probe.cpp` 同口径压测（同一本地摄像头，只填 `target_fps=1`、
+`only_key_frame=0`）：
+
+| 路数 | 每路 fps | CPU(8核) | RSS | 每路内存 | 线程 | fd |
+|------|----------|----------|-----|----------|------|----|
+| 8    | 1.04     | 15%      | 35 MB  | 3.1 MB | 9  | 19 |
+| 16   | 1.04     | 32%      | 62 MB  | 3.2 MB | 17 | 27 |
+| 24   | 1.03     | 47%      | 81 MB  | 3.0 MB | 25 | 35 |
+| 32   | 1.04     | 67–73%   | 102 MB | 2.9 MB | 33 | 43 |
+
+与本仓库实现（`decode_mode=0` + `target_fps=1`）对照：
+
+| 指标（32 路） | 预编译 `libvideodec-c++.so` | 本仓库 `libsophon_decoder.so` |
+|---------------|-----------------------------|-------------------------------|
+| 每路交付 fps  | 1.04                        | 1.11                          |
+| CPU（8 核）   | 67–73%                      | 401%                          |
+| RSS           | 102 MB（~2.9 MB/路）        | 963 MB（~29 MB/路）           |
+| 线程          | 33                          | 104                           |
+| fd            | 43                          | 38                            |
+| 端到端 raw 延迟（同源交替 A/B） | 2.80–3.12s | 1.78–2.32s |
+
+差异原因与结论：
+
+1. **色彩转换**：预编译库返回的 `cv::Mat` 为 `CV_8UC3` 1920×1080（6.2MB），由 Sophon
+   OpenCV 的 `cv::Mat::create(AVFrame*)` 生成，判断走的是 **bmcv 硬件 CSC**，CPU 极低；
+   本仓库用可移植的 **swscale 软件转换（63ms/帧）**，CPU 高约 5×。
+2. **内存口径**：预编译库 Mat 很可能由 bmcv/设备内存支撑，`REF_PROBE_TOUCH=1` 逐页读取后
+   RSS 仍只有 ~3MB/路；本仓库在 CPU 内存保留 NV12 帧 + 一个 1080p BGR 槽（6MB），故 RSS 高。
+3. **延迟**：预编译库 raw 延迟比本仓库高约 0.9s，其抖动极小（±60ms），呈现“先 sleep 到下一
+   个 1s tick 再返回上一帧”的特征；本仓库转换后立即交付，延迟更低但相位抖动更大。
+4. **节流精度**：预编译库 `target_fps≥1` 均被钳到约 1fps（`target_fps=0.5` 才能得到 0.54fps），
+   且用秒级 `time()` 做节流，远端 2s GOP 流实测只有 0.39fps；本仓库用微秒计时，远端也能稳定 ~1fps。
+5. **ABI 注意**：该 `.so` 的真实 ABI 与 `api/include/cpp/videodec.h` 声明不一致：
+   - `int InitRtspClientInstance(const char* url, void** ppHandle, int decoder_type,
+     int timeout_reconnect, float target_fps, bool only_key_frame, int device_id)`，
+     返回 0=成功，**句柄通过第二个参数带回**；
+   - `int GetOneFrameMatDataFromInstance(void* handle, cv::Mat& frame)`，0=拿到新帧；
+   - `int DestoryRtspClientInstance(void** ppHandle)`，销毁并把 `*ppHandle` 置空。
+   `test/cpp/ref_videodec_probe.cpp` 已按真实 ABI 实现，可直接复测。
+
+**优化方向（已落地，见第 9 节）**：把 `VideoDecoder::convert_into()` 的 swscale 换成
+bmcv 硬件 CSC 后，32 路稀疏 CPU **206% → 80%**，单路 1080p 全帧率 BGR **15.6fps → 26fps**，
+已不再依赖降分辨率。
+
+### 8) 已落地的性能优化（第 1 组）
+
+| # | 优化 | 改动 | 优化前 → 优化后（实测） |
+|---|------|------|--------------------------|
+| 1 | **并行开流** | `test/python/decoder_utils.py` 的 `open_many()`；容量探针改用并发构造 | 16 路开流 **15.5s → 1.2s**；32 路 **31s → 1.5s** |
+| 2 | **稀疏 deadline 限速** | 后台转 BGR 改用绝对截止时间调度（不再给稀疏模式关限速） | 32 路稀疏 CPU **571% → 287%**；16 路 **292% → 140%**；交付稳定 ~1.15fps（原 2.2fps 超发） |
+| 3 | **convert_into 零中间拷贝** | `VideoDecoder::convert_into()` 直写调用方缓冲；py 模块用 O(1) 交换 + 1 块缓冲池 | 每帧少 1 次 6MB 拷贝；32 路 RSS **1084MB → 764MB**（32.9 → **22.9MB/路**） |
+| 4 | **编译优化** | CMake 默认 `CMAKE_BUILD_TYPE=Release`（-O3 -DNDEBUG） | 自有代码去掉 -O0；1080p 全帧率 BGR 14.8 → **16.0fps** |
+
+优化后 16/32 路复测（同一本地摄像头，1080p HEVC）：
+
+| 配置 | 路数 | 每路 fps | CPU(8核) | RSS | 每路内存 | 开流 |
+|------|------|----------|----------|-----|----------|------|
+| 稀疏 `target_fps=1` | 16 | 1.16 | 140% | 494MB | 28.9MB | 1.2s |
+| 稀疏 `target_fps=1` | 32 | 1.15 | **287%** | **764MB** | **22.9MB** | 1.5s |
+| 全解码 `target_fps=1` | 16 | 1.11 | 180% | 494MB | 28.9MB | 1.2s |
+| 全解码 `target_fps=1` | 32 | 1.13 | 434% | 741MB | 22.1MB | 1.5s |
+
+延迟回归（同源交替 A/B）：稀疏限速 vs 不限速端到端 raw **3228ms vs 3280ms**，基本无差异且抖动更小；
+全解码 `target_fps=1` 仍为 ~2.0s。若需要恢复“稀疏不限速”旧行为，可设 `PY_VIDEODEC_PACE_SPARSE=0`。
+
+接入建议：
+
+```python
+from decoder_utils import open_many   # test/python/decoder_utils.py
+# 启动阶段并发开流（构造期已释放 GIL，可线性加速）
+decoders, errors = open_many(urls, decoder_type=0, timeout_reconnect=50,
+                             target_fps=1.0, decode_mode=2)
+```
+
+### 9) 已落地的性能优化（第 2 组）：bmcv 硬件 CSC
+
+第 1 组把自有代码的拷贝/调度成本降下来后，1080p 全帧率 BGR 的瓶颈就只剩
+`swscale` 的 63ms/帧。第 2 组把 NV12→BGR/RGB 的转换交给 **bmcv VPP 核**
+（`bmcv_image_vpp_convert`，一次完成 CSC + 缩放），CPU 只负责 H2D/D2H 拷贝。
+
+单帧微基准（1920×1080 NV12→BGR24，内容无关；`test/cpp/bmcv_csc_bench.cpp`）：
+
+| 路径 | 耗时 | 说明 |
+|------|------|------|
+| swscale `SWS_BILINEAR` | **62.7 ms** | 纯 CPU |
+| bmcv（H2D 2.2 + VPP 0.74 + D2H 4.6） | **7.5 ms** | 约 8.4×（其中拷贝已接近内存带宽下限：6.2MB memcpy 3.3ms） |
+
+> 为什么不零拷贝：bm 硬解输出的 `AVFrame` 确实是设备内存（`bm_mem_vir_to_phy` 成功），
+> 但本机 libsophon 0.5.1 的 `bm_image_attach()` 对 NV12 多平面格式内部 plane1 地址未填，
+> VPP 会报 `device memory should between 0x100000000 and 0x4ffffffff`（convert=6）。
+> 因此保留 H2D/D2H；若后续 libsophon 修复 attach，可直接省掉这两次拷贝。
+
+同源 A/B（同一批 16 路真实 HEVC 流，只切换 `SOPHON_DEC_CSC`）：
+
+| 场景 | 路径 | 每路 fps | CPU(8核) | RSS | 每路 RSS |
+|------|------|----------|----------|-----|----------|
+| 单路全帧率 1080p | swscale | 15.6 | 107% | — | — |
+| 单路全帧率 1080p | **bmcv** | **26.0** | **31%** | — | — |
+| 8 路全帧率 | bmcv | 23.2 | 638% | 260MB | 28.5MB |
+| 16 路全帧率 | swscale | 6.26 | 751% | 554MB | 32.7MB |
+| 16 路全帧率 | **bmcv** | **11.34** | 673% | 563MB | 33.1MB |
+| 16 路稀疏 tf=1 | swscale | 0.87 | 105% | 443MB | 25.6MB |
+| 16 路稀疏 tf=1 | **bmcv** | 0.89 | **39%** | 430MB | 24.9MB |
+| 32 路稀疏 tf=1 | swscale | 0.88 | 206% | 803MB | 24.1MB |
+| 32 路稀疏 tf=1 | **bmcv** | 0.91 | **80%** | 762MB | 22.8MB |
+
+延迟（`decode_mode=0`, `target_fps=0`, OSD 水印）：端到端估计 **1367ms**（raw 均值 1867ms，
+n=10），优于第 1 组的 2.0–2.24s——转换从 63ms 降到 7.5ms，后台线程更不容易落后。
+
+正确性：bmcv 输出与 swscale 输出逐像素对比，**均值差 1.55/255、最大 20、|差|>8 的像素占 0.09%**
+（VPP 用 BT.601，与现有 `sws_getContext` 默认矩阵一致），不影响检测/分析。
+
+其他实现细节：
+
+- 只接管 `NV12 → BGR24/RGB24`；软解 YUV420P、JPEG 用的 YUVJ420P 仍走 swscale。
+- 源/目标宽高必须为偶数，且目标行跨度（32 字节对齐）需为 3 的整数倍；否则自动回退。
+  （如 641×361 输出会走 swscale，已验证不崩。）
+- 每路独立 `bm_handle_t`，VPP 与 H2D/D2H 可多线程并行；初始化失败/运行失败后本次会话
+  永久回退 swscale，不影响可用性。
+- 编译开关 `-DSOPHON_DEC_WITH_BMCV=OFF` 可构建纯 swscale 版本；运行时 `SOPHON_DEC_CSC=sws`
+  可强制回退（排障/对比）。
+
+设备内存（ion heap，`/sys/kernel/debug/ion/*/summary`）：
+
+- **NPU heap（bmcv 图像）**：实测 1 路 9,334,784 B、4 路 37,339,136 B → **约 9.3MB/路**
+  （1080p NV12 3.1MB + BGR 6.2MB）。这部分不计入进程 RSS。
+- **VPU heap（bm 解码器帧池）**：1 路 68.2MB、4 路 201.7MB、16 路 592.9MB →
+  约 **36MB/路 + 18MB 进程底噪**（与是否启用 bmcv 无关）。
+- 合计设备内存约 **45MB/路**（1080p）；32 路约 1.4GB，加 RSS 762MB，仍在 6GB 内存内。
 
 ### 附：内存观察
 
 - 释放解码器后 RSS 不会立刻回到基线（glibc arena 保留已释放内存），容量规划请按
   **HWM（峰值 RSS）** 估算；长期一个进程内固定开 N 路不会持续增长（bm 反复 open/close 无 fd 泄漏）。
-- 设备 TPU 内存（`bm-smi` 的 Memory-Usage）与 VPU 解码无关，不在此统计范围内。
+- 设备内存不属于进程 RSS，需单独看 ion heap：VPU heap ≈ 36MB/路 + 18MB 底噪（解码帧池），
+  NPU heap ≈ 9.3MB/路（bmcv 图像）；实测数据见第 9 节。
 
 ## 已知限制
 
 - 软 mjpeg/硬件 jpeg_bm 都要求偶数宽高；CLI 会自动向下取偶。
+- bmcv 路径固定 BT.601 色彩矩阵（与现有 swscale 默认一致）；若需 BT.709 需改代码。
+- bmcv 的零拷贝 `bm_image_attach` 在本机 libsophon 0.5.1 上对 NV12 多平面不可用，
+  因此每帧仍有 H2D（NV12 3.1MB）+ D2H（BGR 6.2MB）两次拷贝。
 - 多路同时 open 时 bm 库会向 stdout 打印若干行加载信息（无法通过 av_log 抑制）。
 - 摄像头侧编码/缓冲延迟可能远大于本机解码延迟，端到端优化需从摄像头/NVR 侧入手。

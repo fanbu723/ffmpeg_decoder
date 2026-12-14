@@ -4,6 +4,12 @@ project(SophonDecoder)
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# 默认 Release（-O3 -DNDEBUG）。之前未设 CMAKE_BUILD_TYPE 时 CMake 不带任何
+# 优化选项（-O0），会让自有代码（转换封装/拷贝/状态机）白白慢一截。
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 # 最终构建产物（.so / CLI 可执行文件）统一输出目录。
 # 默认输出到各构建树内（不污染源码树）；build.sh 通过 -DSOPHON_OUTPUT_DIR 指向
 # 项目根的 build/，让 build/cpp 与 build/py 两个构建树的产物都落到同一个 build/ 目录。
@@ -88,6 +94,24 @@ set_target_properties(sophon_core PROPERTIES
     BUILD_RPATH "${MY_RPATH}"
     INSTALL_RPATH "${MY_RPATH}"
 )
+
+# ---- bmcv 硬件 CSC（可选）----
+# 用 VPP 核完成 NV12→BGR/RGB 的 CSC（顺带做缩放），CPU 只负责 H2D/D2H 拷贝：
+# 实测 1080p 全帧率每帧约 7.7ms，而 swscale 单帧 63ms。
+# 缺头文件/库时自动关闭，编译为纯 swscale（行为不变）。
+option(SOPHON_DEC_WITH_BMCV "启用 bmcv 硬件 CSC（需 libsophon 开发包）" ON)
+if(SOPHON_DEC_WITH_BMCV)
+    find_library(BMCV_LIB bmcv PATHS "${LIBSOPHON_LIB_DIR}" NO_DEFAULT_PATH)
+    find_library(BMLIB_LIB bmlib PATHS "${LIBSOPHON_LIB_DIR}" NO_DEFAULT_PATH)
+    if(BMCV_LIB AND BMLIB_LIB AND EXISTS "${LIBSOPHON_ROOT}/include/bmcv_api_ext_c.h")
+        target_compile_definitions(sophon_core PRIVATE SOPHON_DEC_HAVE_BMCV=1)
+        target_include_directories(sophon_core PRIVATE ${LIBSOPHON_ROOT}/include)
+        target_link_libraries(sophon_core PUBLIC ${BMCV_LIB} ${BMLIB_LIB})
+        message(STATUS "bmcv 硬件 CSC: 启用")
+    else()
+        message(STATUS "bmcv 硬件 CSC: 未找到 libsophon 开发包，回退 swscale")
+    endif()
+endif()
 
 # ---- CLI：sophon_decoder（链接共享解码核心）----
 add_executable(sophon_decoder src/cli/sophon_decoder.cpp)

@@ -48,7 +48,8 @@ build_lib() {
     rm -rf build/cpp
     # 显式关掉 py 模块：避免默认 ON 的 option 让本构建也去要 pybind11
     cmake -B build/cpp -S . -DBUILD_PY_MODULE=OFF \
-      -DFFMPEG_ROOT="$FFMPEG_ROOT" -DSOPHON_OUTPUT_DIR="${PWD}/build"
+      -DFFMPEG_ROOT="$FFMPEG_ROOT" -DSOPHON_OUTPUT_DIR="${PWD}/build" \
+      -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
     cmake --build build/cpp --target sophon_core -j"$(nproc)"
     echo "产物: ${PWD}/build/libsophon_decoder.so"
 }
@@ -57,7 +58,8 @@ build_cli() {
     echo "==> 构建 CLI: sophon_decoder + libsophon_decoder.so"
     rm -rf build/cpp
     cmake -B build/cpp -S . -DBUILD_PY_MODULE=OFF \
-      -DFFMPEG_ROOT="$FFMPEG_ROOT" -DSOPHON_OUTPUT_DIR="${PWD}/build"
+      -DFFMPEG_ROOT="$FFMPEG_ROOT" -DSOPHON_OUTPUT_DIR="${PWD}/build" \
+      -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
     cmake --build build/cpp --target sophon_decoder -j"$(nproc)"
     echo "产物: ${PWD}/build/sophon_decoder, ${PWD}/build/libsophon_decoder.so"
 }
@@ -71,7 +73,8 @@ build_py() {
       -DBUILD_PY_MODULE=ON \
       -DFFMPEG_ROOT="$FFMPEG_ROOT" \
       -Dpybind11_DIR="$PYBIND11_DIR" \
-      -DSOPHON_OUTPUT_DIR="${PWD}/build"
+      -DSOPHON_OUTPUT_DIR="${PWD}/build" \
+      -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
     cmake --build build/py --target py_sophon_decoder -j"$(nproc)"
 
     echo "============================================================"
