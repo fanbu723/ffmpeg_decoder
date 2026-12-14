@@ -1,0 +1,135 @@
+# 昇腾解码优化路线图（Ascend Decoder Optimization Roadmap）
+
+本文件集中记录 `ascend_decoder` / `py_ascend_decoder` 的性能与健壮性优化：
+**已完成**、**后续规划**、**已知问题**、**提交规范** 与 **验证命令**。
+新增/调整优化项时请同步更新本文件，保持“计划—实现—验证”可追溯。
+
+- 维护约定：每项优化标注 `状态`（已完成 / 计划中 / 评估中 / 暂缓）与 `验证方式`。
+- 关联资料：`README.md`（使用与原理）、`ffmpeg/ffmpeg_build.ascend.sh`（官方 FFmpeg 编译）。
+- 硬件/环境：Atlas 300I Pro（310P3）、CANN `ascend-toolkit/latest`、FFmpeg-Ascend（官方补丁 + FFmpeg n4.4.1）。
+
+---
+
+## 1. 已完成优化
+
+> 说明：昇腾插件 `ascend_dec.c` 实现了自定义的 `receive_frame`（自拉包的阻塞循环），
+> 且**未实现 `skip_frame`/`AVDISCARD`**。多项优化都围绕这一特性设计。
+
+| # | 优化 | 问题 / 动机 | 方案 | 验证 |
+|---|------|-------------|------|------|
+| D1 | **EOF flush 排空尾帧** | 异步 VDEC 解出的帧滞留在内部队列，旧实现遇 `av_read_frame` EOF 直接关流，尾帧全丢（曾出现插件“出 49 帧”、应用“解码 0 帧”） | EOF 时置 `draining`、`av_usleep(100ms)`、`send_packet(nullptr)`，再逐帧排空到 `AVERROR_EOF`；`EAGAIN` 用 `flush_pending_` 重试 | 50 帧样本 50/50 出帧 |
+| D2 | **送包 `EAGAIN` 不丢包** | 快速读文件时 `avcodec_send_packet` 因“已有一帧待取”返回 `EAGAIN`，旧实现直接丢包（每几十帧丢 1 帧） | 保留未送出的包（`pkt_pending_`），先 `receive` 腾空输入再重试同一包 | 250 帧样本由 248 修正为 250/250 |
+| D3 | **本地文件不设 `AVFMT_FLAG_NOBUFFER`** | 该标志使 mp4/mov 跳过按 DTS 排序的包缓冲，带 B 帧码流按 PTS 顺序送出，硬解参考错乱大量丢帧（50 帧只出 20） | `NOBUFFER` 仅对 RTSP 设置；本地文件保持正常包序 | 50 帧样本 20 → 50 |
+| D4 | **关键帧标记改用核心状态** | 插件不设置 `AVFrame.key_frame/pict_type`，py `only_key_frame=1` 恒取不到帧 | 解码核心维护“关键包后的第一帧”（`pending_key_frame_`/`last_packet_key()`），py 侧改用该标志 | py `only_key_frame=1` 正常出关键帧 |
+| D5 | **解复用层稀疏解码** | 插件忽略 `skip_frame`，`decode_mode=1/2` 对硬解无效，VDEC 全量解码 | `decode_mode=2`/`--keyframe-only` 只放行“关键帧 + 其后 `sparse_tail` 个 P 帧”，其余包丢弃；`sparse_tail<0` 按 `N=ceil(target_fps×GOP)+1` 自动估算 | 10s/250 帧/GOP=50：全解 250、tail0=5、tail5=30 |
+| D6 | **CLI / py 接口** | 无法从 CLI 选择软解/帧型，py 无稀疏入口 | CLI 增 `--sw/--decode-mode/--sparse-tail/--keyframe-only`；py `RtspDecoder` 增尾部参数 `sparse_tail`（默认 -1，向后兼容），`decode_mode=2` 自动接稀疏 | `--sw` 50/50；`--keyframe-only` 5 帧 |
+| B1 | **官方 FFmpeg 编译脚本** | 需要可重复构建的昇腾 FFmpeg，且不使用个人 fork | `ffmpeg/ffmpeg_build.ascend.sh` 固定官方 `Ascend/VisionSDK` 补丁 commit + SHA256，生成 `acl_dump.h` include overlay，幂等构建 | `hwaccels=ascend`、`h264/h265/mjpeg_ascend` 齐全，硬解冒烟 rc=0 |
+
+关键代码位置：
+- `src/decoder.cpp::read_frame()` — D1/D2/D4/D5 的读包/送包/排空状态机。
+- `src/decoder.cpp::open_stream()` — D3 的 `NOBUFFER` 条件设置。
+- `src/decoder.cpp::set_keyframe_only()/set_target_fps()` — D5 稀疏配置。
+- `src/py_ascend_decoder_bind.cpp` — D4/D6 py 侧接线。
+- `src/ascend_decoder.cpp` — D6 CLI 参数。
+
+---
+
+## 2. 后续规划
+
+按“价值 / 风险”排序。每项标注建议实现要点与验收标准，落地时请更新状态与实测数据。
+
+### P1. VDEC 侧 resize（计划中，低风险）
+- 目标：利用插件 `resize` AVOption（`h264_ascend/h265_ascend` 支持），让 VDEC 直接输出到目标分辨率，减少 D2H 拷贝与 swscale 缩放开销。
+- 方案：`VideoDecoder` 增 `set_output_size(w,h)`；`open_decoder()` 在硬解且 `w%16==0 && h%2==0 && 128<=w,h<=4096` 时向 `avcodec_open2` 传 `resize=WxH`；不满足对齐则回退现有 sws 缩放。py `output_width/height` 直接走该路径。
+- 权衡：只降输出带宽/拷贝，**不减少解码复杂度**；对齐约束需严格校验，否则插件 open 失败。
+- 验证：720p 样本 resize 到 640x360 后 `src_width()`/输出尺寸正确、图像无花屏；对比转换耗时与 D2H 拷贝下降。
+- 涉及：`decoder.h/.cpp`、`py_ascend_decoder_bind.*`。
+
+### P2. 硬件 CSC / 减少主机拷贝（评估中，中高风险）
+- 目标：替代 `NV12 → 主机 → swscale → BGR`，降低 CPU 与总线带宽。
+- 方案候选：
+  1. 插件 `AV_PIX_FMT_ASCEND` 硬件帧 + `av_hwframe_transfer_data`/DVPP/AIPP 做 CSC；
+  2. `convert_into()` 复用调用方缓冲、消除 py 侧 `latest_bgr_` 整帧拷贝（对齐 sophon 的 buffer pool 做法）。
+- 权衡：需自建 ascend hwdevice/hwframes 上下文；最终给 numpy 仍需 D2H，收益取决于是否能在设备侧完成 CSC。
+- 验证：抓帧正确性（与 sws 结果比对 PSNR/肉眼），对比单帧转换耗时与 CPU 占用。
+- 涉及：`decoder.h/.cpp`、`py_ascend_decoder_bind.*`。
+
+### P3. 周期性重建解码器（评估中，中风险）
+- 目标：长跑多路场景回收 VDEC/DVPP 资源，防止 RSS/句柄缓慢增长。
+- 方案：参考 jetson `rebuild_interval`，仅在**关键帧且解码队列已排空**时重建 codec；默认关闭，env 开启。
+- 权衡：重建点若处理不当会丢帧；当前 README 记录 RSS 长跑稳定，尚未观察到必须回收的泄漏，故优先级中。
+- 验证：2h soak 的 RSS/句柄曲线；重建前后出帧连续、无花屏。
+- 涉及：`decoder.h/.cpp`。
+
+### P4. 稀疏解码的延迟优化（计划中）
+- 目标：在降负载同时改善“最新帧新鲜度”。当前 tail 集中在 GOP 前段，GOP 尾部可能变旧。
+- 方案候选：
+  1. 引入 deadline pacing（对齐 sophon `PY_VIDEODEC_PACE_SPARSE`），稳定输出目标 fps、避免突发补帧；
+  2. 结合目标 fps 与 GOP，动态选择 `sparse_tail` 或“每 N 包送 1 包 + 周期性关键帧锚定”的混合策略。
+- 权衡：本质是“少解 vs 新鲜度”的取舍，需按业务帧率/延迟要求调参。
+- 验证：端到端延迟（画面水印时间 vs 保存时刻）与 VDEC 帧率对比。
+- 涉及：`decoder.cpp`、`py_ascend_decoder_bind.cpp`。
+
+### P5. 容量 / 延迟探针工具（计划中）
+- 目标：补齐容量与延迟的可观测性，指导参数选择。
+- 方案：移植 jetson/sophon 的 probe（`--watch`/`--watch-all`/`--worker-fps`），支持多路并发、定时存帧、码流指纹与能力探测。
+- 验证：探针能稳定跑 N 路并输出每路 fps/延迟/RSS。
+- 涉及：`test/`、`src/ascend_decoder.cpp`（如复用 CLI）。
+
+### P6. 软解路径优化（暂缓）
+- 软解已由 `skip_frame`（`decode_mode=1/2`）降低负载；在硬解为主的生产场景优先级低。
+
+> 建议落地顺序：P1 → P4 → P2 → P3 → P5。每项单独提交，附实测数据。
+
+---
+
+## 3. 已知问题（非本轮优化引入）
+
+- **同进程先后创建多个解码器、且都用默认 `channel_id=0`** 时，前一个 `release()` 偶发等 `eos_sema` 超时（日志 `Decode sem_timewait = -1`），后一个释放可能卡顿。单实例或**每路分配不同 `channel_id`** 时正常。
+  - 规避：多路务必显式分配互不相同的 `channel_id`（见 README「多路（~60 路）」）。
+  - 后续：可在 `release()` 前先 drain/flush，或延迟销毁 channel（评估中）。
+- 稀疏解码在极低 `sparse_tail`（尤其 0）下，最新帧新鲜度受 GOP 影响；低延迟优先请用全解或较大 tail。
+
+---
+
+## 4. 提交规范（Git conventions）
+
+采用 **Conventional Commits**（中文描述），**一次提交一个意图**，精确 `git add`：
+
+- 提交类型：`feat`（新功能）/ `fix`（缺陷修复）/ `perf`（性能优化）/ `refactor`（重构）/ `docs`（文档）/ `chore`（杂项）/ `build`（构建）/ `test`（测试）。
+- 格式：`type(scope): 简明中文摘要`，正文用要点说明「为什么改 / 改了什么 / 怎么验证」。
+- scope 常用：`decoder`、`py`、`cli`、`probe`、`build`、`docs`。
+- 粒度示例：
+  - `build` 脚本与构建前缀单独提交；
+  - 解码核心行为（出帧完整性 / 稀疏解码）单独提交；
+  - 文档（本文件、README）单独提交。
+- 不提交构建产物（`build/`、`temp/` 已在 `.gitignore`）。
+- 提交前自检：编译通过 + 本文「验证命令」相关项实测通过。
+
+---
+
+## 5. 验证命令速查
+
+```bash
+# 构建（本机用仓库内的昇腾 FFmpeg 产物）
+export PKG_CONFIG_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib/pkgconfig"
+bash build.sh cli
+ASCEND_FFMPEG_PREFIX="$PWD/temp/ffmpeg/build/ffmpeg-ascend" bash build.sh py
+
+# 运行时库路径
+export LD_LIBRARY_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib:\
+/home/supervisor/Ascend/ascend-toolkit/latest/lib64:\
+/home/supervisor/Ascend/ascend-toolkit/latest/runtime/lib64:${LD_LIBRARY_PATH:-}"
+
+# 全解（出帧完整性）
+./build/ascend_decoder -i sample.mp4 --hw -f 0 -n 0 -o /tmp/out
+
+# 稀疏解码（降载）
+./build/ascend_decoder -i sample.mp4 --hw --decode-mode 2 --sparse-tail 5 -f 1 -o /tmp/out
+./build/ascend_decoder -i sample.mp4 --hw --keyframe-only -f 1 -o /tmp/out
+
+# 软解
+./build/ascend_decoder -i sample.mp4 --sw -f 0 -n 0 -o /tmp/out
+```
+
+期望：全解帧数与 `ffprobe -count_frames` 一致；稀疏为“关键帧数 ×（1+tail）”；无花屏、无丢包。

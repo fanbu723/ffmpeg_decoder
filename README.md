@@ -5,6 +5,9 @@
 提供三种产物：**CLI**（`ascend_decoder` 命令行取帧）、**共享库**（`libascend_decoder.so`，供 C++ 程序链接）、
 **Python 模块**（`py_ascend_decoder`，兼容旧 `py_videodec` 的 `RtspDecoder` API）。
 
+> 性能/健壮性优化的**已完成记录与后续规划**见
+> [`docs/optimization-roadmap.md`](docs/optimization-roadmap.md)。
+
 ## 功能特性
 
 - 优先使用昇腾硬件解码（H.264 → `h264_ascend`，H.265 → `h265_ascend`），无硬解时自动回退软解
@@ -217,7 +220,9 @@ import py_ascend_decoder
 decoder = py_ascend_decoder.RtspDecoder(
     url, decoder_type=0, timeout_reconnect=50, target_fps=1.0,
     only_key_frame=0, device_id=0, output_width=0, output_height=0,
-    channel_id=-1)   # -1=插件默认；同一 device 多路硬解需各给 0..N-1（见下方说明）
+    channel_id=-1,            # -1=插件默认；同一 device 多路硬解需各给 0..N-1
+    decode_mode=-1,           # -1=全解；2=稀疏（关键帧+tail，降低 VDEC 负载）
+    sparse_tail=-1)           # decode_mode=2 时每关键帧后额外解 P 帧数（-1=按 target 自动）
 frame = decoder.decode_frame()   # 返回“最新帧”BGR numpy (H,W,3)；空帧返回 None
 decoder.release()
 ```
@@ -293,12 +298,45 @@ bash build.sh py
 - 日志：`PY_VIDEODEC_VERBOSE=1` 打印解码器信息；默认 FFmpeg 日志只保留 ERROR，
   避免 60 路重连时刷屏。`PY_VIDEODEC_DECODER=auto|hw|sw` 选择软硬解。
 
+### 解码帧型与稀疏解码（decode_mode / sparse）
+
+昇腾插件 `ascend_dec.c` **不实现 `skip_frame`**，因此单靠 `skip_frame`（`decode_mode=1/2`
+原来只设它）对硬解**无效**，VDEC 仍全量解码。为此在**解复用层**新增稀疏解码：
+
+- `decode_mode=2`（或 `--keyframe-only` / py `decode_mode=2`）只放行**关键帧及其后
+  `sparse_tail` 个 P 帧**，其余包直接丢弃，真正降低 VDEC 负载（每段仍从关键帧起解，
+  参考链完整，不花屏）。`sparse_tail` 显式值即保留帧数；`<0` 时按
+  `N=ceil(target_fps×GOP)+1` 自动估算（首个 GOP 先只解关键帧）。
+- `decode_mode=1`（仅 I/P，丢 B）仍只设 `skip_frame`，对**软解**生效；硬解插件无法在
+  解复用层区分 P/B，故对硬解无效果（保留兼容）。
+
+实测（10s/250 帧、GOP=50 的样本）：全解 250 帧；`sparse_tail=0` 解 5 帧；
+`sparse_tail=5` 解 30 帧。
+
+> 权衡：稀疏解码以“少解”换负载，但最新帧的新鲜度受 GOP 影响（tail 越小、丢弃段越长，
+> 帧越旧）。低延迟优先的场景请用全解或较大的 `sparse_tail`；纯低频取帧（如 1fps）
+> 可用稀疏以大幅降 VDEC 占用。
+
+### 出帧完整性修复
+
+- **EOF flush**：昇腾 VDEC 异步出帧，旧实现在 `av_read_frame` 见 EOF 时直接关流，
+  管线里未产出的尾帧全部丢失（曾出现插件“出 49 帧”而应用“解码 0 帧”）。现在 EOF 时
+  送 `flush(NULL)` 并逐帧排空到 `AVERROR_EOF`（含 `EAGAIN` 重试）。
+- **送包不丢包**：`avcodec_send_packet` 在“已有一帧待取”时会返回 `EAGAIN`，旧实现
+  直接丢包（快速读文件时每几十帧丢 1 帧）。现在保留该包，先 `receive` 腾空再重试。
+- **本地文件不再设 `AVFMT_FLAG_NOBUFFER`**：该标志会让 mp4 带 B 帧码流按 PTS 而非 DTS
+  顺序出包，硬解参考帧错乱大量丢帧（实测 50 帧只出 20 帧）。仅 RTSP 保留（低延迟）。
+- **关键帧标记**：插件不设置 `AVFrame.key_frame`，改用解码核心维护的“关键包后的第一帧”
+  （`last_packet_key()`），`only_key_frame=1` 才真正可用。
+
 ## 环境变量
 
 | 变量 | 说明 | 默认 |
 |------|------|------|
 | `PY_VIDEODEC_DECODER` | 解码器选择：`auto`（硬解优先、失败回退软解）/ `hw`（强制硬解）/ `sw`（强制软解） | `auto` |
 | `PY_VIDEODEC_VERBOSE` | `1` 或 `true` 时打印解码器信息（stderr） | 关闭 |
+| `PY_VIDEODEC_DECODE_MODE` | 解码帧型 `all`/`ip`/`i`（或 `0`/`1`/`2`），等价 `decode_mode` | 未设（全解） |
+| `PY_VIDEODEC_WORKER_FPS` | 后台转 BGR/送槽限速（`target_fps=0` 时生效） | 未设 |
 
 > 说明：为兼容旧 `py_videodec`，环境变量名沿用 `PY_VIDEODEC_*`，未随模块改名。
 
@@ -317,6 +355,15 @@ bash build.sh py
 # 强制昇腾硬解（找不到硬解则报错退出）
 ./build/ascend_decoder -i video.mp4 --hw -v
 
+# 强制软件解码
+./build/ascend_decoder -i video.mp4 --sw
+
+# 稀疏解码：每个关键帧后额外解 5 个 P 帧（降低 VDEC 负载；见「解码帧型与稀疏解码」）
+./build/ascend_decoder -i rtsp://127.0.0.1:8554/live --hw --decode-mode 2 --sparse-tail 5
+
+# 只解关键帧（等价 --decode-mode 2 --sparse-tail 0）
+./build/ascend_decoder -i video.mp4 --hw --keyframe-only
+
 # 手动指定 JPEG 质量（1-31，越小越清晰）与 UDP 传输
 ./build/ascend_decoder -i rtsp://127.0.0.1:8554/live -q 3 -t udp
 ```
@@ -332,7 +379,11 @@ bash build.sh py
 | `-q <1-31>` | JPEG 质量，越小越清晰 | `2` |
 | `-t <tcp\|udp>` | RTSP 传输协议 | `tcp` |
 | `--hw` | 强制昇腾硬解（找不到则报错退出） | 关闭 |
+| `--sw` | 强制软件解码 | 关闭 |
 | `--device-id <id>` | 昇腾解码设备号（多卡时选 0/1/...，解码器所在设备） | `0` |
+| `--decode-mode <0\|1\|2>` | 解码帧型：`0`全解 / `1`仅I/P（软解生效）/ `2`稀疏（关键帧+tail） | `-1`（全解） |
+| `--sparse-tail <n>` | `decode-mode=2` 时每关键帧后额外解 n 个 P 帧（`-1`=按 target 自动） | `-1` |
+| `--keyframe-only` | 只解关键帧（等价 `--decode-mode 2 --sparse-tail 0`） | 关闭 |
 | `-v` | 显示解码器等详细信息 | 关闭 |
 | `-h, --help` | 显示帮助 | — |
 
@@ -367,6 +418,10 @@ ascend_decoder/
 │   └── py_ascend_decoder_bind.cpp # pybind11 模块实现 + 模块注册
 ├── CMakeLists.txt                # CMake 构建配置（含 libascend_decoder.so 共享库）
 ├── build.sh                      # 一键构建脚本（cli / lib / py / all）
+├── docs/
+│   └── optimization-roadmap.md   # 优化路线图（已完成 / 后续规划 / 提交规范）
+├── ffmpeg/
+│   └── ffmpeg_build.ascend.sh    # 昇腾官方 FFmpeg 编译脚本（n4.4.1 + 官方补丁）
 ├── test/                         # 测试 / 压测脚本
 │   ├── stress_decode.py          #   多路压测 + 断流注入 + RSS 观测
 │   ├── repro_py_videodec_ascend.py  #   现场复现 / 出帧验证（直连或现申请 RTSP）
