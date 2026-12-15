@@ -25,6 +25,10 @@
 | D6 | **CLI / py 接口** | 无法从 CLI 选择软解/帧型，py 无稀疏入口 | CLI 增 `--sw/--decode-mode/--sparse-tail/--keyframe-only`；py `RtspDecoder` 增尾部参数 `sparse_tail`（默认 -1，向后兼容），`decode_mode=2` 自动接稀疏 | `--sw` 50/50；`--keyframe-only` 5 帧 |
 | B1 | **官方 FFmpeg 编译脚本** | 需要可重复构建的昇腾 FFmpeg，且不使用个人 fork | `ffmpeg/ffmpeg_build.ascend.sh` 固定官方 `Ascend/VisionSDK` 补丁 commit + SHA256，生成 `acl_dump.h` include overlay，幂等构建 | `hwaccels=ascend`、`h264/h265/mjpeg_ascend` 齐全，硬解冒烟 rc=0 |
 
+> 补充（容量实测发现）：稀疏模式下帧按 GOP 突发到达，若再叠加 worker 限速，
+> GOP≈1s 时会低于 target_fps（实测约 1fps）；现已在 py 侧对稀疏模式**关闭 worker 限速**，
+> 稳定 ≥target_fps（详见 §6.4）。
+
 关键代码位置：
 - `src/decoder.cpp::read_frame()` — D1/D2/D4/D5 的读包/送包/排空状态机。
 - `src/decoder.cpp::open_stream()` — D3 的 `NOBUFFER` 条件设置。
@@ -133,3 +137,49 @@ export LD_LIBRARY_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib:\
 ```
 
 期望：全解帧数与 `ffprobe -count_frames` 一致；稀疏为“关键帧数 ×（1+tail）”；无花屏、无丢包。
+
+---
+
+## 6. 容量实测记录（target_fps=2，三档模式）
+
+环境：310P3 ×3（device 0/1/2），源为真实 H.265 1920x1080@25fps（GOP≈1s），
+`py_ascend_decoder`，每路唯一 `channel_id`，阶梯“开一路保一路”（不释放），
+每档测 5–8s 各流出帧。工具：`test/capacity_modes.py`。
+
+### 6.1 三档模式 @ 目标 79 路（源集合 = 5 LAN 频道 + 11 WAN 频道）
+
+| 模式 | 活跃 | 硬解 | 软解回退 | 稳定(≥1fps) | 平均fps | 单路解码负载 |
+|------|------|------|----------|-------------|---------|--------------|
+| `decode_mode=0` 全解 | 77 | 74 | 3 | 77 | 2.25 | 25fps（全量） |
+| `decode_mode=1` I/P  | 77 | 74 | 3 | 77 | 2.19 | 25fps（插件忽略 skip_frame，等同全解） |
+| `decode_mode=2` 稀疏 | 77 | 74 | 3 | 77 | 3.23 | ~3fps（关键帧+tail） |
+
+**结论**：现有源下三档**并发最大路数相同（≈74 硬解 / 77 活跃）**，受**源端 RTSP 会话上限**约束，
+而非解码模式。mode1 与 mode0 等价；mode2 单路 VDEC/D2H 负载约为全解的 1/8，NPU 余量更大。
+
+### 6.2 源端会话上限（决定上限的因素）
+
+- 16 条真实 URL（11 WAN + 5 LAN）复用：约 36–38 路后 WAN NVR 返回 `SETUP 500`。
+- 单条 LAN 频道复用（同一 NVR）：约 58 路（该 NVR 总并发上限）。
+- 5 LAN + 11 WAN 混合到 79 路：77 活跃（LAN ~58 + WAN ~21），再高源端报错。
+- 要测“纯 NPU 上限”需本地重推流（当前环境无 mediamtx/RTSP 服务，未做）。
+
+### 6.3 每 device ≈ 24–25 路
+
+74 硬解 / 3 device ≈ 24.7 路/device，与既往“24/device 实时硬解”一致：
+**全解模式已接近 VDEC 实时吞吐上限**；稀疏模式仍有大量余量，仅因源端上限停在 74。
+
+### 6.4 注意事项
+
+- 3 路软解回退为高并发同时初始化的瞬时 VDEC/DVPP 资源竞争（Auto 回退），非模式差异；
+  错峰启动或加大重试可减少。
+- 稀疏模式帧按 GOP 突发到达；已在 py 侧对稀疏模式关闭 worker 限速（否则 GOP≈1s 时被砍到 ~1fps），
+  现稳定 ≥target_fps。
+- `target_fps=2` 指**出帧速率**；高负载下是否实时（无积压）需另测端到端延迟。
+- 复现：
+  ```bash
+  for m in 0 1 2; do
+    python3 test/capacity_modes.py --urls-file temp/rtsp_url --mode $m \
+      --target-fps 2 --devices 0,1,2 --levels 12,24,36,48 --measure 6
+  done
+  ```
