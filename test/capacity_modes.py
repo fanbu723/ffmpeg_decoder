@@ -33,7 +33,7 @@ BUILD = os.path.join(BASE, "build")
 for p in (BUILD, BASE):
     if p not in sys.path:
         sys.path.insert(0, p)
-import py_ascend_decoder  # noqa: E402
+import py_videodec  # noqa: E402
 
 
 def rss_mb():
@@ -63,7 +63,7 @@ def open_one(url, dev, chn, target_fps, mode, out_lk, active, per_dev):
     """构造一路并保持；首次出帧后加入 active（含 dev/chn）。异常计入 per_dev。"""
     dec = None
     try:
-        dec = py_ascend_decoder.RtspDecoder(
+        dec = py_videodec.RtspDecoder(
             url, 0, 10, float(target_fps), 0, dev,
             0, 0, chn, mode, -1)
         if not _first_frame(dec, 12.0):
@@ -144,7 +144,7 @@ def main():
     mode = args.mode
 
     print(f"[容量] mode={mode} target_fps={args.target_fps} devices={devices} "
-          f"levels={levels} urls={len(urls)} 模块={py_ascend_decoder.__file__}", flush=True)
+          f"levels={levels} urls={len(urls)} 模块={py_videodec.__file__}", flush=True)
 
     active = []
     out_lk = threading.Lock()

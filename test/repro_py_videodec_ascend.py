@@ -59,7 +59,7 @@ BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
-import py_ascend_decoder as py_videodec  # noqa: E402  昇腾 FFmpeg 封装，与线上 decoder.py 相同
+import py_videodec  # noqa: E402  昇腾 FFmpeg 封装，与线上 decoder.py 相同
 
 
 def rewrite_url_to_proxy(url, proxy_port):
