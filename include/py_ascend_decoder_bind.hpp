@@ -1,7 +1,7 @@
 // =============================================================
-// py_ascend_decoder_bind.hpp — pybind11 模块 py_ascend_decoder 的 RtspDecoder 声明
+// py_ascend_decoder_bind.hpp — pybind11 模块 py_videodec 的 RtspDecoder 声明
 //
-// 定义 py_ascend_decoder.RtspDecoder（替代旧 py_videodec.so）的类接口；
+// 定义 py_videodec.RtspDecoder 的类接口（产物 py_videodec.so）；
 // 实现见 py_ascend_decoder_bind.cpp，解码核心见 decoder.h / decoder.cpp。
 //
 // 注意：本头依赖 pybind11（py::object / py::gil_scoped_release），

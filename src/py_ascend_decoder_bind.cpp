@@ -1,8 +1,9 @@
 // =============================================================
-// py_ascend_decoder_bind.cpp — pybind11 模块 py_ascend_decoder：RtspDecoder 实现
+// py_ascend_decoder_bind.cpp — pybind11 模块 py_videodec：RtspDecoder 实现
 //
 // 类声明见 py_ascend_decoder_bind.hpp；解码核心见 decoder.h / decoder.cpp。
 // API 兼容旧 py_videodec.so：
+// 产物：build/py_videodec.so（import py_videodec）
 //   frame = decoder.decode_frame()   # numpy uint8 BGR (H, W, 3)，空帧返回 None
 //   decoder.release()
 //
@@ -90,7 +91,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
         worker_max_fps_ = 0.0;
     }
     decoder_->set_verbose(verbose_);
-    decoder_->set_log_prefix("[py_ascend_decoder] ");
+    decoder_->set_log_prefix("[py_videodec] ");
     decoder_->set_max_reconnect(max_reconnect_);
     decoder_->set_backoff_us(1000000);
 
@@ -104,7 +105,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
     }
     if (verbose_) {
         fprintf(stderr,
-                "[py_ascend_decoder] 解码器=%s(%s) 分辨率=%dx%d 输出=%dx%d\n",
+                "[py_videodec] 解码器=%s(%s) 分辨率=%dx%d 输出=%dx%d\n",
                 decoder_->decoder_name(),
                 decoder_->used_hw() ? "hard" : "soft",
                 decoder_->src_width(), decoder_->src_height(),
@@ -258,8 +259,8 @@ std::string RtspDecoder::decoder_name() {
     return decoder_ ? std::string(decoder_->decoder_name()) : std::string("none");
 }
 
-PYBIND11_MODULE(py_ascend_decoder, m) {
-    m.doc() = "昇腾硬解码 py_ascend_decoder 实现（pybind11），替代旧 py_videodec，"
+PYBIND11_MODULE(py_videodec, m) {
+    m.doc() = "昇腾硬解码 py_videodec 实现（pybind11），沿用旧 py_videodec 模块名/API，"
               "修复海康 openUrl 单轨 PLAY 500（不限制 allowed_media_types）";
     m.attr("__version__") = "2.1.0";
 

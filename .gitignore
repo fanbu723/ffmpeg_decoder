@@ -2,8 +2,7 @@ build/
 build_py/
 temp/
 ascend_decoder
-libascend_decoder.so
-py_ascend_decoder*.so
+libvideodec-c++.so
 py_videodec*.so
 captures/
 test_captures/

@@ -5,7 +5,7 @@
 // 按“保存时刻”命名，把画面保存为 JPEG 图片到本地目录。
 //
 // 解码核心（打开/硬解/重连/转换）见 decoder.h / decoder.cpp，
-// 与 py_ascend_decoder 共用；本文件只负责 CLI 参数解析、JPEG 编码与存图。
+// 与 py_videodec 共用；本文件只负责 CLI 参数解析、JPEG 编码与存图。
 //
 // 用法示例：
 //   ascend_decoder -i input.mp4                 # 本地文件，每秒存 1 张
