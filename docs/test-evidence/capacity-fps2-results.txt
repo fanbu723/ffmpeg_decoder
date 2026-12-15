@@ -1,0 +1,153 @@
+# 测试证据摘录（已脱敏：不含 RTSP 地址/凭证/私有 IP/个人路径）
+
+
+## A. 16 条真实源（11 公网+5 局域网）· 三档模式 · target_fps=2 · levels 12,24,36,48
+
+### mode=0  (log: cap_mode0.log)
+
+[RESULT] mode=0 level=12 活跃=12 硬解=12 软解=0 错误=0 无帧=0 稳定(>=1.0fps)=12 零帧=0 平均fps=2.33 RSS=1281MB
+[RESULT] mode=0 level=24 活跃=24 硬解=23 软解=1 错误=0 无帧=0 稳定(>=1.0fps)=24 零帧=0 平均fps=2.05 RSS=1786MB
+[RESULT] mode=0 level=36 活跃=31 硬解=30 软解=1 错误=5 无帧=0 稳定(>=1.0fps)=30 零帧=0 平均fps=1.92 RSS=2161MB
+[RESULT] mode=0 level=48 活跃=36 硬解=35 软解=1 错误=12 无帧=0 稳定(>=1.0fps)=34 零帧=0 平均fps=1.98 RSS=2464MB
+[DONE] mode=0 最终硬解=35 软解=1 错误=12 无帧=0 RSS增长=2286MB
+[错误样例] InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1
+
+### mode=1  (log: cap_mode1.log)
+
+[RESULT] mode=1 level=12 活跃=12 硬解=12 软解=0 错误=0 无帧=0 稳定(>=1.0fps)=12 零帧=0 平均fps=2.30 RSS=1279MB
+[RESULT] mode=1 level=24 活跃=24 硬解=23 软解=1 错误=0 无帧=0 稳定(>=1.0fps)=24 零帧=0 平均fps=2.01 RSS=1745MB
+[RESULT] mode=1 level=36 活跃=31 硬解=30 软解=1 错误=5 无帧=0 稳定(>=1.0fps)=30 零帧=0 平均fps=2.03 RSS=2151MB
+[RESULT] mode=1 level=48 活跃=36 硬解=35 软解=1 错误=12 无帧=0 稳定(>=1.0fps)=35 零帧=0 平均fps=2.08 RSS=2435MB
+[DONE] mode=1 最终硬解=35 软解=1 错误=12 无帧=0 RSS增长=2280MB
+[错误样例] InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1
+
+### mode=2（稀疏限速修复后）  (log: cap_mode2b.log)
+
+[RESULT] mode=2 level=12 活跃=12 硬解=12 软解=0 错误=0 无帧=0 稳定(>=1.0fps)=12 零帧=0 平均fps=2.73 RSS=1279MB
+[RESULT] mode=2 level=24 活跃=24 硬解=23 软解=1 错误=0 无帧=0 稳定(>=1.0fps)=23 零帧=0 平均fps=2.73 RSS=1744MB
+[RESULT] mode=2 level=36 活跃=33 硬解=32 软解=1 错误=3 无帧=0 稳定(>=1.0fps)=31 零帧=0 平均fps=2.84 RSS=2239MB
+[RESULT] mode=2 level=48 活跃=38 硬解=37 软解=1 错误=10 无帧=0 稳定(>=1.0fps)=35 零帧=0 平均fps=2.85 RSS=2524MB
+[DONE] mode=2 最终硬解=37 软解=1 错误=10 无帧=0 RSS增长=2391MB
+[错误样例] InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1
+
+
+## B. 单条局域网源复用（同 NVR）· mode=0
+
+### levels 16,24,32,48  (log: cap_lan_m0.log)
+
+[RESULT] mode=0 level=16 活跃=16 硬解=16 软解=0 错误=0 无帧=0 稳定(>=1.0fps)=16 零帧=0 平均fps=2.37 RSS=1427MB
+[RESULT] mode=0 level=24 活跃=24 硬解=23 软解=1 错误=0 无帧=0 稳定(>=1.0fps)=24 零帧=0 平均fps=2.29 RSS=1800MB
+[RESULT] mode=0 level=32 活跃=32 硬解=31 软解=1 错误=0 无帧=0 稳定(>=1.0fps)=32 零帧=0 平均fps=2.33 RSS=2268MB
+[RESULT] mode=0 level=48 活跃=48 硬解=45 软解=3 错误=0 无帧=0 稳定(>=1.0fps)=48 零帧=0 平均fps=2.32 RSS=3118MB
+[DONE] mode=0 最终硬解=45 软解=3 错误=0 无帧=0 RSS增长=2964MB
+
+### levels 60,72  (log: cap_lan_m0b.log)
+
+[RESULT] mode=0 level=60 活跃=58 硬解=55 软解=3 错误=2 无帧=0 稳定(>=1.0fps)=58 零帧=0 平均fps=2.28 RSS=2960MB
+[RESULT] mode=0 level=72 活跃=58 硬解=55 软解=3 错误=14 无帧=0 稳定(>=1.0fps)=58 零帧=0 平均fps=2.32 RSS=2843MB
+[DONE] mode=0 最终硬解=55 软解=3 错误=14 无帧=0 RSS增长=2740MB
+[错误样例] InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1
+
+
+## C. 单条局域网源复用 · mode=2（稀疏）
+
+### levels 48,60,72  (log: cap_lan_m2.log)
+
+[RESULT] mode=2 level=48 活跃=48 硬解=45 软解=3 错误=0 无帧=0 稳定(>=1.0fps)=48 零帧=0 平均fps=2.92 RSS=2551MB
+[RESULT] mode=2 level=60 活跃=57 硬解=54 软解=3 错误=3 无帧=0 稳定(>=1.0fps)=57 零帧=0 平均fps=2.70 RSS=2962MB
+[RESULT] mode=2 level=72 活跃=57 硬解=54 软解=3 错误=15 无帧=0 稳定(>=1.0fps)=57 零帧=0 平均fps=2.83 RSS=3110MB
+[DONE] mode=2 最终硬解=54 软解=3 错误=15 无帧=0 RSS增长=2979MB
+[错误样例] InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1
+
+
+## D. 混合源（5 局域网频道 + 11 公网频道）· 三档模式 @ 79 路
+
+### mode=0  (log: cap_mix_m0.log)
+
+[RESULT] mode=0 level=72 活跃=70 硬解=67 软解=3 错误=2 无帧=0 稳定(>=1.0fps)=70 零帧=0 平均fps=2.32 RSS=3367MB
+[RESULT] mode=0 level=79 活跃=77 硬解=74 软解=3 错误=2 无帧=0 稳定(>=1.0fps)=77 零帧=0 平均fps=2.25 RSS=3687MB
+[DONE] mode=0 最终硬解=74 软解=3 错误=2 无帧=0 RSS增长=3552MB
+[错误样例] InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1
+
+### mode=1  (log: cap_mix_m1.log)
+
+[RESULT] mode=1 level=79 活跃=77 硬解=74 软解=3 错误=2 无帧=0 稳定(>=1.0fps)=77 零帧=0 平均fps=2.19 RSS=3643MB
+[DONE] mode=1 最终硬解=74 软解=3 错误=2 无帧=0 RSS增长=3449MB
+[错误样例] InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1
+
+### mode=2  (log: cap_mix_m2.log)
+
+[RESULT] mode=2 level=79 活跃=77 硬解=74 软解=3 错误=2 无帧=0 稳定(>=1.0fps)=77 零帧=0 平均fps=3.23 RSS=3576MB
+[DONE] mode=2 最终硬解=74 软解=3 错误=2 无帧=0 RSS增长=3384MB
+[错误样例] InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1
+
+
+## E. 干净 channel（--channel-base 100）· 3 芯 79 路 · mode=0
+
+### devices 0,1,2  (log: cap_dev3_base100.log)
+
+[RESULT] mode=0 level=79 活跃=79 硬解=79 软解=0 错误=0 稳定(>=1.0fps)=79 零帧=0 平均fps=2.21 RSS=3610MB | dev0:hw27/sw0/err0 dev1:hw26/sw0/err0 dev2:hw26/sw0/err0
+[DONE] mode=0 硬解=79 软解=0 错误=0 RSS增长=3484MB | dev0:hw27/sw0/err0 dev1:hw26/sw0/err0 dev2:hw26/sw0/err0
+
+
+## F. 单芯片阶梯 · mode=0 · channel-base 0（除注明）
+
+### dev0 levels 24,28,32,36  (log: cap_dev0_m0.log)
+
+[RESULT] mode=0 level=24 活跃=24 硬解=24 软解=0 错误=0 稳定(>=1.0fps)=24 零帧=0 平均fps=2.25 RSS=1696MB | dev0:hw24/sw0/err0
+[RESULT] mode=0 level=28 活跃=28 硬解=28 软解=0 错误=0 稳定(>=1.0fps)=28 零帧=0 平均fps=2.30 RSS=1929MB | dev0:hw28/sw0/err0
+[RESULT] mode=0 level=32 活跃=32 硬解=32 软解=0 错误=0 稳定(>=1.0fps)=32 零帧=0 平均fps=2.29 RSS=2163MB | dev0:hw32/sw0/err0
+[RESULT] mode=0 level=36 活跃=36 硬解=36 软解=0 错误=0 稳定(>=1.0fps)=36 零帧=0 平均fps=2.30 RSS=2397MB | dev0:hw36/sw0/err0
+[DONE] mode=0 硬解=36 软解=0 错误=0 RSS增长=2222MB | dev0:hw36/sw0/err0
+
+### dev0 levels 40,48  (log: cap_dev0_4048.log)
+
+[RESULT] mode=0 level=40 活跃=40 硬解=40 软解=0 错误=0 稳定(>=1.0fps)=40 零帧=0 平均fps=2.32 RSS=2172MB | dev0:hw40/sw0/err0
+[RESULT] mode=0 level=48 活跃=48 硬解=48 软解=0 错误=0 稳定(>=1.0fps)=48 零帧=0 平均fps=2.30 RSS=2704MB | dev0:hw48/sw0/err0
+[DONE] mode=0 硬解=48 软解=0 错误=0 RSS增长=2552MB | dev0:hw48/sw0/err0
+
+### dev0 levels 56,64,72 (base100)  (log: cap_dev0_5672.log)
+
+[RESULT] mode=0 level=56 活跃=56 硬解=56 软解=0 错误=0 稳定(>=1.0fps)=56 零帧=0 平均fps=2.31 RSS=2832MB | dev0:hw56/sw0/err0
+[RESULT] mode=0 level=64 活跃=64 硬解=64 软解=0 错误=0 稳定(>=1.0fps)=64 零帧=0 平均fps=2.28 RSS=3289MB | dev0:hw64/sw0/err0
+[RESULT] mode=0 level=72 活跃=72 硬解=72 软解=0 错误=0 稳定(>=1.0fps)=72 零帧=0 平均fps=2.23 RSS=3745MB | dev0:hw72/sw0/err0
+[DONE] mode=0 硬解=72 软解=0 错误=0 RSS增长=3545MB | dev0:hw72/sw0/err0
+
+### dev1 levels 24,28,32,36 (base0, 见 F-02)  (log: cap_dev1_m0.log)
+
+[RESULT] mode=0 level=24 活跃=24 硬解=21 软解=3 错误=0 稳定(>=1.0fps)=24 零帧=0 平均fps=2.32 RSS=1733MB | dev1:hw21/sw3/err0
+[RESULT] mode=0 level=28 活跃=28 硬解=25 软解=3 错误=0 稳定(>=1.0fps)=28 零帧=0 平均fps=2.33 RSS=1968MB | dev1:hw25/sw3/err0
+[RESULT] mode=0 level=32 活跃=32 硬解=29 软解=3 错误=0 稳定(>=1.0fps)=32 零帧=0 平均fps=2.29 RSS=2215MB | dev1:hw29/sw3/err0
+[RESULT] mode=0 level=36 活跃=36 硬解=32 软解=4 错误=0 稳定(>=1.0fps)=36 零帧=0 平均fps=2.32 RSS=2449MB | dev1:hw32/sw4/err0
+[DONE] mode=0 硬解=32 软解=4 错误=0 RSS增长=2319MB | dev1:hw32/sw4/err0
+
+### dev1 levels 24,32 (base100, 见 F-02 复测)  (log: cap_dev1_base100.log)
+
+[RESULT] mode=0 level=24 活跃=24 硬解=24 软解=0 错误=0 稳定(>=1.0fps)=24 零帧=0 平均fps=2.37 RSS=1673MB | dev1:hw24/sw0/err0
+[RESULT] mode=0 level=32 活跃=32 硬解=32 软解=0 错误=0 稳定(>=1.0fps)=32 零帧=0 平均fps=2.34 RSS=2138MB | dev1:hw32/sw0/err0
+[DONE] mode=0 硬解=32 软解=0 错误=0 RSS增长=1962MB | dev1:hw32/sw0/err0
+
+### dev2 levels 24,28,32,36  (log: cap_dev2_m0.log)
+
+[RESULT] mode=0 level=24 活跃=24 硬解=24 软解=0 错误=0 稳定(>=1.0fps)=24 零帧=0 平均fps=2.38 RSS=1692MB | dev2:hw24/sw0/err0
+[RESULT] mode=0 level=28 活跃=28 硬解=28 软解=0 错误=0 稳定(>=1.0fps)=28 零帧=0 平均fps=2.33 RSS=1911MB | dev2:hw28/sw0/err0
+[RESULT] mode=0 level=32 活跃=32 硬解=32 软解=0 错误=0 稳定(>=1.0fps)=32 零帧=0 平均fps=2.38 RSS=2156MB | dev2:hw32/sw0/err0
+[RESULT] mode=0 level=36 活跃=36 硬解=36 软解=0 错误=0 稳定(>=1.0fps)=36 零帧=0 平均fps=2.29 RSS=2397MB | dev2:hw36/sw0/err0
+[DONE] mode=0 硬解=36 软解=0 错误=0 RSS增长=2244MB | dev2:hw36/sw0/err0
+
+
+## G. 其他辅助
+
+### devices 0,1 levels 32,48,58 mode0  (log: cap_d01_m0.log)
+
+[RESULT] mode=0 level=32 活跃=32 硬解=29 软解=3 错误=0 无帧=0 稳定(>=1.0fps)=32 零帧=0 平均fps=2.33 RSS=1988MB
+[RESULT] mode=0 level=48 活跃=48 硬解=45 软解=3 错误=0 无帧=0 稳定(>=1.0fps)=48 零帧=0 平均fps=2.29 RSS=2840MB
+[RESULT] mode=0 level=58 活跃=58 硬解=55 软解=3 错误=0 无帧=0 稳定(>=1.0fps)=58 零帧=0 平均fps=2.28 RSS=3429MB
+[DONE] mode=0 最终硬解=55 软解=3 错误=0 无帧=0 RSS增长=3277MB
+
+### 5 局域网源 levels 64,80 mode0（单NVR总并发上限~58）  (log: cap_lan5_m0.log)
+
+[RESULT] mode=0 level=64 活跃=58 硬解=55 软解=3 错误=6 无帧=0 稳定(>=1.0fps)=58 零帧=0 平均fps=2.29 RSS=2923MB
+[RESULT] mode=0 level=80 活跃=58 硬解=55 软解=3 错误=22 无帧=0 稳定(>=1.0fps)=58 零帧=0 平均fps=2.29 RSS=2937MB
+[DONE] mode=0 最终硬解=55 软解=3 错误=22 无帧=0 RSS增长=2793MB
+[错误样例] InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1 | InitRtspClientInstance failed, errCode=1

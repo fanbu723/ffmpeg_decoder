@@ -142,6 +142,10 @@ export LD_LIBRARY_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib:\
 
 ## 6. 容量实测记录（target_fps=2，三档模式）
 
+> 完整测试报告（范围/环境/命令/失败与异常/未覆盖项/结论）见
+> [`test-report-fps2-capacity.md`](test-report-fps2-capacity.md)，脱敏证据见
+> [`test-evidence/capacity-fps2-results.txt`](test-evidence/capacity-fps2-results.txt)。
+
 环境：310P3 ×3（device 0/1/2），源为真实 H.265 1920x1080@25fps（GOP≈1s），
 `py_ascend_decoder`，每路唯一 `channel_id`，阶梯“开一路保一路”（不释放），
 每档测 5–8s 各流出帧。工具：`test/capacity_modes.py`。
