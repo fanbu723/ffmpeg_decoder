@@ -18,17 +18,37 @@
 #   build/libvideodec-c++.so    共享解码核心（cli / py 均链接它，外部 C++ 也可链接）
 #   build/py_videodec.so        pybind11 模块（import py_videodec）
 #
-# CLI/lib 构建可用系统 FFmpeg；py 模块须在昇腾容器内
-# （如 nofar8.3RC1-20260811-df，链接 /app/ffmpeg-ascend）：
-#   - python3 + numpy + pybind11（pip install pybind11）
-#   - 昇腾 FFmpeg：/app/ffmpeg-ascend（含 h264_ascend/h265_ascend 硬解）
-#   - gcc / cmake
+# FFmpeg 选择顺序（含 h264_ascend/h265_ascend 的昇腾 FFmpeg，可用
+# ffmpeg/ffmpeg_build.ascend.sh 编译）：
+#   ASCEND_FFMPEG_PREFIX → /app/ffmpeg-ascend → temp/ffmpeg/build/ffmpeg-ascend
+#   都找不到时：cli/lib 回退系统 FFmpeg，py 模块报错退出。
+# py 模块另需：python3 + numpy + pybind11（pip install pybind11）、gcc / cmake。
 # =============================================================
 set -e
 cd "$(dirname "$0")"
 
+# 选择昇腾 FFmpeg（目录需含 lib/pkgconfig）；required=1 时找不到则失败。
+resolve_ffmpeg() {
+    local required="${1:-0}" cand
+    for cand in "${ASCEND_FFMPEG_PREFIX:-}" /app/ffmpeg-ascend \
+                "${PWD}/temp/ffmpeg/build/ffmpeg-ascend"; do
+        [ -n "$cand" ] || continue
+        [ -d "$cand/lib/pkgconfig" ] || continue
+        export PKG_CONFIG_PATH="${cand}/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        echo "==> 使用 FFmpeg: ${cand}"
+        return 0
+    done
+    if [ "${required}" = "1" ]; then
+        echo "ERROR: 找不到昇腾 FFmpeg（ASCEND_FFMPEG_PREFIX / /app/ffmpeg-ascend / temp/ffmpeg/build/ffmpeg-ascend）" >&2
+        return 1
+    fi
+    echo "==> 未找到昇腾 FFmpeg，回退系统 pkg-config FFmpeg"
+    return 0
+}
+
 build_lib() {
     echo "==> 构建共享库: libvideodec-c++.so"
+    resolve_ffmpeg 0
     rm -rf build/cpp
     # 显式关掉 py 模块：避免默认 ON 的 option 让本构建也去要 pybind11
     cmake -B build/cpp -S . -DBUILD_PY_MODULE=OFF -DASCEND_OUTPUT_DIR="${PWD}/build"
@@ -38,6 +58,7 @@ build_lib() {
 
 build_cli() {
     echo "==> 构建 CLI: ascend_decoder + libvideodec-c++.so"
+    resolve_ffmpeg 0
     rm -rf build/cpp
     # 显式关掉 py 模块：避免默认 ON 的 option 让 CLI 构建也去要 pybind11
     cmake -B build/cpp -S . -DBUILD_PY_MODULE=OFF -DASCEND_OUTPUT_DIR="${PWD}/build"
@@ -48,11 +69,7 @@ build_cli() {
 build_py() {
     echo "==> 构建 Python 模块: py_videodec.so + libvideodec-c++.so"
     PYBIND11_DIR="$(python3 -m pybind11 --cmakedir)"
-    # 默认用容器内 /app/ffmpeg-ascend；可用 ASCEND_FFMPEG_PREFIX 指向
-    # ffmpeg/ffmpeg_build.ascend.sh 编出的 temp/ffmpeg/build/ffmpeg-ascend。
-    ASCEND_FFMPEG_PREFIX="${ASCEND_FFMPEG_PREFIX:-/app/ffmpeg-ascend}"
-    echo "==> 使用 FFmpeg: ${ASCEND_FFMPEG_PREFIX}"
-    export PKG_CONFIG_PATH="${ASCEND_FFMPEG_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+    resolve_ffmpeg 1 || exit 1
 
     rm -rf build/py
     cmake -B build/py -S . \
@@ -64,7 +81,7 @@ build_py() {
     echo "============================================================"
     echo "产物: ${PWD}/build/py_videodec.so, ${PWD}/build/libvideodec-c++.so"
     echo "部署：两者一起拷贝到盒子上（libvideodec-c++.so 须与 py_videodec.so 同目录），"
-    echo "      并确保 LD_LIBRARY_PATH 含 /app/ffmpeg-ascend/lib 与昇腾运行库。"
+    echo "      并确保 LD_LIBRARY_PATH 含所用 FFmpeg 的 lib 与昇腾运行库。"
     echo "============================================================"
 }
 
