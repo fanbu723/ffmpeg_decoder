@@ -83,6 +83,11 @@ RtspDecoder::RtspDecoder(const std::string& url,
     if (decode_mode_ == 2) {
         decoder_->set_target_fps(target_fps_);
         decoder_->set_keyframe_only(true, sparse_tail_);
+        // 稀疏模式已由“关键帧+tail”限制解码帧数，且帧按 GOP 突发到达；
+        // 若再叠加 worker 限速，会把同一突发里的第 2/3 帧也砍掉（实测
+        // GOP≈1s 时低于 target_fps，仅 ~1fps）。故稀疏模式关闭 worker 限速，
+        // 由稀疏自然帧率（≈ceil(target_fps×GOP)+1 每 GOP）输出。
+        worker_max_fps_ = 0.0;
     }
     decoder_->set_verbose(verbose_);
     decoder_->set_log_prefix("[py_ascend_decoder] ");
