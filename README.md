@@ -24,7 +24,7 @@
 - CMake >= 3.10，GCC（C++14）
 - 昇腾硬解需 FFmpeg 已编译昇腾支持（含 `h264_ascend` / `h265_ascend` 解码器）
 
-Ubuntu 安装 FFmpeg 开发库：
+Ubuntu 安装 FFmpeg 开发库（仅系统 FFmpeg/软解构建；硬解需下方 FFmpeg-Ascend）：
 
 ```bash
 apt install -y libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
@@ -60,6 +60,28 @@ g++ -std=c++14 -I include -L build your_app.cpp -o your_app \
 > 注意：`ascend_decoder` 与 `py_videodec.so` 均链接 `libvideodec-c++.so`，
 > 部署/运行时应让该库与可执行文件同目录（程序已带 `$ORIGIN` RPATH），
 > 或将其加入 `LD_LIBRARY_PATH`。
+
+### 昇腾 FFmpeg（FFmpeg-Ascend）编译
+
+硬解需 FFmpeg 带 `h264_ascend` / `h265_ascend`。可用仓库脚本从官方来源（Ascend/VisionSDK）编译：
+
+```bash
+bash ffmpeg/ffmpeg_build.ascend.sh                           # 产物：temp/ffmpeg/build/ffmpeg-ascend/
+bash ffmpeg/ffmpeg_build.ascend.sh --sample /tmp/test.h264  # 可选：硬解冒烟
+```
+
+`build.sh` 会自动按顺序查找 FFmpeg：`ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` →
+`temp/ffmpeg/build/ffmpeg-ascend`；都找不到时 `cli/lib` 回退系统 FFmpeg、`py` 报错。
+也可手动指定：
+
+```bash
+export PKG_CONFIG_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib/pkgconfig"
+bash build.sh cli
+ASCEND_FFMPEG_PREFIX="$PWD/temp/ffmpeg/build/ffmpeg-ascend" bash build.sh py
+```
+
+运行时将 `temp/ffmpeg/build/ffmpeg-ascend/lib` 与昇腾运行库加入 `LD_LIBRARY_PATH`（见「运行依赖」）。
+容器内若已有 `/app/ffmpeg-ascend`，无需重编。
 
 ## 快速开始
 
@@ -254,7 +276,7 @@ bash build.sh py
 ### 运行依赖
 
 - `LD_LIBRARY_PATH` 需含：`/app/ffmpeg-ascend/lib`、昇腾运行库
-  （容器内先 `source /home/supervisor/Ascend/ascend-toolkit/set_env.sh`）。
+  （容器内先 `source "$ASCEND_TOOLKIT_HOME/set_env.sh"`）。
 - `PYTHONPATH` 需含模块所在目录。
 - 解码器选择环境变量 `PY_VIDEODEC_DECODER`：`auto`（默认，硬解优先、失败回退软解）/
   `hw`（强制硬解）/ `sw`（强制软解）。
@@ -419,18 +441,22 @@ ascend_decoder/
 ├── CMakeLists.txt                # CMake 构建配置（含 libvideodec-c++.so 共享库）
 ├── build.sh                      # 一键构建脚本（cli / lib / py / all）
 ├── docs/
-│   └── optimization-roadmap.md   # 优化路线图（已完成 / 后续规划 / 提交规范）
+│   ├── optimization-roadmap.md   # 优化路线图（前后对比 / 后续规划 / 提交规范）
+│   ├── test-report-fps2-capacity.md  # fps=2 三档模式容量测试报告
+│   └── test-evidence/
+│       └── capacity-fps2-results.txt # 测试证据摘录（已脱敏）
 ├── ffmpeg/
 │   └── ffmpeg_build.ascend.sh    # 昇腾官方 FFmpeg 编译脚本（n4.4.1 + 官方补丁）
 ├── test/                         # 测试 / 压测脚本
 │   ├── stress_decode.py          #   多路压测 + 断流注入 + RSS 观测
 │   ├── repro_py_videodec_ascend.py  #   现场复现 / 出帧验证（直连或现申请 RTSP）
-│   └── probe_hw_concurrency.py   #   硬解通道容量探针（并发 / 阶梯保持 / channel_id 验证）
+│   ├── probe_hw_concurrency.py   #   硬解通道容量探针（并发 / 阶梯保持 / channel_id 验证）
+│   └── capacity_modes.py         #   fps 定值下三档 decode_mode 容量测试（每 device 分布）
 ├── build/                        # 构建目录（不纳入版本管理）
 │   ├── cpp/                      #   cli / lib 的 CMake 构建树
 │   ├── py/                       #   py 模块的 CMake 构建树
 │   ├── ascend_decoder            #   CLI 可执行文件
-│   ├── libvideodec-c++.so      #   共享解码核心
-│   └── py_videodec.so      #   pybind11 模块
+│   ├── libvideodec-c++.so        #   共享解码核心（C++ 链接）
+│   └── py_videodec.so            #   pybind11 模块（import py_videodec）
 └── README.md
 ```

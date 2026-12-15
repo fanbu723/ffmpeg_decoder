@@ -38,7 +38,7 @@
 
 ## 5. 命令与结果
 
-**统一前置**（执行目录：仓库根目录；需已 `bash build.sh py` 生成 `build/py_ascend_decoder.so`）：
+**统一前置**（执行目录：仓库根目录；需已 `bash build.sh py` 生成 `build/py_videodec.so`）：
 
 ```bash
 export LD_LIBRARY_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib:<ASCEND_TOOLKIT>/lib64:<ASCEND_TOOLKIT>/runtime/lib64:${LD_LIBRARY_PATH:-}"

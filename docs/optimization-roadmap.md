@@ -1,6 +1,6 @@
 # 昇腾解码优化路线图（Ascend Decoder Optimization Roadmap）
 
-本文件集中记录 `ascend_decoder` / `py_videodec` 的性能与健壮性优化：
+本文件集中记录 `ascend_decoder` / `py_ascend_decoder` 的性能与健壮性优化：
 **已完成**、**后续规划**、**已知问题**、**提交规范** 与 **验证命令**。
 新增/调整优化项时请同步更新本文件，保持“计划—实现—验证”可追溯。
 
@@ -126,10 +126,11 @@ export PKG_CONFIG_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib/pkgconfig"
 bash build.sh cli
 ASCEND_FFMPEG_PREFIX="$PWD/temp/ffmpeg/build/ffmpeg-ascend" bash build.sh py
 
-# 运行时库路径
+# 运行时库路径（ASCEND_TOOLKIT_HOME 默认 /usr/local/Ascend/ascend-toolkit/latest）
+ASCEND_TOOLKIT_HOME="${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}"
 export LD_LIBRARY_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib:\
-/home/supervisor/Ascend/ascend-toolkit/latest/lib64:\
-/home/supervisor/Ascend/ascend-toolkit/latest/runtime/lib64:${LD_LIBRARY_PATH:-}"
+${ASCEND_TOOLKIT_HOME}/lib64:\
+${ASCEND_TOOLKIT_HOME}/runtime/lib64:${LD_LIBRARY_PATH:-}"
 
 # 全解（出帧完整性）
 ./build/ascend_decoder -i sample.mp4 --hw -f 0 -n 0 -o /tmp/out
@@ -153,7 +154,7 @@ export LD_LIBRARY_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib:\
 > [`test-evidence/capacity-fps2-results.txt`](test-evidence/capacity-fps2-results.txt)。
 
 环境：310P3 ×3（device 0/1/2），源为真实 H.265 1920x1080@25fps（GOP≈1s），
-`py_videodec`，每路唯一 `channel_id`，阶梯“开一路保一路”（不释放），
+`py_ascend_decoder`，每路唯一 `channel_id`，阶梯“开一路保一路”（不释放），
 每档测 5–8s 各流出帧。工具：`test/capacity_modes.py`。
 
 ### 6.1 三档模式 @ 目标 79 路（源集合 = 5 LAN 频道 + 11 WAN 频道）
