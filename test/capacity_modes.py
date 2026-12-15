@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 多路容量测试：在固定 target_fps 下，比较 decode_mode 三档（全解 / I-P / 稀疏）
-同时可稳定硬解的路数。
+同时可稳定硬解的路数，并给出**每个 device 的硬解/软解回退分布**。
 
 背景：昇腾插件忽略 skip_frame，decode_mode=0 与 1 在硬解上等价（都全量解 25fps），
 decode_mode=2 走解复用层稀疏（关键帧 + tail 个 P 帧），大幅降低 VDEC/D2H 负载。
 
 做法：阶梯“开一路保一路”（全程不释放），同一 device 各路分配递增 channel_id
 （避免默认 channel 0 冲突）；每加一批后各流并行取帧 W 秒，统计
-“硬解路数 / 稳定出帧路数 / 平均帧率 / 错误数”，用于判定该模式的容量拐点。
+“硬解路数 / 稳定出帧路数 / 平均帧率 / 错误数”及**每 device 明细**。
 
 用法：
   export LD_LIBRARY_PATH=<ffmpeg-ascend>/lib:<ascend-toolkit>/lib64:<...>/runtime/lib64
@@ -17,9 +17,9 @@ decode_mode=2 走解复用层稀疏（关键帧 + tail 个 P 帧），大幅降�
       --mode 2 --target-fps 2 --devices 0,1,2 --levels 12,24,36,48 \
       --settle 4 --measure 6 --min-fps 1.0
 
-  # 依次跑三档
-  for m in 0 1 2; do python3 test/capacity_modes.py --urls-file temp/rtsp_url \
-      --mode $m --levels 12,24,36,48 --measure 6; done
+  # 单芯片上限（逐芯片单独测）
+  python3 test/capacity_modes.py --urls-file temp/rtsp_url --mode 0 \
+      --devices 0 --levels 20,24,28,32 --measure 6
 """
 import argparse
 import os
@@ -59,27 +59,26 @@ def _first_frame(dec, timeout):
     return False
 
 
-def open_one(url, dev, chn, target_fps, mode, out_lk, active, stat):
-    """构造一路并保持；首次出帧后加入 active。异常计入 stat。"""
+def open_one(url, dev, chn, target_fps, mode, out_lk, active, per_dev):
+    """构造一路并保持；首次出帧后加入 active（含 dev/chn）。异常计入 per_dev。"""
     dec = None
-    t0 = time.time()
     try:
         dec = py_ascend_decoder.RtspDecoder(
             url, 0, 10, float(target_fps), 0, dev,
             0, 0, chn, mode, -1)
         if not _first_frame(dec, 12.0):
-            stat["no_frame"] += 1
+            with out_lk:
+                per_dev[dev]["no_frame"] += 1
             dec.release()
             return
         hw = dec.used_hw()
-        name = dec.decoder_name()
         with out_lk:
-            active.append(dec)
-        stat["hw"] += 1 if hw else 0
-        stat["sw"] += 0 if hw else 1
+            active.append((dec, dev, chn, hw))
+            per_dev[dev]["hw" if hw else "sw"] += 1
     except Exception as e:  # noqa: BLE001
-        stat["err"] += 1
-        stat["errmsg"].append(str(e)[:80])
+        with out_lk:
+            per_dev[dev]["err"] += 1
+            per_dev[dev]["errmsg"].append(str(e)[:60])
         if dec is not None:
             try:
                 dec.release()
@@ -101,8 +100,25 @@ def measure_one(dec, seconds):
 
 
 def measure_all(active, seconds):
-    with ThreadPoolExecutor(max_workers=max(1, len(active))) as ex:
-        return list(ex.map(lambda d: measure_one(d, seconds), active))
+    decs = [t[0] for t in active]
+    if not decs:
+        return []
+    with ThreadPoolExecutor(max_workers=len(decs)) as ex:
+        return list(ex.map(lambda d: measure_one(d, seconds), decs))
+
+
+def dev_str(per_dev):
+    parts = []
+    for d in sorted(per_dev):
+        s = per_dev[d]
+        parts.append(f"dev{d}:hw{s['hw']}/sw{s['sw']}/err{s['err']}"
+                     + (f"/nofrm{s['no_frame']}" if s['no_frame'] else ""))
+    return " ".join(parts)
+
+
+def new_per_dev(devices):
+    return {d: {"hw": 0, "sw": 0, "err": 0, "no_frame": 0, "errmsg": []}
+            for d in devices}
 
 
 def main():
@@ -116,6 +132,8 @@ def main():
     ap.add_argument("--measure", type=float, default=6.0)
     ap.add_argument("--min-fps", type=float, default=1.0)
     ap.add_argument("--open-workers", type=int, default=8)
+    ap.add_argument("--channel-base", type=int, default=0,
+                    help="每 device 起始 channel_id（用于避开疑似泄漏的低位通道）")
     args = ap.parse_args()
 
     urls = [l.strip() for l in open(args.urls_file, encoding="utf-8") if l.strip()]
@@ -130,14 +148,13 @@ def main():
 
     active = []
     out_lk = threading.Lock()
-    next_chn = {d: 0 for d in devices}
-    stat = {"hw": 0, "sw": 0, "err": 0, "no_frame": 0, "errmsg": []}
+    per_dev = new_per_dev(devices)
+    next_chn = {d: args.channel_base for d in devices}
     rss0 = rss_mb()
     global_idx = 0
 
     try:
         for lvl in levels:
-            # 补足到 lvl 路
             todo = []
             while len(active) + len(todo) < lvl and global_idx < lvl:
                 dev = devices[global_idx % len(devices)]
@@ -150,9 +167,9 @@ def main():
                 print(f"  [opening] +{len(todo)} 路 (目标 {lvl}) ...", flush=True)
                 with ThreadPoolExecutor(max_workers=min(args.open_workers, len(todo))) as ex:
                     futs = [ex.submit(open_one, u, d, c, args.target_fps, mode,
-                                      out_lk, active, stat) for (u, d, c) in todo]
-                    for _ in futs:
-                        _.result()
+                                      out_lk, active, per_dev) for (u, d, c) in todo]
+                    for f in futs:
+                        f.result()
             time.sleep(args.settle)
 
             n = len(active)
@@ -161,20 +178,28 @@ def main():
             ok = sum(1 for f in fps if f >= args.min_fps)
             zero = sum(1 for f in fps if f <= 0.0)
             avg = (sum(fps) / len(fps)) if fps else 0.0
-            rss = rss_mb()
-            print(f"[RESULT] mode={mode} level={lvl} 活跃={n} 硬解={stat['hw']} 软解={stat['sw']} "
-                  f"错误={stat['err']} 无帧={stat['no_frame']} 稳定(>={args.min_fps:.1f}fps)={ok} "
-                  f"零帧={zero} 平均fps={avg:.2f} RSS={rss:.0f}MB", flush=True)
+            hw_n = sum(s["hw"] for s in per_dev.values())
+            sw_n = sum(s["sw"] for s in per_dev.values())
+            err_n = sum(s["err"] for s in per_dev.values())
+            print(f"[RESULT] mode={mode} level={lvl} 活跃={n} 硬解={hw_n} 软解={sw_n} "
+                  f"错误={err_n} 稳定(>={args.min_fps:.1f}fps)={ok} 零帧={zero} "
+                  f"平均fps={avg:.2f} RSS={rss_mb():.0f}MB | {dev_str(per_dev)}", flush=True)
     finally:
-        for d in active:
+        for t in active:
             try:
-                d.release()
+                t[0].release()
             except Exception:
                 pass
-        print(f"[DONE] mode={mode} 最终硬解={stat['hw']} 软解={stat['sw']} 错误={stat['err']} "
-              f"无帧={stat['no_frame']} RSS增长={rss_mb()-rss0:.0f}MB", flush=True)
-        if stat["errmsg"]:
-            print("[错误样例] " + " | ".join(stat["errmsg"][:5]), flush=True)
+        hw_n = sum(s["hw"] for s in per_dev.values())
+        sw_n = sum(s["sw"] for s in per_dev.values())
+        err_n = sum(s["err"] for s in per_dev.values())
+        print(f"[DONE] mode={mode} 硬解={hw_n} 软解={sw_n} 错误={err_n} "
+              f"RSS增长={rss_mb()-rss0:.0f}MB | {dev_str(per_dev)}", flush=True)
+        em = []
+        for d in sorted(per_dev):
+            em += per_dev[d]["errmsg"]
+        if em:
+            print("[错误样例] " + " | ".join(em[:5]), flush=True)
 
 
 if __name__ == "__main__":
