@@ -12,29 +12,35 @@
 
 ## 1. 已完成优化
 
+> 基线：`origin/ascend-ffmpeg`（`6e020cc`）→ 当前；代码改动约 **+577 / −21 行**（不含文档/测试）。
 > 说明：昇腾插件 `ascend_dec.c` 实现了自定义的 `receive_frame`（自拉包的阻塞循环），
 > 且**未实现 `skip_frame`/`AVDISCARD`**。多项优化都围绕这一特性设计。
 
-| # | 优化 | 问题 / 动机 | 方案 | 验证 |
-|---|------|-------------|------|------|
-| D1 | **EOF flush 排空尾帧** | 异步 VDEC 解出的帧滞留在内部队列，旧实现遇 `av_read_frame` EOF 直接关流，尾帧全丢（曾出现插件“出 49 帧”、应用“解码 0 帧”） | EOF 时置 `draining`、`av_usleep(100ms)`、`send_packet(nullptr)`，再逐帧排空到 `AVERROR_EOF`；`EAGAIN` 用 `flush_pending_` 重试 | 50 帧样本 50/50 出帧 |
-| D2 | **送包 `EAGAIN` 不丢包** | 快速读文件时 `avcodec_send_packet` 因“已有一帧待取”返回 `EAGAIN`，旧实现直接丢包（每几十帧丢 1 帧） | 保留未送出的包（`pkt_pending_`），先 `receive` 腾空输入再重试同一包 | 250 帧样本由 248 修正为 250/250 |
-| D3 | **本地文件不设 `AVFMT_FLAG_NOBUFFER`** | 该标志使 mp4/mov 跳过按 DTS 排序的包缓冲，带 B 帧码流按 PTS 顺序送出，硬解参考错乱大量丢帧（50 帧只出 20） | `NOBUFFER` 仅对 RTSP 设置；本地文件保持正常包序 | 50 帧样本 20 → 50 |
-| D4 | **关键帧标记改用核心状态** | 插件不设置 `AVFrame.key_frame/pict_type`，py `only_key_frame=1` 恒取不到帧 | 解码核心维护“关键包后的第一帧”（`pending_key_frame_`/`last_packet_key()`），py 侧改用该标志 | py `only_key_frame=1` 正常出关键帧 |
-| D5 | **解复用层稀疏解码** | 插件忽略 `skip_frame`，`decode_mode=1/2` 对硬解无效，VDEC 全量解码 | `decode_mode=2`/`--keyframe-only` 只放行“关键帧 + 其后 `sparse_tail` 个 P 帧”，其余包丢弃；`sparse_tail<0` 按 `N=ceil(target_fps×GOP)+1` 自动估算 | 10s/250 帧/GOP=50：全解 250、tail0=5、tail5=30 |
-| D6 | **CLI / py 接口** | 无法从 CLI 选择软解/帧型，py 无稀疏入口 | CLI 增 `--sw/--decode-mode/--sparse-tail/--keyframe-only`；py `RtspDecoder` 增尾部参数 `sparse_tail`（默认 -1，向后兼容），`decode_mode=2` 自动接稀疏 | `--sw` 50/50；`--keyframe-only` 5 帧 |
-| B1 | **官方 FFmpeg 编译脚本** | 需要可重复构建的昇腾 FFmpeg，且不使用个人 fork | `ffmpeg/ffmpeg_build.ascend.sh` 固定官方 `Ascend/VisionSDK` 补丁 commit + SHA256，生成 `acl_dump.h` include overlay，幂等构建 | `hwaccels=ascend`、`h264/h265/mjpeg_ascend` 齐全，硬解冒烟 rc=0 |
+### 1.1 前后对比总表
 
-> 补充（容量实测发现）：稀疏模式下帧按 GOP 突发到达，若再叠加 worker 限速，
-> GOP≈1s 时会低于 target_fps（实测约 1fps）；现已在 py 侧对稀疏模式**关闭 worker 限速**，
-> 稳定 ≥target_fps（详见 §6.4）。
+| # | 优化 | 之前（问题 / 表现） | 现在（方案 / 效果） | 实测前后对比 | 提交 |
+|---|------|--------------------|--------------------|--------------|------|
+| D1 | **EOF flush 排空尾帧** | 异步 VDEC 尾帧滞留；`av_read_frame` EOF 直接 `close_stream` 不 flush（插件“出 49 帧”、应用“解码 0 帧”） | EOF 置 `draining` + `av_usleep(100ms)` + `send_packet(nullptr)`，逐帧排空到 `AVERROR_EOF`；`EAGAIN` 用 `flush_pending_` 重试 | 50 帧样本 **0 → 50/50** | `c2cfd30` |
+| D2 | **送包 `EAGAIN` 不丢包** | 快速读文件时 `send_packet` 因“已有一帧待取”返回 `EAGAIN`，旧实现直接丢包（每几十帧丢 1） | 保留未送出的包（`pkt_pending_`），先 `receive` 腾空输入再重试同一包 | 250 帧 **248 → 250/250** | `c2cfd30` |
+| D3 | **本地文件不设 `AVFMT_FLAG_NOBUFFER`** | 该标志使 mp4/mov 跳过按 DTS 排序的包缓冲，带 B 帧码流按 PTS 出包、参考错乱（50 帧只出 20） | `NOBUFFER` 仅对 RTSP 设置；本地文件保持正常包序（低延迟仅对流有意义） | 50 帧 **20 → 50** | `c2cfd30` |
+| D4 | **关键帧标记改用核心状态** | 插件不设置 `AVFrame.key_frame/pict_type`，py `only_key_frame=1` 恒取不到帧 | 核心维护“关键包后的第一帧”（`pending_key_frame_`/`last_packet_key()`），py 改用该标志 | 关键帧 **恒空 → 正常输出** | `c2cfd30` |
+| D5 | **解复用层稀疏解码** | 插件忽略 `skip_frame`，`decode_mode=1/2` 对硬解无效，VDEC 全量解码（25fps/路） | `decode_mode=2`/`--keyframe-only` 只放行“关键帧 + 其后 `sparse_tail` 个 P 帧”；`sparse_tail<0` 按 `N=ceil(target_fps×GOP)+1` 自动估算 | 250 帧：全解 250 **→ tail0=5 / tail5=30**；单路负载约 **1/8** | `c2cfd30` |
+| D6 | **CLI / py 接口** | CLI 无 `--sw/--decode-mode/--sparse-tail/--keyframe-only`；py 无稀疏入口 | CLI 增上述参数；py `RtspDecoder` 增尾部 `sparse_tail`（默认 -1，向后兼容），`decode_mode=2` 自动接稀疏 | `--sw` **50/50**；`--keyframe-only` **5 帧** | `c2cfd30` |
+| D7 | **稀疏模式关闭 worker 限速** | 稀疏帧按 GOP 突发到达，叠加 worker 固定限速，GOP≈1s 时约 **1fps**（低于 target） | 稀疏模式 `worker_max_fps_=0`（稀疏本身已由关键帧+tail 限帧数） | 约 **1 → 2.7–3.2fps**（≥target） | `8408e2f` |
+| B1 | **官方 FFmpeg 编译脚本** | 无可重复的官方昇腾 FFmpeg 构建；不使用个人 fork | `ffmpeg/ffmpeg_build.ascend.sh` 固定官方 `Ascend/VisionSDK` 补丁 commit + SHA256，生成 `acl_dump.h` include overlay，幂等构建 + 冒烟 | `hwaccels=ascend`、`h264/h265/mjpeg_ascend` 齐全，硬解冒烟 **rc=0** | `85a6d4d` |
+| T1 | **容量测试工具** | 无面向“fps 定值 / 三档 / 每芯片”的容量工具 | `test/capacity_modes.py`：阶梯保持、每 device hw/sw 分布、`--channel-base` 规避泄漏通道 | 三档/每芯片容量可复跑（见 §6） | `6d4cdae`,`0d86cf9` |
+| T2 | **文档 / 测试报告** | 无优化规划与测试报告 | `docs/optimization-roadmap.md`、`docs/test-report-fps2-capacity.md`、脱敏证据 | 测试报告结论 **PASS（10/0/2）** | `5cb7a99`..`e42df6a` |
 
-关键代码位置：
-- `src/decoder.cpp::read_frame()` — D1/D2/D4/D5 的读包/送包/排空状态机。
+### 1.2 关键代码位置
+
+- `src/decoder.cpp::read_frame()` — D1/D2/D4/D5 的读包/送包/排空/稀疏状态机。
 - `src/decoder.cpp::open_stream()` — D3 的 `NOBUFFER` 条件设置。
 - `src/decoder.cpp::set_keyframe_only()/set_target_fps()` — D5 稀疏配置。
-- `src/py_ascend_decoder_bind.cpp` — D4/D6 py 侧接线。
+- `src/py_ascend_decoder_bind.cpp` — D4/D6/D7 py 侧接线。
 - `src/ascend_decoder.cpp` — D6 CLI 参数。
+- `ffmpeg/ffmpeg_build.ascend.sh` — B1 官方 FFmpeg 编译。
+- `test/capacity_modes.py` — T1 容量测试。
+- `docs/optimization-roadmap.md`、`docs/test-report-fps2-capacity.md` — T2 文档/报告。
 
 ---
 
