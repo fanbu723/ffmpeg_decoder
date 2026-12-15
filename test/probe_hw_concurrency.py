@@ -54,8 +54,11 @@ from datetime import datetime
 try:
     import py_videodec as pyv
 except ImportError:
-    # 与 repro 脚本一致：从上层目录补路径（盒子通常已配 PYTHONPATH）
-    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    # 本地构建产物在 build/；盒子通常已配 PYTHONPATH
+    _base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for _p in (os.path.join(_base, "build"), _base):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
     import py_videodec as pyv
 
 

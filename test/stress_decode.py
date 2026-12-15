@@ -34,10 +34,12 @@ import sys
 import threading
 import time
 
-# 确保能 import 到 py_videodec（构建产物在项目根目录）
+# 确保能 import 到 py_videodec（本地构建产物在 build/）
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if BASE not in sys.path:
-    sys.path.insert(0, BASE)
+BUILD = os.path.join(BASE, "build")
+for _p in (BUILD, BASE):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import py_videodec  # noqa: E402
 

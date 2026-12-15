@@ -56,8 +56,10 @@ except ImportError:  # 不保存图片时无需 cv2
     cv2 = None
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if BASE not in sys.path:
-    sys.path.insert(0, BASE)
+BUILD = os.path.join(BASE, "build")
+for _p in (BUILD, BASE):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import py_videodec  # noqa: E402  昇腾 FFmpeg 封装，与线上 decoder.py 相同
 
