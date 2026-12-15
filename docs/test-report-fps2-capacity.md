@@ -15,7 +15,8 @@
 
 ## 2. 范围与版本
 
-- 被测对象：`py_ascend_decoder.RtspDecoder`（`libascend_decoder.so` + py 模块），容量测试脚本 `test/capacity_modes.py`。
+- 被测对象：`py_videodec.RtspDecoder`（`libvideodec-c++.so` + py 模块），容量测试脚本 `test/capacity_modes.py`。
+- 命名说明：测试执行时模块文件名为 `py_ascend_decoder.so`，此后统一更名为 `py_videodec.so`（C++ 库 `libvideodec-c++.so`），行为一致。
 - 版本 / 提交：分支 `ascend-ffmpeg`；解码核心 `c2cfd30`；py 稀疏限速修复 `8408e2f`；测试脚本 `0d86cf9`；FFmpeg-Ascend n4.4.1（libavcodec 58.134.100，官方补丁）。
 - 本次范围：`target_fps=2`，`decode_mode=0/1/2`，3 个 device（310P3×3），真实 RTSP 源，阶梯“开一路保一路”（不释放），统计硬解/软解/出帧/每 device 分布，并核对官方解码规格。
 - 不在范围：纯 NPU 上限上探（>77 路）、端到端延迟/积压、长期 soak、非 1080p25 H.265 码流、软解容量。
