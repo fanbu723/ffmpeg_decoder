@@ -4,8 +4,8 @@
 底层 BM1684X VPU + libsophon），解码本地视频或 RTSP 流，输出三种产物：
 
 - **CLI**：`sophon_decoder`，命令行取帧并保存 JPEG（优先硬件 JPEG `jpeg_bm`）
-- **共享库**：`libsophon_decoder.so`（`VideoDecoder` 核心，供 C++ 程序直接链接）
-- **Python 模块**：`py_sophon_decoder`，兼容旧 `py_videodec` 的 `RtspDecoder` API
+- **共享库**：`libvideodec-c++.so`（`VideoDecoder` 核心，供 C++ 程序直接链接）
+- **Python 模块**：`py_videodec`，沿用旧 `py_videodec` 的 `RtspDecoder` API
 
 本分支（`sophon-ffmpeg`）与 `jetson-ffmpeg` 分支同构，差异只在硬件解码后端与 FFmpeg：
 
@@ -81,9 +81,9 @@ Sophon 的 FFmpeg 与 libsophon 由官方 SDK 预装，**在设备上直接原�
 
 ```bash
 bash build.sh           # 默认 cli
-bash build.sh cli       # CLI：build/sophon_decoder + build/libsophon_decoder.so
-bash build.sh lib       # 只构建共享库：build/libsophon_decoder.so
-bash build.sh py        # Python 模块：build/py_sophon_decoder.so + 共享库
+bash build.sh cli       # CLI：build/sophon_decoder + build/libvideodec-c++.so
+bash build.sh lib       # 只构建共享库：build/libvideodec-c++.so
+bash build.sh py        # Python 模块：build/py_videodec.so + 共享库
 bash build.sh all       # cli + py
 
 # 指定 FFmpeg / pybind11（若 pybind11 装在自定义路径）：
@@ -114,8 +114,8 @@ clangd（Zed / VS Code / 命令行）可直接得到准确的补全、跳转与�
 # Python 模块
 export PYTHONPATH="$PWD/build:$PYTHONPATH"
 python3 - <<'PY'
-import py_sophon_decoder
-d = py_sophon_decoder.RtspDecoder("rtsp://127.0.0.1:8554/live", target_fps=1.0,
+import py_videodec
+d = py_videodec.RtspDecoder("rtsp://127.0.0.1:8554/live", target_fps=1.0,
                                   decode_mode=2)      # 2=仅关键帧稀疏
 frame = d.decode_frame()      # numpy uint8 BGR (H,W,3)，空帧 None
 print(None if frame is None else frame.shape, d.decoder_name(), d.used_hw())
@@ -144,12 +144,12 @@ PY
 
 > CLI 的 `-f` 用的是**保存时刻（wall clock）**，不是视频时间轴。
 
-## Python 模块：py_sophon_decoder
+## Python 模块：py_videodec
 
 ```python
-import py_sophon_decoder
+import py_videodec
 
-decoder = py_sophon_decoder.RtspDecoder(
+decoder = py_videodec.RtspDecoder(
     url,
     decoder_type=0,
     timeout_reconnect=50,
@@ -312,9 +312,9 @@ NV12→BGR24（63ms/帧）**，而非 VPU：
 
 ### 7) 与业务预编译库 `libvideodec-c++.so` 对比
 
-业务侧 `nfr-alg-rt` 自带的 Sophon 预编译解码库（`/data/dongfan/nfr-alg-rt/api/libs/sophon/cpp-libs/`）
-用 `test/cpp/ref_videodec_probe.cpp` 同口径压测（同一本地摄像头，只填 `target_fps=1`、
-`only_key_frame=0`）：
+业务侧 `nfr-alg-rt` 自带的 Sophon 预编译解码库（`/data/dongfan/nfr-alg-rt/api/libs/sophon/cpp-libs/`；
+与本次构建产物同名，但 ABI 不同）用 `test/cpp/ref_videodec_probe.cpp` 同口径压测（同一本地摄像头，
+只填 `target_fps=1`、`only_key_frame=0`）：
 
 | 路数 | 每路 fps | CPU(8核) | RSS | 每路内存 | 线程 | fd |
 |------|----------|----------|-----|----------|------|----|
@@ -325,7 +325,7 @@ NV12→BGR24（63ms/帧）**，而非 VPU：
 
 与本仓库实现（`decode_mode=0` + `target_fps=1`）对照：
 
-| 指标（32 路） | 预编译 `libvideodec-c++.so` | 本仓库 `libsophon_decoder.so` |
+| 指标（32 路） | 业务预编译 `libvideodec-c++.so` | 本仓库构建 `libvideodec-c++.so` |
 |---------------|-----------------------------|-------------------------------|
 | 每路交付 fps  | 1.04                        | 1.11                          |
 | CPU（8 核）   | 67–73%                      | 401%                          |

@@ -9,10 +9,10 @@ probe_stream_profile.py — 单路 RTSP 码流指纹 + 能力/延迟诊断
 
 判断依据：
   - ffprobe：静态码流参数、包级关键帧间隔(GOP)、帧类型(I/P/B)
-  - py_sophon_decoder：能否 bm 硬解、真实交付帧率、帧间隔抖动
+  - py_videodec：能否 bm 硬解、真实交付帧率、帧间隔抖动
   - cv2 + rapidocr（可选）：读画面水印算端到端延迟；无水印/无 OCR 自动跳过
 
-用法（容器内，PYTHONPATH 需指向 py_sophon_decoder；LD_LIBRARY_PATH 含 FFmpeg lib）：
+用法（容器内，PYTHONPATH 需指向 py_videodec；LD_LIBRARY_PATH 含 FFmpeg lib）：
   python3 probe_stream_profile.py "rtsp://user:pass@host:port/path"
   python3 probe_stream_profile.py "URL" --target-fps 2 --sample-sec 8 --measure-sec 5
   python3 probe_stream_profile.py "URL" --no-ocr          # 不测延迟
@@ -187,13 +187,13 @@ def probe_frames(ffprobe, url, sample_sec=3):
 def probe_module(url, measure_sec):
     r = {"ok": False}
     try:
-        import py_sophon_decoder
+        import py_videodec
     except Exception as exc:  # noqa: BLE001
-        r["error"] = "import py_sophon_decoder 失败: %s" % exc
+        r["error"] = "import py_videodec 失败: %s" % exc
         return r
-    r["module"] = py_sophon_decoder.__file__
+    r["module"] = py_videodec.__file__
     try:
-        d = py_sophon_decoder.RtspDecoder(url, 0, 50, 0.0, 0, 0, decode_mode=0)
+        d = py_videodec.RtspDecoder(url, 0, 50, 0.0, 0, 0, decode_mode=0)
     except Exception as exc:  # noqa: BLE001
         r["error"] = "打开解码器失败: %s" % exc
         return r
@@ -235,11 +235,11 @@ def probe_latency(url, target_fps, dur):
     try:
         import cv2
         from rapidocr_onnxruntime import RapidOCR
-        import py_sophon_decoder
+        import py_videodec
     except Exception as exc:  # noqa: BLE001
         return {"skipped": "无 cv2/rapidocr 或模块: %s" % exc}
     try:
-        d = py_sophon_decoder.RtspDecoder(url, 0, 50, float(target_fps), 0, 0,
+        d = py_videodec.RtspDecoder(url, 0, 50, float(target_fps), 0, 0,
                                           decode_mode=2)
     except Exception as exc:  # noqa: BLE001
         return {"skipped": "打开失败: %s" % exc}

@@ -78,11 +78,11 @@ set(LIBSOPHON_ROOT "/opt/sophon/libsophon-current" CACHE PATH
     "libsophon 根目录（含 lib/libbmvideo.so 等）")
 set(LIBSOPHON_LIB_DIR "${LIBSOPHON_ROOT}/lib")
 
-# 运行时定位：优先同目录（$ORIGIN，libsophon_decoder.so），再找 FFmpeg / libsophon。
+# 运行时定位：优先同目录（$ORIGIN，libvideodec-c++.so），再找 FFmpeg / libsophon。
 set(MY_RPATH "\$ORIGIN;${FFMPEG_LIB_DIR};${LIBSOPHON_LIB_DIR}")
 
-# ---- 共享解码核心：libsophon_decoder.so ----
-# 编译 decoder.cpp 为共享库，CLI 与 py_sophon_decoder 模块共用，也可被外部 C++ 程序直接链接。
+# ---- 共享解码核心：libvideodec-c++.so ----
+# 编译 decoder.cpp 为共享库，CLI 与 py_videodec 模块共用，也可被外部 C++ 程序直接链接。
 add_library(sophon_core SHARED src/core/decoder.cpp)
 target_include_directories(sophon_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(sophon_core PUBLIC
@@ -90,7 +90,7 @@ target_link_libraries(sophon_core PUBLIC
     pthread dl m
 )
 set_target_properties(sophon_core PROPERTIES
-    OUTPUT_NAME sophon_decoder           # -> libsophon_decoder.so
+    OUTPUT_NAME "videodec-c++"                  # -> libvideodec-c++.so
     BUILD_RPATH "${MY_RPATH}"
     INSTALL_RPATH "${MY_RPATH}"
 )
@@ -121,17 +121,17 @@ set_target_properties(sophon_decoder PROPERTIES
     INSTALL_RPATH "${MY_RPATH}"
 )
 
-# ---- pybind11 模块：py_sophon_decoder.so（API 兼容旧 py_videodec）----
-option(BUILD_PY_MODULE "Build pybind11 py_sophon_decoder module" ON)
+# ---- pybind11 模块：py_videodec.so（沿用旧 py_videodec 命名）----
+option(BUILD_PY_MODULE "Build pybind11 py_videodec module" ON)
 if(BUILD_PY_MODULE)
     find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
     # pybind11_DIR 由构建脚本提供：python3 -m pybind11 --cmakedir
     find_package(pybind11 CONFIG REQUIRED)
-    pybind11_add_module(py_sophon_decoder src/python/py_sophon_decoder_bind.cpp)
-    target_link_libraries(py_sophon_decoder PRIVATE sophon_core)
+    pybind11_add_module(py_videodec src/python/py_sophon_decoder_bind.cpp)
+    target_link_libraries(py_videodec PRIVATE sophon_core)
     # 去掉 pybind11 默认的 Python ABI 后缀（.cpython-38-aarch64-linux-gnu.so），
-    # 固定输出为 py_sophon_decoder.so，便于按固定文件名部署。
-    set_target_properties(py_sophon_decoder PROPERTIES
+    # 固定输出为 py_videodec.so，便于按固定文件名部署。
+    set_target_properties(py_videodec PROPERTIES
         PREFIX ""
         SUFFIX ".so"
         BUILD_RPATH "${MY_RPATH}"

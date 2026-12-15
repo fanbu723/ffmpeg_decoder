@@ -6,7 +6,7 @@
 // JPEG 优先用 Sophon 硬件编码器 jpeg_bm（JPU，非 DMA 输入），不可用时回退软 mjpeg。
 //
 // 解码核心（打开/硬解/重连/转换）见 decoder.h / decoder.cpp，
-// 与 py_sophon_decoder 共用；本文件只负责 CLI 参数解析、JPEG 编码与存图。
+// 与 py_videodec 共用；本文件只负责 CLI 参数解析、JPEG 编码与存图。
 //
 // 用法示例：
 //   sophon_decoder -i input.mp4                 # 本地文件，每秒存 1 张

@@ -30,7 +30,7 @@ import time
 
 import cv2
 import numpy as np
-import py_sophon_decoder
+import py_videodec
 from rapidocr_onnxruntime import RapidOCR
 
 ROI_LEFT = (0, 0, 900, 90)
@@ -156,7 +156,7 @@ class Worker:
             self._oth.join(t)
 
     def _open(self):
-        self.decoder = py_sophon_decoder.RtspDecoder(
+        self.decoder = py_videodec.RtspDecoder(
             self.url, 0, 50, float(self.target_fps), 0, 0,
             decode_mode=2, sparse_tail=self.tail)
         self.hw = bool(self.decoder.used_hw())
@@ -269,7 +269,7 @@ def main():
     rnd.shuffle(sessions)
 
     ensure_nofile()
-    print(f"模块={py_sophon_decoder.__file__}", flush=True)
+    print(f"模块={py_videodec.__file__}", flush=True)
     print(f"唯一流={len(unique)}，目标并发={args.n}，时长={args.duration:.0f}s，tcp/2fps/sparse，"
           f"ocr_streams={args.ocr_streams}", flush=True)
     for i, (u, t) in enumerate(sessions):

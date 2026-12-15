@@ -1,7 +1,7 @@
 // =============================================================
-// py_sophon_decoder_bind.hpp — pybind11 模块 py_sophon_decoder 的 RtspDecoder 声明
+// py_sophon_decoder_bind.hpp — pybind11 模块 py_videodec 的 RtspDecoder 声明
 //
-// 定义 py_sophon_decoder.RtspDecoder（API 兼容旧 py_videodec.so）的类接口；
+// 定义 py_videodec.RtspDecoder（API 兼容旧 py_videodec.so）的类接口；
 // 实现见 py_sophon_decoder_bind.cpp，解码核心见 decoder.h / decoder.cpp。
 //
 // 注意：本头依赖 pybind11（py::object / py::gil_scoped_release），

@@ -3,7 +3,7 @@
 """
 probe_sophon_capacity.py — Sophon 平台 RTSP 硬解容量 / 延迟 / 内存探针
 =====================================================================
-基于 py_sophon_decoder（Sophon VPU h264_bm/hevc_bm 硬解）对真实 RTSP 流做：
+基于 py_videodec（Sophon VPU h264_bm/hevc_bm 硬解）对真实 RTSP 流做：
 
   1) info      — 逐路码流信息：编码/分辨率/帧率/像素格式/GOP（关键帧间隔）/码率
   2) latency   — 端到端延迟：保存带 OSD 时间水印的帧，OCR 水印时间与保存墙钟比对；
@@ -191,8 +191,8 @@ def _urls_from_args(args):
 
 # ---------------- 2) 延迟 ----------------
 def import_decoder():
-    import py_sophon_decoder  # noqa: E402
-    return py_sophon_decoder
+    import py_videodec  # noqa: E402
+    return py_videodec
 
 
 def load_ocr():

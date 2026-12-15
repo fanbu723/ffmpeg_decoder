@@ -4,9 +4,9 @@
 #
 # 用法：
 #   bash build.sh           # 默认 = cli
-#   bash build.sh cli       # 构建 CLI：sophon_decoder + libsophon_decoder.so
-#   bash build.sh py        # 构建 Python 模块：py_sophon_decoder.so + libsophon_decoder.so
-#   bash build.sh lib       # 只构建共享解码核心：libsophon_decoder.so
+#   bash build.sh cli       # 构建 CLI：sophon_decoder + libvideodec-c++.so
+#   bash build.sh py        # 构建 Python 模块：py_videodec.so + libvideodec-c++.so
+#   bash build.sh lib       # 只构建共享解码核心：libvideodec-c++.so
 #   bash build.sh all       # cli + py 都构建
 #   FFMPEG_ROOT=/path/to/sophon-ffmpeg bash build.sh
 #
@@ -16,8 +16,8 @@
 #
 # 产物（统一输出到 build/ 根目录）：
 #   build/sophon_decoder        CLI 可执行文件
-#   build/libsophon_decoder.so  共享解码核心（cli / py 均链接它，外部 C++ 也可链接）
-#   build/py_sophon_decoder.so  pybind11 模块
+#   build/libvideodec-c++.so  共享解码核心（cli / py 均链接它，外部 C++ 也可链接）
+#   build/py_videodec.so  pybind11 模块
 #
 # 依赖：
 #   - Sophon 官方 FFmpeg（FFmpeg 4.1.3-sophon，含 h264_bm/hevc_bm 硬解 + jpeg_bm），
@@ -44,28 +44,28 @@ if [ ! -f "$FFMPEG_ROOT/include/libavcodec/avcodec.h" ]; then
 fi
 
 build_lib() {
-    echo "==> 构建共享库: libsophon_decoder.so"
+    echo "==> 构建共享库: libvideodec-c++.so"
     rm -rf build/cpp
     # 显式关掉 py 模块：避免默认 ON 的 option 让本构建也去要 pybind11
     cmake -B build/cpp -S . -DBUILD_PY_MODULE=OFF \
       -DFFMPEG_ROOT="$FFMPEG_ROOT" -DSOPHON_OUTPUT_DIR="${PWD}/build" \
       -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
     cmake --build build/cpp --target sophon_core -j"$(nproc)"
-    echo "产物: ${PWD}/build/libsophon_decoder.so"
+    echo "产物: ${PWD}/build/libvideodec-c++.so"
 }
 
 build_cli() {
-    echo "==> 构建 CLI: sophon_decoder + libsophon_decoder.so"
+    echo "==> 构建 CLI: sophon_decoder + libvideodec-c++.so"
     rm -rf build/cpp
     cmake -B build/cpp -S . -DBUILD_PY_MODULE=OFF \
       -DFFMPEG_ROOT="$FFMPEG_ROOT" -DSOPHON_OUTPUT_DIR="${PWD}/build" \
       -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
     cmake --build build/cpp --target sophon_decoder -j"$(nproc)"
-    echo "产物: ${PWD}/build/sophon_decoder, ${PWD}/build/libsophon_decoder.so"
+    echo "产物: ${PWD}/build/sophon_decoder, ${PWD}/build/libvideodec-c++.so"
 }
 
 build_py() {
-    echo "==> 构建 Python 模块: py_sophon_decoder.so + libsophon_decoder.so"
+    echo "==> 构建 Python 模块: py_videodec.so + libvideodec-c++.so"
     PYBIND11_DIR="$(python3 -m pybind11 --cmakedir)"
 
     rm -rf build/py
@@ -75,11 +75,11 @@ build_py() {
       -Dpybind11_DIR="$PYBIND11_DIR" \
       -DSOPHON_OUTPUT_DIR="${PWD}/build" \
       -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-    cmake --build build/py --target py_sophon_decoder -j"$(nproc)"
+    cmake --build build/py --target py_videodec -j"$(nproc)"
 
     echo "============================================================"
-    echo "产物: ${PWD}/build/py_sophon_decoder.so, ${PWD}/build/libsophon_decoder.so"
-    echo "部署：两者一起拷贝到目标机（libsophon_decoder.so 须与 py_sophon_decoder.so 同目录）。"
+    echo "产物: ${PWD}/build/py_videodec.so, ${PWD}/build/libvideodec-c++.so"
+    echo "部署：两者一起拷贝到目标机（libvideodec-c++.so 须与 py_videodec.so 同目录）。"
     echo "      构建产物已带 rpath 指向 ${FFMPEG_ROOT} 与 libsophon 的库目录；"
     echo "      若目录变化，需设置 LD_LIBRARY_PATH 包含该目录。"
     echo "============================================================"

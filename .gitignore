@@ -8,8 +8,7 @@ jetson_decoder
 libjetson_decoder.so
 py_jetson_decoder*.so
 sophon_decoder
-libsophon_decoder.so
-py_sophon_decoder*.so
+libvideodec-c++.so
 py_videodec*.so
 captures/
 test_captures/

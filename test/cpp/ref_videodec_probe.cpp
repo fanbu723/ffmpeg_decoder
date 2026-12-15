@@ -2,7 +2,7 @@
 // ref_videodec_probe.cpp — 压测 nfr-alg-rt 预编译库 libvideodec-c++.so（参照实现）
 //
 // 与 test/python/probe_sophon_capacity.py 同口径，用于把本仓库自有实现
-// （libsophon_decoder.so）与业务侧预编译解码库做公平对比：
+// （libvideodec-c++.so）与业务侧预编译解码库做公平对比：
 //   - N 路并发、每路一个线程调 GetOneFrameMatDataFromInstance 取帧；
 //   - 统计每路交付 fps、进程 RSS/HWM、fd、线程数、CPU；
 //   - 可选按间隔存图（文件名带保存墙钟毫秒），供 OSD 延迟 OCR。

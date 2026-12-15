@@ -38,7 +38,7 @@ python3 test/python/repro_py_videodec_sophon.py \
 
 注意
 ----
-* 必须在 Sophon 盒子上运行（能 import py_sophon_decoder、有 bm 环境）。
+* 必须在 Sophon 盒子上运行（能 import py_videodec、有 bm 环境）。
 * 测试会真实占用 bm 硬解资源，请先停掉线上程序，避免争抢。
 * 串行执行（一路开完释放再开下一路），避免并发干扰。
 """
@@ -60,7 +60,7 @@ BASE = os.path.dirname(
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
-import py_sophon_decoder as py_videodec  # noqa: E402  Sophon bm 封装，与线上 decoder.py 相同
+import py_videodec  # noqa: E402  Sophon bm 封装，与线上 decoder.py 相同
 
 
 def rewrite_url_to_proxy(url, proxy_port):

@@ -32,7 +32,7 @@ import cv2
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 
-import py_sophon_decoder
+import py_videodec
 
 # 1080p 下右上角毫秒水印的区域（含少量边距）
 ROI_Y0, ROI_Y1 = 0, 44
@@ -122,7 +122,7 @@ class StreamWorker(threading.Thread):
         while not self.stop.is_set():
             try:
                 if self.decoder is None:
-                    self.decoder = py_sophon_decoder.RtspDecoder(
+                    self.decoder = py_videodec.RtspDecoder(
                         self.url, 0, 50, float(self.target_fps), 0, 0,
                         decode_mode=self.decode_mode)
                     self.hw = bool(self.decoder.used_hw())

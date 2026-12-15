@@ -30,7 +30,7 @@ BASE = os.path.dirname(
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
-import py_sophon_decoder  # noqa: E402
+import py_videodec  # noqa: E402
 
 
 def ensure_nofile(target=65536):
@@ -100,7 +100,7 @@ class Stream:
 
     def _run(self):
         try:
-            self.decoder = py_sophon_decoder.RtspDecoder(
+            self.decoder = py_videodec.RtspDecoder(
                 self.url, 0, 50, float(self.target_fps), 0, 0,
                 decode_mode=self.decode_mode)
             self.hw = bool(self.decoder.used_hw())
@@ -213,7 +213,7 @@ def main():
     soft, hard = ensure_nofile()
     print(f"nofile soft/hard = {soft}/{hard}")
     print(f"URL={args.url} target_fps={args.target_fps} "
-          f"预热={args.warmup}s 测量={args.measure}s 模块={py_sophon_decoder.__file__}")
+          f"预热={args.warmup}s 测量={args.measure}s 模块={py_videodec.__file__}")
     print(f"起始可用内存={read_meminfo().get('MemAvailable', 0):.0f}MB")
 
     last_ok = 0

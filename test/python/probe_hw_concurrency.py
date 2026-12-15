@@ -52,14 +52,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 try:
-    import py_sophon_decoder as pyv
+    import py_videodec as pyv
 except ImportError:
     # 与 repro 脚本一致：从上层目录补路径（盒子通常已配 PYTHONPATH）
     sys.path.insert(
         0,
         os.path.dirname(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-    import py_sophon_decoder as pyv
+    import py_videodec as pyv
 
 
 def open_one(url, device_id, idx, stagger_ms=0):
@@ -152,7 +152,7 @@ def _make_dec(url, device_id, chn, target_fps=0.0, decode_mode=0):
                     return _try(kw)
                 except TypeError:
                     pass
-            print("  [提示] 当前 py_sophon_decoder.so 不支持 channel_id/decode_mode 参数，"
+            print("  [提示] 当前 py_videodec.so 不支持 channel_id/decode_mode 参数，"
                   "请部署新版 .so 后重测", file=sys.stderr)
     return pyv.RtspDecoder(*base)
 

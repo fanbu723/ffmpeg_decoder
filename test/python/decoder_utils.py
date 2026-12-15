@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-decoder_utils.py — py_sophon_decoder 的小工具集
+decoder_utils.py — py_videodec 的小工具集
 
 open_many(): 并行创建多路 RtspDecoder。
 
@@ -28,14 +28,14 @@ def open_many(urls, max_workers=None, **kwargs):
     Args:
         urls: URL 列表（可重复；每项一个实例）。
         max_workers: 并发线程数，默认等于 urls 数量。
-        **kwargs: 透传给 py_sophon_decoder.RtspDecoder 的命名参数。
+        **kwargs: 透传给 py_videodec.RtspDecoder 的命名参数。
 
     Returns:
         (decoders, errors)
         decoders: 成功构造的 RtspDecoder 列表（顺序不保证与 urls 一致）。
         errors: [(url, exception), ...]。
     """
-    import py_sophon_decoder as pysv  # 延迟导入，便于仅测量时缺失报错更清晰
+    import py_videodec as pysv  # 延迟导入，便于仅测量时缺失报错更清晰
 
     urls = list(urls)
     if not urls:

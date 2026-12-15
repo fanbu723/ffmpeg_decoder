@@ -29,7 +29,7 @@ import threading
 import time
 
 import cv2
-import py_sophon_decoder
+import py_videodec
 from rapidocr_onnxruntime import RapidOCR
 
 ROI_Y0, ROI_Y1 = 0, 44
@@ -129,7 +129,7 @@ class Stream(threading.Thread):
 
     def _run(self):
         try:
-            self.decoder = py_sophon_decoder.RtspDecoder(
+            self.decoder = py_videodec.RtspDecoder(
                 self.url, 0, 50, float(self.target_fps), 0, 0,
                 decode_mode=self.decode_mode)
             self.hw = bool(self.decoder.used_hw())
@@ -329,7 +329,7 @@ def main():
     print(f"URL 池={len(urls)} 条, target_fps={args.target_fps}, "
           f"decode_mode={args.decode_mode}, "
           f"延迟阈值 p95<={args.latency_max_ms:.0f}ms, "
-          f"模块={py_sophon_decoder.__file__}", flush=True)
+          f"模块={py_videodec.__file__}", flush=True)
     print(f"预热={args.warmup}s 测量={args.measure}s 每级")
 
     ocr = RapidOCR(det_limit_side_len=736, det_limit_type="max",
