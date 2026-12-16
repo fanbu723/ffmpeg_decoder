@@ -86,6 +86,7 @@ const char* sw_decoder_name(AVCodecID id) {
     }
 }
 
+
 }  // namespace
 
 #ifdef SOPHON_DEC_HAVE_BMCV
@@ -102,17 +103,44 @@ struct VideoDecoder::BmcvCtx {
 };
 #endif
 
+
 VideoDecoder::VideoDecoder() {
     frame_ = av_frame_alloc();
     rebuild_interval_us_ = rebuild_interval_from_env();
 #ifdef SOPHON_DEC_HAVE_BMCV
     csc_bmcv_enabled_ = csc_bmcv_from_env();
 #endif
+    trace_ = DecodeTrace::create_from_env();
 }
 
 VideoDecoder::~VideoDecoder() {
     close();
     av_frame_free(&frame_);
+}
+
+bool VideoDecoder::trace_enabled() const { return trace_ != nullptr; }
+
+void VideoDecoder::trace_frame_done(const DecodeFrameExtra& extra) {
+    if (trace_) trace_->frame_done(extra);
+}
+
+void VideoDecoder::trace_consumer(int seq_gap, double wait_ms, double slot_age_ms) {
+    if (trace_) trace_->consumer(seq_gap, wait_ms, slot_age_ms);
+}
+
+void VideoDecoder::trace_sync_context() {
+    if (!trace_) return;
+    DecodeLogContext c;
+    c.decoder = decoder_name_ ? decoder_name_ : "none";
+    c.src = input_;
+    c.prefix = prefix_;
+    c.used_hw = used_hw_;
+    c.live = is_rtsp_;
+    c.core_idx = channel_id_;
+    c.decode_mode = keyframe_only_ ? 2 : decode_mode_active_;
+    c.target_fps = target_fps_;
+    c.sparse_tail = sparse_tail_;
+    trace_->set_context(c);
 }
 
 void VideoDecoder::set_transport(const std::string& t) { transport_ = t; }
@@ -155,6 +183,7 @@ bool VideoDecoder::open(const std::string& input, std::string* err) {
     input_ = input;
     is_rtsp_ = (input.rfind("rtsp://", 0) == 0 ||
                 input.rfind("rtsps://", 0) == 0);
+    if (trace_) trace_sync_context();
     net_inc();
     net_inited_ = true;
     if (open_stream(err) < 0) {
@@ -191,6 +220,7 @@ void VideoDecoder::close_stream() {
     prev_key_pts_ = AV_NOPTS_VALUE;
     last_gop_sec_ = 0.0;
     dec_opened_us_ = 0;
+    if (trace_) trace_->on_stream_reset();
 }
 
 void VideoDecoder::free_sws_ctx() {
@@ -256,6 +286,7 @@ int VideoDecoder::open_decoder(bool rebuilding) {
         const char* b = getenv("PY_VIDEODEC_SKIP_B");
         if (b && std::string(b) == "1") mode = 1;   // 兼容旧开关
     }
+    decode_mode_active_ = (mode < 0) ? 0 : mode;
     // mode=2：关键帧锚定稀疏解码。bm 硬解忽略 skip_frame，而低频取帧
     // 场景下全量解码是吞吐瓶颈，故改为【解复用层】丢非关键包：socket 仍全速
     // 排空（不积压/不涨延迟），送进解码器的只剩关键帧(+tail 个 P 帧)。
@@ -457,6 +488,7 @@ int VideoDecoder::open_stream(std::string* err) {
         fprintf(stderr, "%s解码器=%s(%s) 分辨率=%dx%d\n", prefix_.c_str(),
                 decoder_name_, used_hw_ ? "hard" : "soft", src_w_, src_h_);
     }
+    if (trace_) trace_sync_context();
     return 0;
 }
 
@@ -477,11 +509,23 @@ int VideoDecoder::rebuild_decoder() {
     src_h_ = dec_ctx_->height;
     src_pix_fmt_ = dec_ctx_->pix_fmt;
     decoder_name_ = dec_ctx_->codec ? dec_ctx_->codec->name : "none";
+    if (trace_) trace_sync_context();
     return 0;
 }
 
 int VideoDecoder::read_frame() {
     if (!ifmt_ || !dec_ctx_) return 0;   // 未打开 / 已断开
+    if (trace_) {
+        trace_sync_context();
+        trace_->begin_read_frame();
+    }
+    double trace_tb_sec = 0.0;
+    bool trace_live = is_rtsp_;
+    double trace_demux_acc = 0.0;
+    if (trace_) {
+        const AVRational tb = ifmt_->streams[video_idx_]->time_base;
+        trace_tb_sec = av_q2d(tb);
+    }
 
     for (;;) {
         // 1) 先把解码器里已就绪的帧取完（含 EOF flush 后的尾帧）。
@@ -502,6 +546,9 @@ int VideoDecoder::read_frame() {
                     last_pkt_key_ = (pending_key_frame_ > 0);
                     if (pending_key_frame_ > 0) pending_key_frame_ = 0;
                 }
+                if (trace_)
+                    trace_->on_frame_received(frame_->pts, (int)frame_->pict_type,
+                                             last_pkt_key_, trace_tb_sec, trace_live);
                 return 1;
             }
             if (r == AVERROR(EAGAIN)) break;   // 需要更多输入
@@ -520,7 +567,9 @@ int VideoDecoder::read_frame() {
         }
 
         // 2) 读下一个视频包并送入解码器。
+        double trace_demux_t0 = trace_ ? trace_->now_rel() : 0.0;
         int ret = av_read_frame(ifmt_, pkt_);
+        double trace_demux_ms = trace_ ? trace_->now_rel() - trace_demux_t0 : 0.0;
         if (ret == AVERROR_EOF) {
             // 本地文件尾：bm 解码器有内部帧延迟（实测约 6 帧），送 NULL flush
             // 前先等一下让 VPU 管线把已提交的包解完，再 flush 把尾帧吐净。
@@ -545,7 +594,15 @@ int VideoDecoder::read_frame() {
         }
         if (pkt_->stream_index != video_idx_) {
             av_packet_unref(pkt_);
+            if (trace_) trace_demux_acc += trace_demux_ms;
             continue;
+        }
+        if (trace_) {
+            trace_->on_video_packet(pkt_->pts, pkt_->dts, pkt_->size,
+                                    (pkt_->flags & AV_PKT_FLAG_KEY) != 0,
+                                    trace_demux_acc + trace_demux_ms,
+                                    trace_tb_sec, trace_live);
+            trace_demux_acc = 0.0;
         }
 
         const bool pkt_key = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
@@ -590,6 +647,7 @@ int VideoDecoder::read_frame() {
                 --tail_left_;
             } else {
                 av_packet_unref(pkt_);
+                if (trace_) trace_->on_sparse_drop();
                 continue;
             }
         }
@@ -604,10 +662,12 @@ int VideoDecoder::read_frame() {
             }
         }
 
+        int64_t trace_send_pts = pkt_->pts;
         ret = avcodec_send_packet(dec_ctx_, pkt_);
         av_packet_unref(pkt_);
         if (ret == AVERROR(EAGAIN)) {
             // 理论上不会发生（上面已排空）；保守起见回到 drain 再试。
+            if (trace_) trace_->on_send_eagain();
             continue;
         }
         if (ret < 0) {
@@ -616,6 +676,7 @@ int VideoDecoder::read_frame() {
                         av_err(ret).c_str());
             continue;
         }
+        if (trace_) trace_->on_packet_sent(trace_send_pts);
         // 关键帧标记只能由关键包置位，不能因后续非关键包清零：解码器送完关键包后
         // 往往先返回 EAGAIN，下一轮很快会再读/送一个非关键包，若在此处清零就会把
         // 尚未吐出的关键帧误标成非关键帧。bm 硬解实际用 pict_type，不依赖此标记。
@@ -625,6 +686,7 @@ int VideoDecoder::read_frame() {
 
 bool VideoDecoder::reconnect() {
     if (reconnect_left_ <= 0) return false;
+    if (trace_) trace_->note_reconnect();
     reconnect_left_--;
     av_usleep(backoff_us_);
     if (open_stream() == 0) {
@@ -787,8 +849,10 @@ bool VideoDecoder::convert_into(const AVFrame* src, AVPixelFormat fmt,
     uint8_t* dd[4] = {nullptr, nullptr, nullptr, nullptr};
     int dl[4] = {0, 0, 0, 0};
     if (av_image_fill_arrays(dd, dl, dst, fmt, dw, dh, 32) < 0) return false;
+    last_cvt_bmcv_ = false;
     // 优先硬件 CSC（VPP 核），CPU 只做 H2D/D2H；不适用则回退 swscale。
     if (convert_into_bmcv(src, fmt, dw, dh, dst, dl[0])) {
+        last_cvt_bmcv_ = true;
         if (linesize) *linesize = dl[0];
         if (out_w) *out_w = dw;
         if (out_h) *out_h = dh;

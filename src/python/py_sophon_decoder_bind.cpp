@@ -31,6 +31,17 @@ namespace {
     throw std::runtime_error(msg);
 }
 
+double ms_between(std::chrono::steady_clock::time_point a,
+                  std::chrono::steady_clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+int64_t steady_us_now() {
+    return (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 }  // namespace
 
 RtspDecoder::RtspDecoder(const std::string& url,
@@ -158,6 +169,7 @@ void RtspDecoder::worker_loop() {
         std::chrono::duration<double>(period));
     auto next_deadline = std::chrono::steady_clock::now();
     std::vector<uint8_t> work_buf;   // worker 私有转换缓冲（从池里租用）
+    const bool tracing = decoder_->trace_enabled();
     for (;;) {
         {   // 检查是否被要求退出（不持锁调用解码器）
             std::lock_guard<std::mutex> lk(mtx_);
@@ -178,6 +190,8 @@ void RtspDecoder::worker_loop() {
             next_deadline = std::chrono::steady_clock::now();
             continue;
         }
+        const auto loop_t0 = tracing ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
         const int r = decoder_->read_frame();   // 全速消费，socket 不积压
         if (r != 1) continue;                   // 断流：下轮重连
         const AVFrame* f = decoder_->frame();
@@ -185,24 +199,44 @@ void RtspDecoder::worker_loop() {
         // 维护的“关键帧”标志（bm 按 pict_type==I，软解按关键包锚定）。
         const bool frame_is_key = decoder_->last_packet_key();
         bool should = (!only_key_frame_ || frame_is_key);
+        bool pacing_skip = false;
+        bool pacing_late_reset = false;
+        bool key_filtered = false;
         // deadline 限速：只按需转码/送槽，避免多路全速 1080p 转 BGR 打满 CPU，
         // 也避免稀疏模式（关键帧到达 2~3fps）超出目标帧率多转。
         if (should && period > 0.0) {
             const auto now = std::chrono::steady_clock::now();
             if (now < next_deadline) {
                 should = false;
+                pacing_skip = true;
             } else {
                 next_deadline += period_dur;
                 // 落后超过一个周期（断流/长时间阻塞）：重新对齐，避免突发补帧
-                if (next_deadline < now) next_deadline = now + period_dur;
+                if (next_deadline < now) {
+                    next_deadline = now + period_dur;
+                    pacing_late_reset = true;
+                }
             }
+        } else if (!should && only_key_frame_) {
+            key_filtered = true;
         }
+        bool conv_attempted = false;
+        double conv_ms = -1.0;
+        bool published = false;
         if (should) {
             // 按目标输出尺寸从池里租一块缓冲（与解码核心对齐 32 字节计算大小）
             const size_t need = decoder_->converted_buffer_size(
                 AV_PIX_FMT_BGR24, output_width_, output_height_);
             if (need == 0) {
                 av_frame_unref(decoder_->frame());
+                if (tracing) {
+                    DecodeFrameExtra extra;
+                    extra.loop_ms = ms_between(loop_t0, std::chrono::steady_clock::now());
+                    extra.pacing_skip = pacing_skip;
+                    extra.pacing_late_reset = pacing_late_reset;
+                    extra.key_filtered = key_filtered;
+                    decoder_->trace_frame_done(extra);
+                }
                 continue;
             }
             if (work_buf.size() < need) {
@@ -216,8 +250,13 @@ void RtspDecoder::worker_loop() {
                 if (work_buf.size() < need) work_buf.resize(need);   // 池中无合适块
             }
             int ls = 0, w = 0, h = 0;
-            if (decoder_->convert_into(f, AV_PIX_FMT_BGR24, output_width_,
-                                       output_height_, work_buf.data(), &ls, &w, &h)) {
+            const auto conv_t0 = tracing ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
+            const bool conv_ok = decoder_->convert_into(f, AV_PIX_FMT_BGR24, output_width_,
+                                                        output_height_, work_buf.data(), &ls, &w, &h);
+            conv_attempted = true;
+            if (tracing) conv_ms = ms_between(conv_t0, std::chrono::steady_clock::now());
+            if (conv_ok) {
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
                     // 槽与 worker 私有缓冲 O(1) 交换（不拷 6MB）
@@ -225,23 +264,41 @@ void RtspDecoder::worker_loop() {
                     latest_w_ = w;
                     latest_h_ = h;
                     latest_linesize_ = ls;
+                    latest_publish_us_ = steady_us_now();
                     latest_seq_++;
                     cv_.notify_all();
                 }
+                published = true;
                 // 换回来的旧槽内容（可能为空）下次循环继续利用；
                 // 若尺寸不匹配，下轮会重新 resize。
             }
         }
         av_frame_unref(decoder_->frame());
+        if (tracing) {
+            DecodeFrameExtra extra;
+            extra.loop_ms = ms_between(loop_t0, std::chrono::steady_clock::now());
+            if (conv_attempted) {
+                extra.conv_ms = conv_ms;
+                extra.conv_path = decoder_->last_convert_used_bmcv() ? 1 : 0;
+            }
+            extra.published = published;
+            extra.pacing_skip = pacing_skip;
+            extra.pacing_late_reset = pacing_late_reset;
+            extra.key_filtered = key_filtered;
+            decoder_->trace_frame_done(extra);
+        }
     }
 }
 
 py::object RtspDecoder::decode_frame() {
-    // 返回“最新一帧”：后台线程持续全速消费（socket 不积压），画面接近实时，
+    // 返回“最新一帧”：后台线程持续全速解码消费（socket 不积压），画面接近实时，
     // 低频调用也不会因读取积压旧帧而滞后。等待期间释放 GIL，多路互不阻塞。
+    const auto wait_t0 = std::chrono::steady_clock::now();
     bool empty = false;
     std::vector<uint8_t> out;   // 先从槽 swap 出来，避免锁内拷 6MB
     int w = 0, h = 0, ls = 0;
+    int seq_gap = 0;
+    int64_t publish_us = 0;
     {
         py::gil_scoped_release rel;   // 释放 GIL（析构时自动重获）
         std::unique_lock<std::mutex> lk(mtx_);
@@ -257,7 +314,10 @@ py::object RtspDecoder::decode_frame() {
                 if (released_) { empty = true; break; }
             }
             if (!empty) {
+                const uint64_t prev_seq = last_returned_seq_;
                 last_returned_seq_ = latest_seq_;
+                seq_gap = (int)(latest_seq_ - prev_seq);
+                publish_us = latest_publish_us_;
                 w = latest_w_;
                 h = latest_h_;
                 ls = latest_linesize_;
@@ -283,6 +343,12 @@ py::object RtspDecoder::decode_frame() {
     const size_t need = row * (size_t)h;
     if (ls <= 0 || (size_t)ls < row || out.size() < (size_t)ls * (size_t)(h - 1) + row)
         return py::none();
+    {
+        const double wait_ms = ms_between(wait_t0, std::chrono::steady_clock::now());
+        const double slot_age_ms = publish_us > 0
+            ? (double)(steady_us_now() - publish_us) / 1000.0 : -1.0;
+        decoder_->trace_consumer(seq_gap, wait_ms, slot_age_ms);
+    }
 
     py::array_t<uint8_t> arr(
         {static_cast<py::ssize_t>(h), static_cast<py::ssize_t>(w),

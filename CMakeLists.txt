@@ -83,7 +83,7 @@ set(MY_RPATH "\$ORIGIN;${FFMPEG_LIB_DIR};${LIBSOPHON_LIB_DIR}")
 
 # ---- 共享解码核心：libvideodec-c++.so ----
 # 编译 decoder.cpp 为共享库，CLI 与 py_videodec 模块共用，也可被外部 C++ 程序直接链接。
-add_library(sophon_core SHARED src/core/decoder.cpp)
+add_library(sophon_core SHARED src/core/decoder.cpp src/core/log.cpp)
 target_include_directories(sophon_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(sophon_core PUBLIC
     ${FFMPEG_LIBS}
