@@ -215,6 +215,24 @@ SOPHON_DEC_LOG=frames SOPHON_DEC_LOG_SAMPLE=10 SOPHON_DEC_LOG_SLOW_MS=200 \
 6. `hw=false` → **回退软解**（看 `decoder` 是否 `hevc`/`h264`）。
 7. 所有本地指标正常但 OSD 端到端仍高且稳定 → **摄像头/NVR 编码缓冲或 GOP**（需源侧配合；本日志的 `local_e2e_ms` 不包含摄像头→应用前的延迟）。
 
+分析流程与报告格式见 `skills/decoder-log-analysis/SKILL.md`，字段口径与可复制读取片段见 `skills/decoder-log-analysis/references/sophon-dec-log.md`。
+
+自动生成分析报告草稿（仅需 Python 3 标准库；`--app-log` 可解析相机映射与“解码2fps 出图间隔”）：
+
+```bash
+# 基础：summary/frames JSONL -> Markdown
+python3 skills/decoder-log-analysis/scripts/analyze_decoder_log.py \
+  /tmp/dec_frames.jsonl -o /tmp/dec_report.md
+
+# 关联应用日志并聚焦相机 5（或 --focus-channel 1401 / --focus-inst 3）
+python3 skills/decoder-log-analysis/scripts/analyze_decoder_log.py \
+  /tmp/dec_frames.jsonl --app-log /path/nofar-ai-box.log \
+  --focus-camera 5 -o /tmp/dec_report.md
+
+# 脚本自测
+python3 skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py
+```
+
 ## 实测（本机 BM1684X，libsophon 0.5.1 + sophon-ffmpeg 0.12.0）
 
 以下为 `test/python/probe_sophon_capacity.py` 对 `temp/rtsp_urls`（16 路真实流）
