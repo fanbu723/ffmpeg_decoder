@@ -28,8 +28,9 @@ compile_commands.json
 *.log
 *.tmp
 *.swp
-core
+/core
 core.*
+reports/
 
 # --- 编辑器 / 操作系统 ---
 .DS_Store
