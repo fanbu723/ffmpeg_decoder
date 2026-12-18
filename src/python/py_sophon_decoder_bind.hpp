@@ -55,6 +55,7 @@ public:
 
 private:
     void worker_loop();   // 后台消费线程：read_frame → convert → 更新最新帧槽
+    void configure_worker_thread();  // 应用线程名/nice/CPU 亲和性（默认关闭）
 
     std::string url_;
     int decoder_type_ = 0;
@@ -71,6 +72,14 @@ private:
     std::string decoder_choice_ = "auto";  // auto|hw|sw
     bool verbose_ = false;                 // PY_VIDEODEC_VERBOSE=1 打印解码器信息
     bool released_ = false;
+    // 可选的 worker 调度/相位开关（OPT-002/OPT-003，默认全部关闭）：
+    // PY_VIDEODEC_WORKER_NAME / WORKER_NICE / WORKER_CPUS / PHASE_STAGGER
+    uint64_t worker_id_ = 0;                // channel_id>=0 时取 channel_id，否则进程内递增
+    bool worker_thread_name_ = false;
+    bool worker_nice_set_ = false;
+    int worker_nice_ = 0;
+    std::vector<int> worker_cpus_;          // 选中的 CPU 分组（空=不限制亲和性）
+    bool phase_stagger_ = false;
     int max_reconnect_ = 3;         // 单次断流最大重连次数
     std::mutex mtx_;                // 保护槽/状态与并发释放
     std::unique_ptr<VideoDecoder> decoder_;   // 共享解码核心（仅 worker 线程访问）

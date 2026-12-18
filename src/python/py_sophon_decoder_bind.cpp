@@ -18,12 +18,26 @@
 #include "py_sophon_decoder_bind.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -40,6 +54,82 @@ int64_t steady_us_now() {
     return (int64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+constexpr double kPhaseGoldenRatio = 0.6180339887498949;
+
+bool env_truthy(const char* name) {
+    const char* v = getenv(name);
+    if (!v) return false;
+    return strcmp(v, "1") == 0 || strcmp(v, "true") == 0 ||
+           strcmp(v, "TRUE") == 0;
+}
+
+bool parse_int_env(const char* name, int lo, int hi, int* out) {
+    const char* v = getenv(name);
+    if (!v || !*v) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long n = strtol(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || n < lo || n > hi) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true))
+            fprintf(stderr, "[py_videodec] 忽略无效环境变量 %s=%s（需 %d..%d 整数）\n",
+                    name, v, lo, hi);
+        return false;
+    }
+    *out = (int)n;
+    return true;
+}
+
+bool parse_cpu_group(const std::string& spec, std::vector<int>* out) {
+    out->clear();
+    size_t i = 0;
+    while (i < spec.size()) {
+        size_t comma = spec.find(',', i);
+        const std::string tok =
+            spec.substr(i, comma == std::string::npos ? std::string::npos : comma - i);
+        if (tok.empty()) return false;
+        char* end = nullptr;
+        errno = 0;
+        const long a = strtol(tok.c_str(), &end, 10);
+        long b = a;
+        if (errno != 0 || end == tok.c_str()) return false;
+        if (*end == '-') {
+            const char* s2 = end + 1;
+            errno = 0;
+            b = strtol(s2, &end, 10);
+            if (errno != 0 || end == s2) return false;
+        }
+        if (*end != '\0' || a < 0 || b < a || b >= 1024) return false;
+        for (long c = a; c <= b; ++c) out->push_back((int)c);
+        if (comma == std::string::npos) break;
+        i = comma + 1;
+    }
+    return !out->empty();
+}
+
+bool parse_cpu_groups(const char* raw, std::vector<std::vector<int>>* groups) {
+    groups->clear();
+    const std::string s(raw);
+    size_t i = 0;
+    while (i <= s.size()) {
+        size_t semi = s.find(';', i);
+        const std::string part =
+            s.substr(i, semi == std::string::npos ? std::string::npos : semi - i);
+        std::vector<int> cpus;
+        if (!parse_cpu_group(part, &cpus)) return false;
+        groups->push_back(std::move(cpus));
+        if (semi == std::string::npos) break;
+        i = semi + 1;
+    }
+    return !groups->empty();
+}
+
+uint64_t next_worker_id(int channel_id) {
+    static std::atomic<uint64_t> seq{0};
+    return channel_id >= 0 ? (uint64_t)channel_id
+                           : seq.fetch_add(1, std::memory_order_relaxed);
 }
 
 }  // namespace
@@ -80,6 +170,27 @@ RtspDecoder::RtspDecoder(const std::string& url,
     verbose_ = verb && (std::string(verb) == "1" || std::string(verb) == "true");
     // 重连预算：由 timeout_reconnect 推导（50 -> 5 次，退避 1s 起封顶 5s）
     max_reconnect_ = std::max(1, timeout_reconnect_ / 10);
+
+    // 可选 worker 调度/发布相位开关（OPT-002/OPT-003，默认关闭；仅 A/B 时开启）
+    worker_id_ = next_worker_id(channel_id_);
+    worker_thread_name_ = env_truthy("PY_VIDEODEC_WORKER_NAME");
+    if (parse_int_env("PY_VIDEODEC_WORKER_NICE", -20, 19, &worker_nice_))
+        worker_nice_set_ = true;
+    phase_stagger_ = env_truthy("PY_VIDEODEC_PHASE_STAGGER");
+    const char* cpu_raw = getenv("PY_VIDEODEC_WORKER_CPUS");
+    if (cpu_raw && *cpu_raw) {
+        std::vector<std::vector<int>> groups;
+        const char* raw = cpu_raw;
+        if (!parse_cpu_groups(raw, &groups)) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                fprintf(stderr,
+                        "[py_videodec] 忽略无效环境变量 PY_VIDEODEC_WORKER_CPUS=%s"
+                        "（示例 0-3 或 0-3;4-7 分组）\n", raw);
+        } else {
+            worker_cpus_ = groups[worker_id_ % groups.size()];
+        }
+    }
 
     // 组装共享解码核心（打开/硬解/转换/重连逻辑见 decoder.h / decoder.cpp）
     decoder_ = std::make_unique<VideoDecoder>();
@@ -161,13 +272,58 @@ void RtspDecoder::release() {
     decoder_->close();
 }
 
+void RtspDecoder::configure_worker_thread() {
+#if defined(__linux__)
+    if (worker_thread_name_) {
+        char name[16];
+        snprintf(name, sizeof(name), "vdec_%llu", (unsigned long long)worker_id_);
+        const int rc = pthread_setname_np(pthread_self(), name);
+        if (rc != 0) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                fprintf(stderr, "[py_videodec] 设置 worker 线程名失败: %s\n",
+                        strerror(rc));
+        }
+    }
+    if (worker_nice_set_) {
+        if (setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), worker_nice_) != 0) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                fprintf(stderr, "[py_videodec] 设置 worker nice=%d 失败: %s\n",
+                        worker_nice_, strerror(errno));
+        }
+    }
+    if (!worker_cpus_.empty()) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        for (int cpu : worker_cpus_) {
+            if (cpu >= 0 && cpu < CPU_SETSIZE) CPU_SET(cpu, &set);
+        }
+        if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true))
+                fprintf(stderr, "[py_videodec] 设置 worker CPU 亲和性失败: %s\n",
+                        strerror(errno));
+        }
+    }
+#endif
+}
+
 void RtspDecoder::worker_loop() {
+    configure_worker_thread();
     // deadline 调度：首个新帧立即转换，之后每 1/worker_max_fps_ 最多一轮；
     // 用绝对截止时间避免“固定间隔比较 + 帧到达相位”造成的交付抖动/腰斩。
     const double period = (worker_max_fps_ > 0.0) ? (1.0 / worker_max_fps_) : 0.0;
     const auto period_dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
         std::chrono::duration<double>(period));
     auto next_deadline = std::chrono::steady_clock::now();
+    if (period > 0.0 && phase_stagger_) {
+        // 黄金比例映射到 [0,1)：相邻 channel_id/序号均匀错开，避免多路同相位发布
+        double frac = std::fmod((double)worker_id_ * kPhaseGoldenRatio, 1.0);
+        if (frac < 0.0) frac += 1.0;
+        next_deadline += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(period * frac));
+    }
     std::vector<uint8_t> work_buf;   // worker 私有转换缓冲（从池里租用）
     const bool tracing = decoder_->trace_enabled();
     for (;;) {
