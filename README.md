@@ -215,7 +215,7 @@ SOPHON_DEC_LOG=frames SOPHON_DEC_LOG_SAMPLE=10 SOPHON_DEC_LOG_SLOW_MS=200 \
 6. `hw=false` → **回退软解**（看 `decoder` 是否 `hevc`/`h264`）。
 7. 所有本地指标正常但 OSD 端到端仍高且稳定 → **摄像头/NVR 编码缓冲或 GOP**（需源侧配合；本日志的 `local_e2e_ms` 不包含摄像头→应用前的延迟）。
 
-分析流程与报告格式见 `skills/decoder-log-analysis/SKILL.md`，字段口径与可复制读取片段见 `skills/decoder-log-analysis/references/sophon-dec-log.md`。
+分析流程与报告格式见 `skills/decoder-log-analysis/SKILL.md`，固定报告模板见 `skills/decoder-log-analysis/references/gt06-report-template.md`（输出到 `reports/<JSONL 基名去掉 .jsonl>_gt06_report.md`），字段口径与可复制读取片段见 `skills/decoder-log-analysis/references/sophon-dec-log.md`。
 
 自动生成分析报告草稿（仅需 Python 3 标准库；`--app-log` 可解析相机映射与“解码2fps 出图间隔”）：
 

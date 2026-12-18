@@ -117,26 +117,20 @@ python3 skills/decoder-log-analysis/scripts/analyze_decoder_log.py \
 - 上游摄像头/NVR 前段延迟仍无法仅凭本日志证明；需要源侧数据或抓包确认。
 - 追加写日志请记录快照时间，或复测前另指定新日志文件。
 
-## 报告格式
+## 报告格式（固定 gt06 模板）
 
-结论先行，每个判断附证据和反证：
+凡输出“解码诊断日志分析报告”且核心是 **出图间隔 >0.6s / 逐路尾部 / 长停顿归因** 时，使用 [`references/gt06-report-template.md`](references/gt06-report-template.md) 作为唯一结构来源：逐字保留章节编号、标题、顺序和表格，不得合并、删减或改写成其它模板；只替换占位符与数据。
 
-```text
-结论：<一句话根因 + 影响范围>
-置信度：高 / 中 / 低（中、低须写缺少的证据）
+- 文件命名：`reports/<JSONL 文件基名去掉 .jsonl>_gt06_report.md`（如 `dec_ch13_frames_yolo26_new.jsonl` → `reports/dec_ch13_frames_yolo26_new_gt06_report.md`）。
+- 模板范围：头部元信息 → 1 结论摘要 → 2 分布与逐路统计（2.1/2.2/2.3）→ 3 主因证据（3.1 聚类 / 3.2 慢帧表）→ 4 基线对照与观察项 → 5 本地源与尾部 → 6 结论建议 → 附映射/口径/复跑。
 
-证据：
-- <时间窗口> <字段> <数值或趋势> → <说明>
+### 固定写作规则
 
-排除项：
-- <候选原因>：<为什么排除>
-
-时间线（有逐帧日志时）：
-- <时间/seq> <帧类型> <关键指标> → <说明>
-
-下一步：
-- <需要补采的字段、对照实验或阈值确认>
-```
+- 所有数字必须由脚本从两份原始日志计算核实；总数/占比/最大时刻必须能与应用日志最终累计行对账。
+- 原因归类必须“支持证据 + 反证/排除项”成对出现，至少两类独立指标；主因必须先排除了本端 CPU/转换/硬解/消费端。
+- `>=1.0s` 每个事件都要落表或列清单；被节流的事件要注明来源（窗口汇总）。
+- 观察项（`inflight` 迁移、延迟抬升、配置告警）单列，不与主因/已通过项混写；端到端 FAIL 必须写清“非本端回归”还是“本端回归”。
+- 表格不得空占位、不得写“同上”“略”；每个表都有数字与单位。
 
 ## 项目适配
 
@@ -145,6 +139,7 @@ python3 skills/decoder-log-analysis/scripts/analyze_decoder_log.py \
 | 日志开关与模式 | `SOPHON_DEC_LOG=off\|summary\|frames`（默认 off） |
 | 输出与采样控制 | `SOPHON_DEC_LOG_FILE`（追加写，推荐指定文件）；`SOPHON_DEC_LOG_INTERVAL`、`SOPHON_DEC_LOG_SAMPLE`、`SOPHON_DEC_LOG_SLOW_MS` |
 | 字段映射、单位、哨兵与基线 | 见 [`references/sophon-dec-log.md`](references/sophon-dec-log.md) |
+| 报告模板与命名 | 固定结构见 [`references/gt06-report-template.md`](references/gt06-report-template.md)；输出到 `reports/<JSONL 基名去掉 .jsonl>_gt06_report.md` |
 | 文档位置 | 项目 `README.md` 的「诊断日志（默认关闭）」章节 |
 | 验证入口 | 本仓库 skill 校验：`./.agents/skills/verify.sh` |
 
@@ -153,6 +148,7 @@ python3 skills/decoder-log-analysis/scripts/analyze_decoder_log.py \
 - 执行 `python3 skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py`：用合成 JSONL + 合成应用日志验证快照/坏行、采样推断、`inflight` 跳变、源端停顿、CPU 尖峰、相机映射与事件关联、Markdown 输出；
 - 用真实日志运行 `analyze_decoder_log.py`，核对自动线索与人工检查一致，并记录日志来源与命令；未实际运行不得声明通过；
 - 对照 [`references/sophon-dec-log.md`](references/sophon-dec-log.md) 的读取片段运行解析，确认坏行统计、分组和慢帧 Top-N 输出正确；
+- 对照 [`references/gt06-report-template.md`](references/gt06-report-template.md) 检查报告 1~6 章与附录齐全、表头与顺序未被改写，且 `>0.6s`/`>=1s` 计数与最终累计行对账一致；
 - 执行 `./.agents/skills/verify.sh` 与候选检查脚本验证结构、引用和总纲声明。
 
 ## 检查表
@@ -164,5 +160,8 @@ python3 skills/decoder-log-analysis/scripts/analyze_decoder_log.py \
 - [ ] 结论有支持证据与反证，区分观测事实和推断
 - [ ] 逐帧结论检查了采样与 `pts_map=false` 的可靠性限制
 - [ ] 未把摄像头/编码器到应用前的延迟归因到本地
-- [ ] 报告包含结论、置信度、证据、排除项与下一步
-- [ ] 未写死项目路径、用户名或设备绝对基线到通用流程
+- [ ] 报告按 [`references/gt06-report-template.md`](references/gt06-report-template.md) 输出，1~6 章与附录齐全
+- [ ] 文件名为 `reports/<JSONL 基名去掉 .jsonl>_gt06_report.md`，标题、表头与章节顺序未被改写
+- [ ] `>=1.0s` 事件逐条列出（含被 10s 节流者由窗口汇总补全），且 >0.6s 总计 = 最终累计行之和
+- [ ] 主因有支持证据、反证/排除项和本地/远端源对照；观察项单列，不与失败/PASS 混写
+- [ ] 报告不含凭据/账号密码；未写死项目路径、用户名或设备绝对基线到通用流程
