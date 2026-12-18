@@ -31,6 +31,8 @@ compile_commands.json
 /core
 core.*
 reports/
+reports_*/
+reports_*.zip
 
 # --- 编辑器 / 操作系统 ---
 .DS_Store
