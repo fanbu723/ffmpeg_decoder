@@ -183,6 +183,7 @@ decoder.release()
 | `PY_VIDEODEC_WORKER_NICE` | 不设置 | `-20..19` 整数，对 worker 线程调用 `setpriority`；无权限时只告警一次不退出 |
 | `PY_VIDEODEC_WORKER_CPUS` | 不设置 | CPU 列表（`0-3`）或分组（`0-3;4-7`，按 `channel_id`/序号轮转选择），限制 worker 亲和性 |
 | `PY_VIDEODEC_PHASE_STAGGER` | 关 | `1`/`true` 时按 `channel_id`/序号在 `[0, 1/target_fps)` 内均匀错开初始发布相位 |
+| `PY_VIDEODEC_ZEROCOPY_OUT` | 开 | `0`/`false` 时回退旧拷贝路径；默认行跨度紧凑时 `decode_frame()` 直接返回池内缓冲的 numpy view（省每帧约 6MB memcpy） |
 
 ## 诊断日志（默认关闭）
 

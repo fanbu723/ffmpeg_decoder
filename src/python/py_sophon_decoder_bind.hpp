@@ -24,6 +24,14 @@
 
 namespace py = pybind11;
 
+// 池化缓冲的共享状态：worker 租用、decode_frame 零拷贝返回后由 Python
+// 数组的 capsule 析构归还。与 RtspDecoder 解耦，保证数组比 decoder 活得久
+// 时归还路径仍安全。
+struct FrameBufferPool {
+    std::mutex mutex;
+    std::vector<std::vector<uint8_t>> free_bufs;
+};
+
 // Sophon bm 硬解码器 pybind11 封装：RTSP → BGR uint8 numpy (H, W, 3)。
 // API 与旧 py_videodec.RtspDecoder 兼容。
 class RtspDecoder {
@@ -80,6 +88,7 @@ private:
     int worker_nice_ = 0;
     std::vector<int> worker_cpus_;          // 选中的 CPU 分组（空=不限制亲和性）
     bool phase_stagger_ = false;
+    bool zero_copy_out_ = true;     // decode_frame 直接返回池内缓冲的 numpy view；0=旧拷贝路径
     int max_reconnect_ = 3;         // 单次断流最大重连次数
     std::mutex mtx_;                // 保护槽/状态与并发释放
     std::unique_ptr<VideoDecoder> decoder_;   // 共享解码核心（仅 worker 线程访问）
@@ -96,7 +105,7 @@ private:
     std::vector<uint8_t> latest_bgr_;
     int latest_w_ = 0, latest_h_ = 0;
     int latest_linesize_ = 0;       // BGR 主平面行字节数（宽非 32 倍数时 > w*3）
-    // 零拷贝交接用的缓冲池（mtx_ 保护）：worker 转换直接写池中缓冲，
+    // 零拷贝交接用的缓冲池（FrameBufferPool::mutex 保护）：worker 转换直接写池中缓冲，
     // 槽与消费者之间只做 O(1) swap；池最多保留 1 块，内存有界。
-    std::vector<std::vector<uint8_t>> free_bufs_;
+    std::shared_ptr<FrameBufferPool> frame_pool_ = std::make_shared<FrameBufferPool>();
 };

@@ -65,6 +65,29 @@ bool env_truthy(const char* name) {
            strcmp(v, "TRUE") == 0;
 }
 
+bool env_falsy(const char* name) {
+    const char* v = getenv(name);
+    if (!v) return false;
+    return strcmp(v, "0") == 0 || strcmp(v, "false") == 0 ||
+           strcmp(v, "FALSE") == 0;
+}
+
+// decode_frame 零拷贝返回的缓冲所有权：Python 数组释放时把 vector 放回共享池。
+struct OwnedFrameBuffer {
+    std::shared_ptr<FrameBufferPool> pool;
+    std::vector<uint8_t> buf;
+};
+
+void release_owned_frame_buffer(void* p) {
+    auto* owned = static_cast<OwnedFrameBuffer*>(p);
+    if (owned->pool) {
+        std::lock_guard<std::mutex> lk(owned->pool->mutex);
+        if (owned->pool->free_bufs.empty())
+            owned->pool->free_bufs.push_back(std::move(owned->buf));
+    }
+    delete owned;
+}
+
 bool parse_int_env(const char* name, int lo, int hi, int* out) {
     const char* v = getenv(name);
     if (!v || !*v) return false;
@@ -177,6 +200,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
     if (parse_int_env("PY_VIDEODEC_WORKER_NICE", -20, 19, &worker_nice_))
         worker_nice_set_ = true;
     phase_stagger_ = env_truthy("PY_VIDEODEC_PHASE_STAGGER");
+    zero_copy_out_ = !env_falsy("PY_VIDEODEC_ZEROCOPY_OUT");
     const char* cpu_raw = getenv("PY_VIDEODEC_WORKER_CPUS");
     if (cpu_raw && *cpu_raw) {
         std::vector<std::vector<int>> groups;
@@ -397,10 +421,10 @@ void RtspDecoder::worker_loop() {
             }
             if (work_buf.size() < need) {
                 {
-                    std::lock_guard<std::mutex> lk(mtx_);
-                    if (!free_bufs_.empty()) {
-                        work_buf.swap(free_bufs_.back());
-                        free_bufs_.pop_back();
+                    std::lock_guard<std::mutex> lk(frame_pool_->mutex);
+                    if (!frame_pool_->free_bufs.empty()) {
+                        work_buf.swap(frame_pool_->free_bufs.back());
+                        frame_pool_->free_bufs.pop_back();
                     }
                 }
                 if (work_buf.size() < need) work_buf.resize(need);   // 池中无合适块
@@ -506,6 +530,21 @@ py::object RtspDecoder::decode_frame() {
         decoder_->trace_consumer(seq_gap, wait_ms, slot_age_ms);
     }
 
+    // 常见 1080p 等行跨度紧凑（ls == w*3）时，直接把池内缓冲包装成 numpy
+    // view，由 capsule 在数组释放时归还缓冲，省去每帧 6MB memcpy/分配。
+    // linesize 大于 w*3（宽非 32 倍数）时仍走旧路径，保证返回 C 连续数组。
+    if (zero_copy_out_ && (size_t)ls == row) {
+        std::unique_ptr<OwnedFrameBuffer> owned(
+            new OwnedFrameBuffer{frame_pool_, std::move(out)});
+        const uint8_t* data = owned->buf.data();
+        py::capsule base(owned.get(), "py_videodec_frame_buf",
+                         &release_owned_frame_buffer);
+        owned.release();   // 生命周期交给 capsule
+        return py::array_t<uint8_t>(
+            {static_cast<py::ssize_t>(h), static_cast<py::ssize_t>(w),
+             static_cast<py::ssize_t>(3)}, data, base);
+    }
+
     py::array_t<uint8_t> arr(
         {static_cast<py::ssize_t>(h), static_cast<py::ssize_t>(w),
          static_cast<py::ssize_t>(3)});
@@ -521,11 +560,11 @@ py::object RtspDecoder::decode_frame() {
                 std::memcpy(dst + (size_t)y * row,
                             out.data() + (size_t)y * (size_t)ls, row);
         }
-        std::lock_guard<std::mutex> lk(mtx_);
+        std::lock_guard<std::mutex> lk(frame_pool_->mutex);
         // 归还缓冲到池（限 1 块：latest + worker 工作缓冲 + 消费者各一块，
         // 多余块直接释放，避免消费者慢时内存持续上涨）。
-        if (!out.empty() && free_bufs_.empty())
-            free_bufs_.push_back(std::move(out));
+        if (!out.empty() && frame_pool_->free_bufs.empty())
+            frame_pool_->free_bufs.push_back(std::move(out));
     }
     return arr;
 }
