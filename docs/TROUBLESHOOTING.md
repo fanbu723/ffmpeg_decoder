@@ -3,7 +3,9 @@
 本文件按「症状 → 原因 → 处理 → 验证」记录 `ascend-ffmpeg` 在构建、运行、容量压测与日志
 分析中会遇到的问题。
 
-- 用法 / 字段 / 判定速查：`README.md`
+- 项目概览与快速开始：`README.md`
+- 用法 / 构建 / API：`docs/USAGE.md`
+- 诊断日志字段 / 判定速查：`docs/DIAGNOSTICS.md`
 - 优化建议与已完成项：`docs/OPTIMIZATION.md`
 - 测试报告：`docs/TEST_REPORT.md`
 - 文中 RTSP 地址、账号、IP 等均为占位符。
@@ -322,6 +324,8 @@
   ```
 
 ### 6.2 字段口径与离线分析
+
+完整字段列表与判读见 `docs/DIAGNOSTICS.md`；下面只列排查常用项。
 
 - `pacing_skip` 高：worker 按 `target_fps` 限速跳过（正常限速）。
 - `pacing_late_reset`：落后超过一个周期后重新对齐（如全局停顿）。

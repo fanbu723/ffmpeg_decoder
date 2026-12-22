@@ -7,7 +7,7 @@
 
 - 最后更新：2026-12-22
 - 分析范围：`ascend-ffmpeg` 分支全量（`src/`、`include/`、`test/`、`skills/`、`docs/`、`build.sh`、`CMakeLists.txt`）
-- 结构说明：`README.md`「项目结构」（暂无独立 `docs/STRUCTURE.md`）
+- 结构说明：`docs/ARCHITECTURE.md`「项目结构」（README 只保留概览、快速开始与文档导航）
 - 基线命令与结果：
   - `bash build.sh cli`：通过（exit 0；产物 `build/ascend_decoder`、`build/libvideodec-c++.so`）
   - `bash build.sh py`：通过（exit 0；产物 `build/py_videodec.so`）
@@ -56,10 +56,10 @@
   同步 docstring 中的生产 `decode_mode` 描述。
 - 验收标准与验证命令：`python3 test/probe_ascend_capacity.py --help` 与文件头示例一致；
   `python3 test/probe_ascend_capacity.py capacity --help` 可运行；
-  `grep -rn "temp/rtsp_urls\| all " test/probe_ascend_capacity.py README.md` 无未实现项；
+  `grep -rn "temp/rtsp_urls\| all " test/probe_ascend_capacity.py docs/USAGE.md` 无未实现项；
   `grep -n "生产用法" test/probe_ascend_capacity.py` 无与现场口径冲突的表述。
 - 风险与回滚：仅文档/默认值调整，改动行级可回滚。
-- 涉及路径：`test/probe_ascend_capacity.py`、`README.md`
+- 涉及路径：`test/probe_ascend_capacity.py`、`docs/USAGE.md`
 - 发现日期：2026-12-22
 
 ### OPT-003 统一测试/探针脚本的 `build/` 导入路径
@@ -86,7 +86,7 @@
 - 状态：`proposed`
 - 优先级：P2
 - 类别：入口与脚本
-- 证据：同一组环境变量在 `README.md`（运行依赖 / 项目结构）、`docs/TROUBLESHOOTING.md` 1.1、
+- 证据：同一组环境变量在 `docs/USAGE.md`（运行环境）、`docs/TROUBLESHOOTING.md` 1.1、
   `docs/TEST_REPORT.md` §5 多处重复；漏配时表现为全软解
   （`docs/TROUBLESHOOTING.md` 1.1）。
 - 问题与影响：环境配置重复且易漂移，是现场 “硬解数为 0” 的主要诱因。
@@ -95,7 +95,7 @@
 - 验收标准与验证命令：`source scripts/env.sh && ldd build/py_videodec.so | grep -c "not found"` 输出 0；
   `docs/` 与 README 中完整命令只保留一处（其余为链接）。
 - 风险与回滚：纯新增脚本，不影响构建/运行；可删除。
-- 涉及路径：`scripts/env.sh`（新增）、`README.md`、`docs/TROUBLESHOOTING.md`
+- 涉及路径：`scripts/env.sh`（新增）、`docs/USAGE.md`、`docs/TROUBLESHOOTING.md`
 - 发现日期：2026-12-22
 
 ### OPT-005 处理 `Decode sem_timewait = -1` 同 channel 释放超时
@@ -122,36 +122,21 @@
 - 类别：文档同步
 - 证据：`test/probe_hw_concurrency.py`（`--ladder`/`--watch-all`/`--url` 文件）与
   `test/probe_ascend_capacity.py`（`capacity`/`latency`/`latency-frames`）都提供并发阶梯能力，
-  `README.md` 两节分别描述，未说明各自适用场景。
+  `docs/USAGE.md`「测试 / 压测脚本」两节分别描述，未说明各自适用场景。
 - 问题与影响：使用者难以判断该用哪个探针，参数口径不同易混用。
-- 建议：在 README 与两个脚本 docstring 各加一句定位说明：
+- 建议：在 `docs/USAGE.md` 与两个脚本 docstring 各加一句定位说明：
   `probe_hw_concurrency.py` 用于硬解通道/channel_id 并发验证；
   `probe_ascend_capacity.py` 用于容量/延迟/内存/设备利用率综合测量。
-- 验收标准与验证命令：两脚本 `--help` 与 README 描述一致；无互相矛盾的参数说明。
+- 验收标准与验证命令：两脚本 `--help` 与 `docs/USAGE.md` 描述一致；无互相矛盾的参数说明。
 - 风险与回滚：文档改动，低风险。
-- 涉及路径：`README.md`、`test/probe_hw_concurrency.py`、`test/probe_ascend_capacity.py`
-- 发现日期：2026-12-22
-
-### OPT-007 将结构说明从 README 拆出为 `docs/STRUCTURE.md`
-
-- 状态：`proposed`
-- 优先级：P2
-- 类别：结构 / 文档同步
-- 证据：目录结构仅存在于 `README.md`「项目结构」（约 40 行），`docs/` 下无独立结构说明；
-  每次新增文档/脚本需同时改 README 结构树与 `docs/` 交叉引用。
-- 问题与影响：结构说明与使用文档混在一起，后续增删文件容易漏改。
-- 建议：新增 `docs/STRUCTURE.md`（顶层目录职责、入口、必备文件、验证命令、忽略项），
-  README 保留摘要并链接。
-- 验收标准与验证命令：`docs/STRUCTURE.md` 列出的目录与 `find`/`ls` 实际一致；
-  README 中结构树改为链接；`git diff --check` 通过。
-- 风险与回滚：纯文档调整，低风险。
-- 涉及路径：`docs/STRUCTURE.md`、`README.md`
+- 涉及路径：`docs/USAGE.md`、`test/probe_hw_concurrency.py`、`test/probe_ascend_capacity.py`
 - 发现日期：2026-12-22
 
 ## 已完成 / 已否决
 
 | 编号 | 结果 | 证据或原因 | 日期 |
 |---|---|---|---|
+| OPT-007 结构说明从 README 迁至 `docs/ARCHITECTURE.md` | done | README 精简为概览/快速开始/文档导航；项目结构见 `docs/ARCHITECTURE.md`，相关引用已同步 | 2026-12-22 |
 | OPT-101 出帧完整性（EOF flush / EAGAIN 不丢包 / 本地文件不设 NOBUFFER / 关键帧标记） | done | 50 帧样本 50/50；250 帧快速全解 250/250；见 `docs/TROUBLESHOOTING.md` 3.1 | 2026-12-15 |
 | OPT-102 解复用层稀疏解码（`decode_mode=2`） | done | 250 帧样本 tail0=5、tail5=30；单路负载约 1/8 | 2026-12-15 |
 | OPT-103 稀疏模式关闭 worker 限速 | done | 稀疏出帧 ~1 → 2.7–3.2fps（≥ target） | 2026-12-15 |
@@ -166,7 +151,6 @@
 
 ## 待确认问题
 
-- `docs/STRUCTURE.md` 是否纳入（OPT-007）；若纳入，README 结构树改为链接。
 - `temp/rtsp_urls` 默认名以哪个为准：统一为 `temp/rtsp_url`，还是要求 `--urls` 显式必填。
 - `Decode sem_timewait = -1`（OPT-005）是否安排实机验证与修复排期。
 
@@ -175,7 +159,8 @@
 | 日期 | 变更 | 验证 |
 |---|---|---|
 | 2026-12-22 | 初始分析；合并原 `optimization-roadmap.md` 内容并删除该文件 | `bash build.sh cli/py`、skill pytest 2 passed、`py_compile`、`git diff --check` 均通过 |
-| 2026-12-22 | 测试报告与证据合并为 `docs/TEST_REPORT.md`，删除旧报告与 `test-evidence/` | `docs/` 仅保留 `OPTIMIZATION.md`、`TROUBLESHOOTING.md`、`TEST_REPORT.md` |
+| 2026-12-22 | 测试报告与证据合并为 `docs/TEST_REPORT.md`，删除旧报告与 `test-evidence/` | `docs/` 文档合并完成 |
+| 2026-12-22 | README 精简；详细内容拆到 `docs/USAGE.md`、`docs/ARCHITECTURE.md`、`docs/DIAGNOSTICS.md` | `git diff --check`、文档链接检查、skill pytest、py_compile、`bash build.sh cli/py` 通过 |
 
 ## 附：开发与提交约定
 

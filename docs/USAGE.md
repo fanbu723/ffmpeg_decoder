@@ -1,0 +1,317 @@
+# 使用与构建指南
+
+本文档提供依赖、构建、运行环境、CLI、C++ / Python API、部署与测试脚本的详细说明；
+项目概览与快速开始见 [README](../README.md)。
+
+## 依赖
+
+- FFmpeg 开发库：`libavcodec` / `libavformat` / `libavutil` / `libswscale`
+- CMake >= 3.10，GCC（C++14）
+- 昇腾硬解需 FFmpeg 已编译昇腾支持（含 `h264_ascend` / `h265_ascend` 解码器）
+
+Ubuntu 安装 FFmpeg 开发库（仅系统 FFmpeg/软解构建；硬解需下方 FFmpeg-Ascend）：
+
+```bash
+apt install -y libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
+```
+
+## 构建
+
+```bash
+bash build.sh            # 默认 cli：ascend_decoder + libvideodec-c++.so
+bash build.sh cli        # CLI：ascend_decoder + libvideodec-c++.so
+bash build.sh lib        # 只构建共享解码核心：libvideodec-c++.so
+bash build.sh py         # Python 模块：py_videodec.so + libvideodec-c++.so（需昇腾容器）
+bash build.sh all        # cli + py 都构建
+```
+
+构建树（中间文件，统一在 `build/` 下，分 cpp / py 两个子目录）：
+
+- `build/cpp/`：cli / lib 的 CMake 构建树
+- `build/py/`：py 模块的 CMake 构建树
+
+产物（统一输出到 `build/` 根目录）：
+
+- `build/ascend_decoder`：CLI 可执行文件
+- `build/libvideodec-c++.so`：共享解码核心 `VideoDecoder`（CLI / py 模块 / 外部 C++ 均可链接）
+- `build/py_videodec.so`：pybind11 模块（CMake 已去掉 Python ABI 后缀、文件名固定）
+
+外部 C++ 程序链接共享解码核心：
+
+```bash
+g++ -std=c++14 -I include -L build your_app.cpp -o your_app \
+    -l:libvideodec-c++.so \
+    $(pkg-config --cflags --libs libavcodec libavformat libavutil libswscale)
+```
+
+> 注意：`ascend_decoder` 与 `py_videodec.so` 均链接 `libvideodec-c++.so`；
+> 部署/运行时把 `libvideodec-c++.so` 与可执行文件（或 `py_videodec.so`）放同目录，
+> 或将其加入 `LD_LIBRARY_PATH`。
+
+### 昇腾 FFmpeg（FFmpeg-Ascend）编译
+
+硬解需 FFmpeg 带 `h264_ascend` / `h265_ascend`。可用仓库脚本从官方来源（Ascend/VisionSDK）编译：
+
+```bash
+bash ffmpeg/ffmpeg_build.ascend.sh                           # 产物：temp/ffmpeg/build/ffmpeg-ascend/
+bash ffmpeg/ffmpeg_build.ascend.sh --sample /tmp/test.h264  # 可选：硬解冒烟
+```
+
+`build.sh` 会自动按顺序查找 FFmpeg：`ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` →
+`temp/ffmpeg/build/ffmpeg-ascend`；都找不到时 `cli/lib` 回退系统 FFmpeg、`py` 报错。
+也可手动指定：
+
+```bash
+export PKG_CONFIG_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib/pkgconfig"
+bash build.sh cli
+ASCEND_FFMPEG_PREFIX="$PWD/temp/ffmpeg/build/ffmpeg-ascend" bash build.sh py
+```
+
+容器内若已有 `/app/ffmpeg-ascend`，无需重编。py 模块需在昇腾容器中执行 `bash build.sh py`
+（CANN 8.3.RC1 环境验证）。
+
+## 运行环境
+
+- `LD_LIBRARY_PATH` 需含 ffmpeg-ascend 的 lib（如 `temp/ffmpeg/build/ffmpeg-ascend/lib`
+  或 `/app/ffmpeg-ascend/lib`）与昇腾运行库；容器内先执行
+  `source "$ASCEND_TOOLKIT_HOME/set_env.sh"`。
+- `PYTHONPATH` 需含模块所在目录（如 `build/`）。
+- 解码器选择环境变量 `PY_VIDEODEC_DECODER`：`auto`（默认，硬解优先、失败回退软解）/
+  `hw`（强制硬解）/ `sw`（强制软解）。
+
+示例：
+
+```bash
+export ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}
+source "$ASCEND_TOOLKIT_HOME/set_env.sh"
+export LD_LIBRARY_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib:${LD_LIBRARY_PATH:-}"
+export PYTHONPATH="$PWD/build:${PYTHONPATH:-}"
+```
+
+## CLI
+
+产物在 `build/` 下。可先 `cd build` 后执行，或保留相对路径 `./build/ascend_decoder`；运行时实时打印解码耗时统计（累计耗时、平均每帧 ms、解码速率 fps）：
+
+```bash
+# 解码本地文件，每秒存 1 张到默认目录 captures/
+./build/ascend_decoder -i video.mp4
+
+# RTSP 流，2 秒一张存到 shots/
+./build/ascend_decoder -i rtsp://ip:8554/live -o shots -f 2
+
+# 只存前 10 帧（每帧都存）
+./build/ascend_decoder -i video.mp4 -f 0 -n 10
+
+# 强制昇腾硬解 + 详细日志
+./build/ascend_decoder -i video.mp4 --hw -v
+
+# 双卡环境选 device 1 强制硬解
+./build/ascend_decoder -i rtsp://ip:8554/live --hw --device-id 1
+
+# 强制软件解码
+./build/ascend_decoder -i video.mp4 --sw
+
+# 稀疏解码：每个关键帧后额外解 5 个 P 帧（降低 VDEC 负载；见 ARCHITECTURE.md）
+./build/ascend_decoder -i rtsp://ip:8554/live --hw --decode-mode 2 --sparse-tail 5
+
+# 只解关键帧（等价 --decode-mode 2 --sparse-tail 0）
+./build/ascend_decoder -i video.mp4 --hw --keyframe-only
+
+# 手动指定 JPEG 质量（1-31，越小越清晰）与 UDP 传输
+./build/ascend_decoder -i rtsp://ip:8554/live -q 3 -t udp
+```
+
+### 命令行参数
+
+| 参数 | 说明 | 默认值 |
+|------|------|--------|
+| `-i <input>` | 输入：本地视频文件 或 `rtsp://` 地址 | 必填 |
+| `-o <dir>` | 图片保存目录（自动创建） | `captures` |
+| `-f <sec>` | 保存间隔（秒），`0` = 每帧保存 | `1` |
+| `-n <count>` | 最多保存张数，`0` = 不限 | `0` |
+| `-q <1-31>` | JPEG 质量，越小越清晰 | `2` |
+| `-t <tcp\|udp>` | RTSP 传输协议 | `tcp` |
+| `--hw` | 强制昇腾硬解（找不到则报错退出） | 关闭 |
+| `--sw` | 强制软件解码 | 关闭 |
+| `--device-id <id>` | 昇腾解码设备号（多卡时选 0/1/...，解码器所在设备） | `0` |
+| `--decode-mode <0\|1\|2>` | 解码帧型：`0` 全解 / `1` 仅 I/P（软解生效）/ `2` 稀疏（关键帧+tail） | `-1`（全解） |
+| `--sparse-tail <n>` | `decode-mode=2` 时每关键帧后额外解 n 个 P 帧（`-1`=按 target 自动） | `-1` |
+| `--keyframe-only` | 只解关键帧（等价 `--decode-mode 2 --sparse-tail 0`） | 关闭 |
+| `-v` | 显示解码器等详细信息 | 关闭 |
+| `-h, --help` | 显示帮助 | — |
+
+### 图片命名
+
+按保存时刻生成文件名（含毫秒与序号，避免重名）：
+
+```text
+captures/20260901_143523_012_0000.jpg
+         └─ 年 月 日 时 分 秒 毫秒 序号
+```
+
+## C++ 共享库
+
+头文件在 `include/`，链接 `libvideodec-c++.so`（运行时置于可执行文件同目录或加入 `LD_LIBRARY_PATH`）：
+
+```cpp
+#include "decoder.h"
+#include <cstdio>
+
+int main(int argc, char** argv) {
+    VideoDecoder dec;
+    dec.set_transport("tcp");
+    dec.set_decoder_choice(DecoderChoice::Auto);   // Auto / Hw / Sw
+    if (argc < 2 || !dec.open(argv[1])) {          // 本地文件 或 rtsp://
+        fprintf(stderr, "open failed\n");
+        return 1;
+    }
+    int r;
+    while ((r = dec.read_frame()) == 1) {          // 1=有帧，0=断流/EOF
+        const AVFrame* f = dec.frame();
+        const uint8_t* bgr = nullptr;
+        int ls = 0, w = 0, h = 0;
+        if (dec.convert(f, AV_PIX_FMT_BGR24, 0, 0, &bgr, &ls, &w, &h)) {
+            // ... 使用 BGR 数据 ...
+        }
+        av_frame_unref(dec.frame());
+    }
+    dec.close();
+    return 0;
+}
+```
+
+```bash
+# 编译并运行
+g++ -std=c++14 -I include main.cpp -o app -L build -l:libvideodec-c++.so \
+    $(pkg-config --cflags --libs libavcodec libavformat libavutil libswscale)
+./app rtsp://ip:8554/live
+```
+
+主要接口：`open()` / `read_frame()` / `frame()` / `convert()` / `reconnect()` / `close()`，
+详见 `include/decoder.h`。
+
+## Python 模块
+
+`src/py_ascend_decoder_bind.cpp` 用 pybind11 把同一套昇腾硬解逻辑封装成 `py_videodec` 模块，
+**沿用旧模块名 `py_videodec`、API 兼容**，可直接替换（如 `/app/ascend/cpp-libs/py_videodec.so`）：
+
+```python
+import py_videodec
+
+decoder = py_videodec.RtspDecoder(
+    url, decoder_type=0, timeout_reconnect=50, target_fps=1.0,
+    only_key_frame=0, device_id=0, output_width=0, output_height=0,
+    channel_id=-1,          # -1=插件默认；同一 device 多路硬解需各给 0..N-1
+    decode_mode=-1,         # -1=全解；2=稀疏（关键帧+tail，降低 VDEC 负载）
+    sparse_tail=-1)         # decode_mode=2 时每关键帧后额外解 P 帧数（-1=按 target 自动）
+frame = decoder.decode_frame()   # 返回“最新帧”BGR numpy (H,W,3)；空帧返回 None
+decoder.release()
+```
+
+- 确保 `PYTHONPATH` 含 `build/`（`py_videodec.so` 所在目录），且 `libvideodec-c++.so` 与它同目录
+  或可被 `LD_LIBRARY_PATH` 找到。
+- 环境变量 `PY_VIDEODEC_DECODER=auto|hw|sw` 选择软硬解（默认 `auto`）。
+- 多路硬解 `channel_id`、稀疏解码、重连语义详见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+### 部署
+
+把 `py_videodec.so` 与 **`libvideodec-c++.so`（必须同目录）**
+一起拷贝到目标机 `PYTHONPATH` 目录（如 `/app/ascend/cpp-libs/`）覆盖线上 `py_videodec.so`，
+确认 `LD_LIBRARY_PATH` 包含 ffmpeg-ascend 与昇腾运行库后重启业务即可。`decoder.py` 无需改动。
+
+实测 / 长期观察（60 路软解，`test/stress_decode.py`）：
+
+- 容器内 60 路软解 150s：60/60 出帧、0 错误、126 次重建，RSS 稳定在 350~385MB
+  （60 路软解 + 60 线程稳态占用），重建循环不产生额外增长；单路反复构造/释放
+  50~60 次 RSS 仅 +0.5~2MB。盒子硬解场景占用通常更低。
+- 长时间观察：RSS 有 ~0.2MB/s 级轻微上漂，属 glibc malloc arena 缓存，非逐帧
+  泄漏；建议盒子上跑 2h soak 观察是否收敛。
+
+## 环境变量
+
+| 变量 | 说明 | 默认 |
+|------|------|------|
+| `PY_VIDEODEC_DECODER` | 解码器选择：`auto`（硬解优先、失败回退软解）/ `hw`（强制硬解）/ `sw`（强制软解） | `auto` |
+| `PY_VIDEODEC_VERBOSE` | `1` 或 `true` 时打印解码器信息（stderr） | 关闭 |
+| `PY_VIDEODEC_DECODE_MODE` | 解码帧型 `all`/`ip`/`i`（或 `0`/`1`/`2`），等价 `decode_mode` | 未设（全解） |
+| `PY_VIDEODEC_WORKER_FPS` | 后台转 BGR/送槽限速（`target_fps=0` 时生效） | 未设 |
+
+> 说明：环境变量名沿用旧 `PY_VIDEODEC_*`，保持不变。
+> 诊断日志环境变量 `ASCEND_DEC_LOG*` 见 [DIAGNOSTICS.md](DIAGNOSTICS.md)。
+
+## 测试 / 压测脚本（test/）
+
+以下命令均在仓库根目录执行。
+
+**`test/stress_decode.py` — 多路压测 + 断流注入**
+
+```bash
+# 盒子真实多路（每行一个 openUrl）
+python3 test/stress_decode.py --urls-file url.txt --streams 60 \
+    --runtime 600 --inject-every 30 --decoder auto --device-id 0
+
+# 本地单路多并发（配合 mediamtx + rtsp_pusher）
+python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
+    --streams 60 --target-fps 2 --runtime 150 --inject-every 20 --decoder sw
+```
+
+- `--inject-every N`：每 N 秒强制重建一部分解码器（`--inject-ratio` 比例）模拟断流；
+  网络级断流可配合重启 mediamtx / 掐摄像头触发内部带退避重连。
+- 输出：每路出帧数、错误数、重建数、全程 RSS（含峰值/增长）。
+- 长期观察：长时间 RSS 有 ~0.2MB/s 级轻微上漂，属 glibc malloc arena 缓存，非逐帧
+  泄漏；建议盒子上跑 2h soak 观察是否收敛。
+
+**`test/repro_py_videodec_ascend.py` — 现场复现 / 出帧验证**（用本模块直接打流，验证
+openUrl PLAY 500 是否复现、画面是否真实出帧，可存 JPEG 核对）：
+
+```bash
+# 直连一个 RTSP，持续 60s 并每 5s 存一帧核对真实出图
+python3 test/repro_py_videodec_ascend.py --url rtsp://ip:554/openUrl/xxxx \
+    --duration 60 --save-dir /tmp/shots --save-interval 5
+# 或串行测 url.txt 前 N 个（--count 10 --device-id 0）；其余参数见脚本 docstring
+```
+
+**`test/probe_hw_concurrency.py` — 硬解通道容量探针**（并发/常驻测试、channel_id 验证）：
+
+```bash
+# 阶梯保持：开一条保一条（不释放）逐路加到上限；每卡每路自动分配递增 channel_id
+python3 test/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
+    --ladder --batch 1 --rounds 24 --batch-gap 3
+
+# 创建即释放模式看瞬时吞吐：--streams 40 --devices 0,1（可用 --stagger-ms 错峰启动）
+```
+
+> 实测结论（310P3）：同 device 多路硬解必须用不同 channel_id，否则只有第 1 路成功；
+> 显式分配后 48 路（24/device）同时常驻硬解、0 回退、每路 ~21-27fps 实时（未探到上限）。
+
+**`test/probe_ascend_capacity.py` — 容量 / 延迟 / 内存 / 码流信息探针**：
+
+```bash
+# 1) 逐路码流信息：编码/分辨率/帧率/pix_fmt/GOP/码率（ffprobe）
+python3 test/probe_ascend_capacity.py info --urls url.txt
+
+# 2) 端到端延迟（OSD OCR，需 cv2 + rapidocr_onnxruntime；--no-ocr 只测首帧/解码耗时）
+python3 test/probe_ascend_capacity.py latency --url "rtsp://..." --saves 20 --device-id 0
+
+# 3) 并发容量阶梯：自动按 device 分配递增 channel_id，并在每级结束采样 DVPP VDEC 利用率
+python3 test/probe_ascend_capacity.py capacity --url "rtsp://..." \
+    --channels 1,2,4,8,16 --duration 20 --target-fps 1 --device-id 0
+python3 test/probe_ascend_capacity.py capacity --urls url.txt \
+    --channels 8,16,24 --devices 0,1 --duration 20 --target-fps 2
+
+# 4) 对已有截图目录补做 OSD 延迟分析
+python3 test/probe_ascend_capacity.py latency-frames --dir /tmp/latency_shots
+```
+
+- 报每级：开流成功/失败数、硬解数、每路交付 fps（均/min/max）、达标路数、开流耗时、
+  RSS/HWM/每路内存、fd/线程/CPU；加 `--no-npu` 可关闭 `npu-smi` 采样。
+- 设备利用率：脚本用 `npu-smi info -m` 把 CANN `device_id` 映射到 `(NPU ID, Chip ID)`，
+  再读 `DVPP VDEC Usage Rate(%)`（AICore 不反映 VDEC 负载）。
+- 容量判读：开流数 = N 且硬解数 = N 且每路 fps ≥ `--min-fps` 为稳定级；出现软解回退/
+  创建失败/fps 明显低于目标即到拐点。
+
+**`test/decoder_utils.py` — 批量开流工具**：`open_many()` 并行构造解码器（构造期释放 GIL），
+默认 `channel_id="auto"` 按 device 分组从 0 递增分配，`device_id` 支持传列表做多 device 轮询。
+
+**`test/capacity_modes.py` — fps 定值下三档 `decode_mode` 容量测试**：统计每 device 硬解/软解
+分布，支持 `--channel-base` 规避泄漏通道；示例见脚本 docstring 与 [TEST_REPORT.md](TEST_REPORT.md)。
