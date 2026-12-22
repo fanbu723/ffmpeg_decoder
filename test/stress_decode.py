@@ -11,11 +11,11 @@
 python3 test/stress_decode.py --url rtsp://127.0.0.1:8554/live3 \
     --streams 60 --target-fps 2 --runtime 120 --inject-every 15 --decoder sw
 
-# 盒子（每行一个真实 openUrl / 摄像头 RTSP）
+# 现场（每行一个真实 openUrl / 摄像头 RTSP）
 python3 test/stress_decode.py --urls-file url.txt --streams 60 \
     --runtime 600 --inject-every 30 --decoder auto
 
-# 盒子真实场景 + 高并发名额占满
+# 现场真实场景 + 高并发名额占满
 PY_VIDEODEC_DECODER=auto python3 test/stress_decode.py --urls-file url.txt \
     --streams 48 --target-fps 2 --runtime 300 --inject-every 20 --device-id 0
 

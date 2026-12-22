@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-probe_ascend_capacity.py — 昇腾平台 RTSP 硬解容量 / 延迟 / 内存探针
+probe_nvidia_capacity.py — NVIDIA RTX 平台 RTSP 硬解容量 / 延迟 / 内存探针
 =====================================================================
-基于 py_videodec（昇腾 VDEC h264_ascend/h265_ascend 硬解）对真实 RTSP 流做：
+基于 py_videodec（NVIDIA NVDEC h264_cuvid/hevc_cuvid 硬解）对真实 RTSP 流做：
 
   1) info      — 逐路码流信息：编码/分辨率/帧率/像素格式/GOP（关键帧间隔）/码率
   2) latency   — 端到端延迟：保存带 OSD 时间水印的帧，OCR 水印时间与保存墙钟比对；
@@ -15,31 +15,31 @@ probe_ascend_capacity.py — 昇腾平台 RTSP 硬解容量 / 延迟 / 内存探
 约定：
   - 这是“稀疏取帧”场景的容量（decode_mode=2 只解关键帧 + sparse_tail，target_fps
     限速转 BGR），也正是本项目生产用法；可用 --decode-mode 0 测全量解码对比。
-  - 内存以进程 VmRSS / VmHWM 计。昇腾硬解输出帧由 FFmpeg 分配/拷贝在进程内存，RSS 可反映；
-    设备侧 VDEC 利用率/显存用 `npu-smi info -t usages` 另行观察，本脚本在每级测量结束时
-    追加采样一次 `DVPP VDEC Usage Rate(%)`（可用 --no-npu 关闭）。
-  - 端到端延迟包含：摄像头编码 + 网络 + 解复用缓冲 + VDEC 解码 + 转 BGR，以 OSD 为准。
-  - 同一 device 上多路硬解必须分配互不相同的 channel_id；本脚本默认按 device 自动分配。
+  - 内存以进程 VmRSS / VmHWM 计。NVDEC 硬解输出帧由 FFmpeg 分配/拷贝在进程内存，RSS 可反映；
+    GPU/NVDEC 利用率与显存用 `nvidia-smi --query-gpu=...` 另行采样，本脚本在每级测量结束时
+    追加采样一次（可用 --no-npu/--no-gpu 关闭）。
+  - 端到端延迟包含：摄像头编码 + 网络 + 解复用缓冲 + NVDEC 解码 + 转 BGR，以 OSD 为准。
+  - device_id 为 NVIDIA GPU 序号；channel_id 仅为旧 API 兼容（NVDEC 忽略）。
 
 用法示例：
   # 1) 全部流的码流信息
-  python3 test/probe_ascend_capacity.py info --urls temp/rtsp_urls
+  python3 test/probe_nvidia_capacity.py info --urls temp/rtsp_urls
 
   # 2) 单路端到端延迟（需 cv2 + rapidocr_onnxruntime，可用 --no-ocr 跳过 OCR）
-  python3 test/probe_ascend_capacity.py latency --url "rtsp://..." --saves 20 --device-id 0
+  python3 test/probe_nvidia_capacity.py latency --url "rtsp://..." --saves 20 --device-id 0
 
   # 3) 并发容量阶梯（用同一路本地摄像头重复开，隔离网络带宽影响）
-  python3 test/probe_ascend_capacity.py capacity --url "rtsp://192.168.2.32:8554/..." \
+  python3 test/probe_nvidia_capacity.py capacity --url "rtsp://192.168.2.32:8554/..." \
       --channels 1,2,4,8,16 --duration 20 --target-fps 1
 
-  # 4) 用清单里的 16 路不同流做容量阶梯，双 device 轮询
-  python3 test/probe_ascend_capacity.py capacity --urls temp/rtsp_urls \
+  # 4) 用清单里的 16 路不同流做容量阶梯，双 GPU 轮询
+  python3 test/probe_nvidia_capacity.py capacity --urls temp/rtsp_urls \
       --channels 8,16,24 --devices 0,1 --duration 20
 
 环境：
   export PYTHONPATH="$PWD/build:$PYTHONPATH"
-  export LD_LIBRARY_PATH="/app/ffmpeg-ascend/lib:<Ascend 运行库>:${LD_LIBRARY_PATH:-}"
-  FFPROBE 自动查找：FFMPEG_ROOT/bin → /app/ffmpeg-ascend/bin → temp/ffmpeg/build/ffmpeg-ascend/bin → PATH
+  export LD_LIBRARY_PATH="/app/ffmpeg-nvidia/lib:${LD_LIBRARY_PATH:-}"
+  FFPROBE 自动查找：FFMPEG_ROOT/bin → /app/ffmpeg-nvidia/bin → temp/ffmpeg/build/ffmpeg-nvidia/bin → PATH
 """
 
 import argparse
@@ -63,8 +63,8 @@ def _find_ffprobe():
     cands = []
     if FFMPEG_ROOT:
         cands.append(os.path.join(FFMPEG_ROOT, "bin", "ffprobe"))
-    cands += ["/app/ffmpeg-ascend/bin/ffprobe",
-              os.path.join(BASE, "temp/ffmpeg/build/ffmpeg-ascend/bin/ffprobe")]
+    cands += ["/app/ffmpeg-nvidia/bin/ffprobe",
+              os.path.join(BASE, "temp/ffmpeg/build/ffmpeg-nvidia/bin/ffprobe")]
     for c in cands:
         if os.path.isfile(c) and os.access(c, os.X_OK):
             return c
@@ -121,58 +121,62 @@ def run_ffprobe(args, timeout=25):
         return "", str(exc)
 
 
-def _npu_map():
-    """CANN device_id (Chip Logic ID) -> (NPU ID, Chip ID)。
+def nvidia_gpu_usage(devices):
+    """采样各 GPU 的利用率/显存（gpu_pct / vdec_pct / mem_pct）；失败返回 error。
 
-    npu-smi 的 `-i` 要 NPU ID（如 32768），与业务的 device_id 不同；
-    `npu-smi info -m` 输出的 Chip Logic ID 才是 CANN device_id。
+    `utilization.decoder` 即 NVDEC 利用率（旧驱动可能不支持，则自动降级只采 GPU/显存）。
     """
-    out = {}
-    try:
-        p = subprocess.run(["npu-smi", "info", "-m"], capture_output=True,
-                           text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return out
-    for line in p.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 4:
-            continue
-        npu, chip, logic = parts[0], parts[1], parts[2]
-        if not (npu.isdigit() and chip.isdigit() and logic.isdigit()):
-            continue
-        out[int(logic)] = (int(npu), int(chip))
-    return out
-
-
-def npu_vdec_usage(devices):
-    """采样各 device 的 DVPP VDEC/DDR 利用率；失败返回 error 字段。"""
-    mapping = _npu_map()
-    res = {}
-    for dev in devices:
-        item = {"device_id": dev}
-        if dev not in mapping:
-            item["error"] = "npu-smi info -m 未找到该 Chip Logic ID"
-            res[dev] = item
-            continue
-        npu, chip = mapping[dev]
-        item.update({"npu": npu, "chip": chip})
+    res = {dev: {"device_id": dev} for dev in devices}
+    queries = [
+        "index,utilization.gpu,utilization.decoder,utilization.memory,memory.used,memory.total",
+        "index,utilization.gpu,utilization.memory,memory.used,memory.total",
+    ]
+    out = ""
+    has_decoder = True
+    for qi, q in enumerate(queries):
         try:
             p = subprocess.run(
-                ["npu-smi", "info", "-t", "usages", "-i", str(npu), "-c", str(chip)],
+                ["nvidia-smi", "--query-gpu=" + q,
+                 "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            item["error"] = str(exc)
-            res[dev] = item
+            for dev in devices:
+                res[dev]["error"] = str(exc)
+            return res
+        if p.returncode == 0 and p.stdout.strip():
+            out = p.stdout
+            has_decoder = (qi == 0)
+            break
+    if not out:
+        for dev in devices:
+            res[dev]["error"] = "nvidia-smi 查询失败"
+        return res
+
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) < 5:
             continue
-        m = re.search(r"DVPP\s+VDEC\s+Usage\s+Rate\(%\)\s*:\s*([0-9.]+)", p.stdout)
-        if m:
-            item["vdec_pct"] = float(m.group(1))
-        m = re.search(r"DDR\s+Usage\s+Rate\(%\)\s*:\s*([0-9.]+)", p.stdout)
-        if m:
-            item["ddr_pct"] = float(m.group(1))
-        if "vdec_pct" not in item and "error" not in item:
-            item["error"] = "未解析到 DVPP VDEC Usage Rate"
-        res[dev] = item
+        try:
+            idx = int(parts[0])
+        except ValueError:
+            continue
+        if idx not in res:
+            continue
+        item = res[idx]
+        try:
+            item["gpu_pct"] = float(parts[1])
+            off = 0
+            if has_decoder and len(parts) >= 6:
+                item["vdec_pct"] = float(parts[2])
+                off = 1
+            item["mem_pct"] = float(parts[2 + off])
+            item["mem_used_mb"] = float(parts[3 + off])
+            item["mem_total_mb"] = float(parts[4 + off])
+        except (ValueError, IndexError):
+            item["error"] = "解析 nvidia-smi 输出失败"
+    for dev in devices:
+        if "gpu_pct" not in res[dev] and "error" not in res[dev]:
+            res[dev]["error"] = "nvidia-smi 未返回该 GPU"
     return res
 
 
@@ -181,7 +185,7 @@ def probe_stream_info(url):
     """单路：编码/分辨率/帧率/像素格式 + 6 秒包统计（GOP/码率/关键帧间隔）。"""
     r = {"url": url}
     out, _ = run_ffprobe([
-        "-rtsp_transport", "tcp", "-stimeout", "5000000",
+        "-rtsp_transport", "tcp", "-timeout", "5000000",
         "-select_streams", "v:0", "-show_entries",
         "stream=codec_name,profile,width,height,pix_fmt,r_frame_rate,avg_frame_rate",
         "-of", "default=nw=1", url])
@@ -196,7 +200,7 @@ def probe_stream_info(url):
     r["nominal_fps"] = fps
 
     pk, _ = run_ffprobe([
-        "-rtsp_transport", "tcp", "-stimeout", "5000000",
+        "-rtsp_transport", "tcp", "-timeout", "5000000",
         "-select_streams", "v:0", "-read_intervals", "%+6",
         "-show_entries", "packet=flags,size", "-of", "csv=p=0", url], timeout=30)
     keys = total = 0
@@ -264,24 +268,24 @@ def _urls_from_args(args):
 
 
 def _apply_dec_log(args):
-    """把 --dec-log 参数写到环境变量；VideoDecoder 构造时读取 ASCEND_DEC_LOG*。"""
+    """把 --dec-log 参数写到环境变量；VideoDecoder 构造时读取 NVIDIA_DEC_LOG*。"""
     mode = getattr(args, "dec_log", None)
     if not mode or mode == "off":
         return
-    os.environ["ASCEND_DEC_LOG"] = mode
+    os.environ["NVIDIA_DEC_LOG"] = mode
     if getattr(args, "dec_log_file", None):
-        os.environ["ASCEND_DEC_LOG_FILE"] = args.dec_log_file
+        os.environ["NVIDIA_DEC_LOG_FILE"] = args.dec_log_file
     if getattr(args, "dec_log_interval", None):
-        os.environ["ASCEND_DEC_LOG_INTERVAL"] = str(args.dec_log_interval)
+        os.environ["NVIDIA_DEC_LOG_INTERVAL"] = str(args.dec_log_interval)
     if getattr(args, "dec_log_sample", None):
-        os.environ["ASCEND_DEC_LOG_SAMPLE"] = str(args.dec_log_sample)
+        os.environ["NVIDIA_DEC_LOG_SAMPLE"] = str(args.dec_log_sample)
     if getattr(args, "dec_log_slow_ms", None):
-        os.environ["ASCEND_DEC_LOG_SLOW_MS"] = str(args.dec_log_slow_ms)
-    print("[dec-log] ASCEND_DEC_LOG=%s file=%s interval=%s sample=%s slow_ms=%s" % (
-        mode, os.environ.get("ASCEND_DEC_LOG_FILE", "(stderr)"),
-        os.environ.get("ASCEND_DEC_LOG_INTERVAL", "default"),
-        os.environ.get("ASCEND_DEC_LOG_SAMPLE", "default"),
-        os.environ.get("ASCEND_DEC_LOG_SLOW_MS", "default")))
+        os.environ["NVIDIA_DEC_LOG_SLOW_MS"] = str(args.dec_log_slow_ms)
+    print("[dec-log] NVIDIA_DEC_LOG=%s file=%s interval=%s sample=%s slow_ms=%s" % (
+        mode, os.environ.get("NVIDIA_DEC_LOG_FILE", "(stderr)"),
+        os.environ.get("NVIDIA_DEC_LOG_INTERVAL", "default"),
+        os.environ.get("NVIDIA_DEC_LOG_SAMPLE", "default"),
+        os.environ.get("NVIDIA_DEC_LOG_SLOW_MS", "default")))
 
 
 # ---------------- 2) 延迟 ----------------
@@ -339,11 +343,19 @@ def cmd_latency(args):
                            decode_mode=args.decode_mode,
                            sparse_tail=args.sparse_tail)
     open_cost = time.time() - t_open0
+    decoder_name = dec.decoder_name()
+    used_hw = bool(dec.used_hw())
 
     print("[latency] 解码器=%s 硬解=%s 打开耗时=%.2fs" % (
-        dec.decoder_name(), dec.used_hw(), open_cost))
+        decoder_name, used_hw, open_cost))
 
-    import cv2
+    try:
+        import cv2
+    except ImportError:
+        cv2 = None
+    if cv2 is None:
+        print("[latency] 未安装 cv2，跳过存图/OCR，仅统计首帧与 decode_frame 耗时")
+        ocr = None
     samples = []
     first_frame_cost = None
     decode_costs = []
@@ -360,9 +372,12 @@ def cmd_latency(args):
             first_frame_cost = cost
         # 用 BGR numpy 写图，保存时刻即“本机拿到该帧”的墙钟
         wall = time.time()
-        name = os.path.join(outdir, "shot_%03d_%d.jpg" % (i, int(wall * 1000)))
-        cv2.imwrite(name, frame)
-        samples.append({"file": name, "wall": wall})
+        if cv2 is not None:
+            name = os.path.join(outdir, "shot_%03d_%d.jpg" % (i, int(wall * 1000)))
+            cv2.imwrite(name, frame)
+            samples.append({"file": name, "wall": wall})
+        else:
+            samples.append({"file": None, "wall": wall})
         i += 1
         # 按采集间隔推进（-f 语义：每 interval 秒存一张）
         dt = (time.time() - t0)
@@ -385,12 +400,12 @@ def cmd_latency(args):
             wall_sec = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec + \
                 (s["wall"] - int(s["wall"]))
             lat.append(wall_sec - osd)
-    print("\n[latency] 保存 %d 张，首帧耗时=%.3fs，平均 decode_frame=%.3fs，进程 RSS=%.0fMB" % (
+    print("\n[latency] 采样 %d 帧，首帧耗时=%.3fs，平均 decode_frame=%.3fs，进程 RSS=%.0fMB" % (
         len(samples), first_frame_cost or 0,
         statistics.mean(decode_costs) if decode_costs else 0,
         after["rss_kb"] / 1024.0))
     result = {
-        "url": args.url, "decoder": dec.decoder_name(), "used_hw": bool(dec.used_hw()),
+        "url": args.url, "decoder": decoder_name, "used_hw": used_hw,
         "device_id": args.device_id,
         "open_cost_s": open_cost, "first_frame_s": first_frame_cost,
         "decode_frame_mean_s": statistics.mean(decode_costs) if decode_costs else None,
@@ -442,8 +457,8 @@ def cmd_capacity(args):
         t_open_ms = int(time.time() * 1000)
         t_open0 = time.time()
         # 并行开流（参考实现见 decoder_utils.open_many）：
-        # 单路构造 ~1s（打开 RTSP + 读流信息 + 初始化 VDEC），构造期已释放 GIL，
-        # 线程并发可线性加速。同一 device 上多路硬解由 open_many 自动分配递增 channel_id。
+        # 单路构造含打开 RTSP + 读流信息 + 初始化 NVDEC，构造期已释放 GIL，
+        # 线程并发可线性加速。channel_id 仅为旧 API 兼容（NVDEC 忽略）。
         open_urls = [urls[k % len(urls)] for k in range(n)]
         from decoder_utils import open_many
         decoders, errors = open_many(
@@ -495,7 +510,7 @@ def cmd_capacity(args):
             t_measure_end_ms = int(time.time() * 1000)
             # 释放前采样：线程数 / fd / RSS / CPU / 设备利用率均为“运行中”状态
             after = read_proc_status()
-            npu = {} if args.no_npu else npu_vdec_usage(devices)
+            gpu = {} if args.no_npu else nvidia_gpu_usage(devices)
             stop[0] = True
             for d in decoders:
                 try:
@@ -511,7 +526,7 @@ def cmd_capacity(args):
         cpu_used = after["cpu_s"] - cpu_at_start
         row = {
             "channels": n, "opened": opened, "failed": failed, "hw": hw,
-            "devices": devices, "npu": npu,
+            "devices": devices, "gpu": gpu,
             "t_open_ms": t_open_ms,
             "t_measure_start_ms": t_measure_start_ms,
             "t_measure_end_ms": t_measure_end_ms,
@@ -531,8 +546,10 @@ def cmd_capacity(args):
             "cpu_pct": round(100.0 * cpu_used / max(elapsed, 0.01), 1),
         }
         vdec_txt = ", ".join(
-            "dev%s VDEC=%s%%" % (d, npu[d].get("vdec_pct", "?")) for d in devices
-            if d in npu and "vdec_pct" in npu[d])
+            "gpu%s GPU=%s%%/NVDEC=%s%%/MEM=%s%%" % (
+                d, gpu[d].get("gpu_pct", "?"), gpu[d].get("vdec_pct", "?"),
+                gpu[d].get("mem_pct", "?")) for d in devices
+            if d in gpu and "gpu_pct" in gpu[d])
         results.append(row)
         print("  N=%-3d 开流 %d/%d (硬解 %d) | fps 均 %.2f (%.2f..%.2f) | 达标 %d/%d | "
               "开流 %.1fs | RSS %.0fMB (每路 %.1fMB) HWM %.0fMB | fd %d thr %d | CPU %.0f%%%s"
@@ -609,7 +626,7 @@ def cmd_latency_frames(args):
 
 # ---------------- main ----------------
 def main():
-    ap = argparse.ArgumentParser(description="昇腾 RTSP 硬解容量/延迟/内存探针")
+    ap = argparse.ArgumentParser(description="NVIDIA RTX RTSP 硬解容量/延迟/内存探针")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def add_common(p):
@@ -617,15 +634,15 @@ def main():
         p.add_argument("--urls", help="URL 清单文件（每行一个），默认 temp/rtsp_urls")
         p.add_argument("--json", help="结果写入 JSON 文件")
         p.add_argument("--dec-log", choices=["off", "summary", "frames"], default="off",
-                       help="打开解码诊断日志 ASCEND_DEC_LOG（off/summary/frames，默认 off）")
+                       help="打开解码诊断日志 NVIDIA_DEC_LOG（off/summary/frames，默认 off）")
         p.add_argument("--dec-log-file", default=None,
-                       help="诊断日志输出文件（追加写）；不指定则按 ASCEND_DEC_LOG_FILE/默认 stderr")
+                       help="诊断日志输出文件（追加写）；不指定则按 NVIDIA_DEC_LOG_FILE/默认 stderr")
         p.add_argument("--dec-log-interval", type=float, default=None,
-                       help="summary 周期秒（透传 ASCEND_DEC_LOG_INTERVAL）")
+                       help="summary 周期秒（透传 NVIDIA_DEC_LOG_INTERVAL）")
         p.add_argument("--dec-log-sample", type=int, default=None,
-                       help="frames 模式每 N 帧输出一条（透传 ASCEND_DEC_LOG_SAMPLE）")
+                       help="frames 模式每 N 帧输出一条（透传 NVIDIA_DEC_LOG_SAMPLE）")
         p.add_argument("--dec-log-slow-ms", type=float, default=None,
-                       help="慢帧阈值 ms（透传 ASCEND_DEC_LOG_SLOW_MS）")
+                       help="慢帧阈值 ms（透传 NVIDIA_DEC_LOG_SLOW_MS）")
 
     p_info = sub.add_parser("info", help="逐路码流信息")
     add_common(p_info)
@@ -639,7 +656,7 @@ def main():
     p_lat.add_argument("--target-fps", type=float, default=0.0,
                        help="后台转 BGR 限速（0=不限，建议 0 以便高频采样）")
     p_lat.add_argument("--device-id", type=int, default=0,
-                       help="昇腾解码设备号（默认 0）")
+                       help="NVIDIA GPU 序号（默认 0）")
     p_lat.add_argument("--decode-mode", type=int, default=2)
     p_lat.add_argument("--sparse-tail", type=int, default=-1)
     p_lat.add_argument("--save-dir")
@@ -649,9 +666,9 @@ def main():
     add_common(p_cap)
     p_cap.add_argument("--channels", default="1,2,4,8,16", help="逗号分隔的路数阶梯")
     p_cap.add_argument("--devices", default="0",
-                       help="逗号分隔的 device 列表，按顺序轮询分配（默认 0；如 0,1）")
-    p_cap.add_argument("--no-npu", action="store_true",
-                       help="不在每级结束时用 npu-smi 采样 DVPP VDEC 利用率")
+                       help="逗号分隔的 GPU 序号列表，按顺序轮询分配（默认 0；如 0,1）")
+    p_cap.add_argument("--no-npu", "--no-gpu", dest="no_npu", action="store_true",
+                       help="不在每级结束时用 nvidia-smi 采样 GPU/NVDEC 利用率")
     p_cap.add_argument("--duration", type=float, default=15.0, help="每级测量秒数")
     p_cap.add_argument("--warmup", type=float, default=3.0, help="每级预热秒数")
     p_cap.add_argument("--target-fps", type=float, default=1.0,

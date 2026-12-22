@@ -5,13 +5,12 @@ decoder_utils.py — py_videodec 的小工具集
 
 open_many(): 并行创建多路 RtspDecoder。
 
-背景：单路构造包含打开 RTSP、读流信息、初始化昇腾 VDEC 解码器，约 1s 上下。
+背景：单路构造包含打开 RTSP、读流信息、初始化 NVDEC 解码器，可能需要数百 ms~数秒。
 RtspDecoder 构造期已释放 GIL，所以用线程并发构造可以线性加速：
 实测（sophon 分支 16 路）顺序 15.5s → 并发 1.0s（约 15×）。
 
-昇腾多路硬解必须给同一 device 上的每路分配互不相同的 channel_id（见 README
-「多路硬解必须设 channel_id」）。因此本函数默认 channel_id="auto"：按
-device 分组从 0 起递增分配；也可显式传整数、列表或 -1（交插件默认，多路会冲突）。
+device_id 为 NVIDIA GPU 序号（cuvid 的 gpu 选项）；NVDEC 不需要 channel_id，
+该参数仅为旧 API 兼容保留（传 -1 即可，NVIDIA 后端忽略）。
 
 生产接入建议：启动阶段用本函数（或等价的线程/协程）批量开流，
 不要在主线程里一路一路顺序构造。
@@ -22,7 +21,7 @@ device 分组从 0 起递增分配；也可显式传整数、列表或 -1（交�
         decoder_type=0, timeout_reconnect=50, target_fps=1.0,
         only_key_frame=False, device_id=0, decode_mode=2)
 
-    # 多 device 轮询 + 每 device 自动分配 channel_id：
+    # 多 GPU 轮询：
     decoders, errors = open_many(urls, device_id=[0, 1], decode_mode=2)
 """
 
@@ -35,10 +34,9 @@ def open_many(urls, max_workers=None, *, device_id=0, channel_id="auto", **kwarg
     Args:
         urls: URL 列表（可重复；每项一个实例）。
         max_workers: 并发线程数，默认等于 urls 数量。
-        device_id: 单个设备号，或设备号列表（列表时按顺序轮询分配）。
-        channel_id: "auto"（默认，按 device 分组 0..N-1 递增）/ 整数（所有路共用，
-                    仅单路场景）/ 列表（逐路指定）/ -1（不设置，交插件默认；同
-                    device 多路会因通道冲突只有第 1 路成功）。
+        device_id: 单个 GPU 序号，或序号列表（列表时按顺序轮询分配）。
+        channel_id: 保留参数（旧 API 兼容）；NVIDIA NVDEC 后端忽略。默认 "auto"
+                    按 device 分组递增传入，不影响解码。
         **kwargs: 透传给 py_videodec.RtspDecoder 的其余命名参数。
 
     Returns:

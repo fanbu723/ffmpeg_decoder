@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-并发硬解通道上限探针：同时开 N 路，统计每路是否昇腾硬解（used_hw），
-用于找到 310P3 等型号单 device 的 VDEC 硬解通道拐点。
+并发 NVDEC 硬解上限探针：同时开 N 路，统计每路是否 NVIDIA 硬解（used_hw），
+用于找到单块 RTX GPU 的 NVDEC 并发硬解拐点（或驱动/显存上限）。
 
-用法（盒子上，在业务目录运行以 import modules/现申请 indexCode）：
-  # 方式 A：同一个 URL 并发开 N 路（最快，每路占 1 个 vdec channel）
+用法（带 NVIDIA GPU 的机器上，在业务目录运行以 import modules/现申请 indexCode）：
+  # 方式 A：同一个 URL 并发开 N 路（最快，每路一个 NVDEC 解码会话）
   python3 test/probe_hw_concurrency.py --url "rtsp://10.201.1.53:554/openUrl/xxxx" \
       --streams 8 --device-id 0
 
@@ -13,7 +13,7 @@
   python3 test/probe_hw_concurrency.py --indexes 0001,0002,... --streams 16 --device-id 1
 
   # 方式 C（最贴近生产 24h 常驻）：阶梯保持测试 -- 开一条保一条（不释放）逐路加到上限。
-  # 同一 device 各路自动分配递增 channel_id（0,1,2,...），避开插件默认共用 channel 0 冲突。
+  # device_id 为 NVIDIA GPU 序号；多卡用 --devices 轮询分配。channel_id 仅为旧 API 兼容。
   python3 test/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
       --ladder --batch 1 --rounds 24 --batch-gap 3
 
@@ -24,8 +24,8 @@
   #   --watch 也可用 --index-file/--indexes 取一路（--watch-idx 选第几路，默认第 0 路）
   python3 test/probe_hw_concurrency.py --index-file url.txt --watch \
       --watch-idx 0 --device-id 0 --save-dir /tmp/lat --duration 30
-  # 方式 E（全部路同时看延迟）：打开 index-file/indexes 的全部路，每路按 device 分配递增
-  # channel_id 并保持，各自每 --save-interval 存一帧到 --save-dir，共 --duration 秒
+  # 方式 E（全部路同时看延迟）：打开 index-file/indexes 的全部路并保持，
+  # 各自每 --save-interval 存一帧到 --save-dir，共 --duration 秒
   python3 test/probe_hw_concurrency.py --index-file url.txt --watch-all \
       --devices 0,1 --save-dir /tmp/lat --save-interval 1 --duration 30
 
@@ -34,15 +34,12 @@
     （测的是"创建吞吐"，会受瞬时竞争/建拆抖动影响）
   - Auto 下硬解失败会回退软解（used_hw=False 且 decoder_name=hevc/h264）
   - 方式 C：硬解实例全程保持打开、持续解码（不释放），打印每路分辨率，结束时对保持中的
-    硬解实例采 2s 实际解码帧率（fps≈源帧率=能实时）-> 区分"VDEC 吞吐不够"vs"常驻通道数上限"
-  - ★关键实测结论（310P3，双 device 0/1，1920x1080 H.264/H.265）：
-    * 若【不指定 channel_id】：ffmpeg-ascend 插件所有实例默认共用同一 channel_id（=0）
-      -> 同一 device 上第 2 路硬解 create 失败(-1610252284)，表现为"每 device 仅 1 路活跃"。
-      之前"创建即释放"测出的 11/device 是串行复用 channel 0 的假象，非稳态容量。
-    * 显式给同一 device 每路分配【递增 channel_id（0,1,2,...）】：阶梯保持逐路加到 24/device
-      全硬解、0 回退、全程保持、每路仍 ~21-27fps 实时（48 路同时常驻，未探到上限）。
-    * 结论：310P3 多路硬解本身没问题，只要同一 device 各路 channel_id 不同即可
-      （RtspDecoder(url,...,device_id, channel_id=N)，不同 device 各自从 0 起）。
+    硬解实例采 2s 实际解码帧率（fps≈源帧率=能实时）-> 区分"NVDEC 吞吐不够"vs"会话/显存上限"
+  - NVIDIA 平台注意事项：
+    * device_id 对应 CUVID 的 gpu 选项（0 起，与 nvidia-smi 的 GPU index 一致）；
+      channel_id 无需分配，NVDEC 自动管理会话。
+    * 部分 GeForce 消费卡/驱动的 NVDEC 会话数可能受限，超过时打开失败，
+      Auto 会回退软解（used_hw=False）；用本探针可测出本机实际并发硬解上限。
 """
 import argparse
 import os
@@ -64,7 +61,7 @@ except ImportError:
 
 def open_one(url, device_id, idx, stagger_ms=0):
     """并发单路：构造解码器并取 1 帧，返回 (idx, device, hw/sw/err, decoder_name, frames, errmsg)。
-    stagger_ms>0 时按 idx 错峰启动（避免同一瞬间全部冲击 DVPP 通道创建）。"""
+    stagger_ms>0 时按 idx 错峰启动（避免同一瞬间全部冲击 NVDEC 会话创建）。"""
     if stagger_ms > 0:
         time.sleep(idx * stagger_ms / 1000.0)
     t0 = time.time()
@@ -156,7 +153,7 @@ def measure_fps(dec, seconds=2.0):
 
 def _make_dec(url, device_id, chn, target_fps=0.0, decode_mode=0):
     """构造 RtspDecoder。
-    chn>=0 → 显式 vdec channel_id；decode_mode: 0=全解 1=仅I/P(丢B) 2=仅关键帧I。
+    chn 仅为旧 API 兼容（NVDEC 忽略）；decode_mode: 0=全解 1=仅I/P(丢B) 2=仅关键帧I。
     旧 .so 不支持相应参数时自动降级（仅保留支持的那部分）并提示。"""
     base = (url, 0, 50, target_fps, 0, device_id)
 
@@ -186,7 +183,7 @@ def _make_dec(url, device_id, chn, target_fps=0.0, decode_mode=0):
 def ladder_open_one(url, device_id, chn, decode_mode=0, target_fps=0.0):
     """开一路并保持：等能出一帧即返回 (device, kind, name, w, h, cost, dec|None, err)。
     硬解实例由调用方持有（不 release），模拟生产常驻解码；w/h 为输出帧尺寸≈源分辨率。
-    chn>=0 时给该实例指定 vdec channel_id（同一 device 各路需不同，避开默认 channel 0 冲突）。
+    chn 仅为旧 API 兼容（NVDEC 忽略）。
     decode_mode/target_fps 透传，便于测稀疏/限速模式下的容量（默认全解不限速）。"""
     t0 = time.time()
     dec = None
@@ -217,15 +214,15 @@ def ladder_open_one(url, device_id, chn, decode_mode=0, target_fps=0.0):
 
 def main_ladder(args, devices):
     """阶梯保持测试：逐轮每 device 新增 --batch 路并全程 HOLD（不释放），
-    直到某 device 连续 2 轮无新增硬解 -> 其稳态常驻 VDEC 上限（生产 24h 常驻撞的墙）。
+    直到某 GPU 连续 2 轮无新增硬解 -> 其稳态常驻 NVDEC 上限（生产 24h 常驻撞的墙）。
     打印每路源分辨率(wxh)；结束时对保持中的硬解实例测实际解码帧率，判断是
-    "VDEC 吞吐不够"还是"每 device 只允许极少数常驻通道"。建议 --batch 1 逐路加。"""
+    "NVDEC 吞吐不够"还是"每 GPU 只允许少量常驻会话"。建议 --batch 1 逐路加。"""
     batch, rounds, gap = args.batch, args.rounds, args.batch_gap
     need_total = rounds * batch * len(devices)
     pool = resolve_urls(args, needed=need_total)
     if len(pool) < need_total:
         print(f"注意：url 池仅 {len(pool)} 条 < 需 {need_total} 条，将循环复用"
-              f"（同 URL 并发 N 路也能各占一个 vdec channel）")
+              f"（同 URL 并发 N 路也能各自占一个 NVDEC 会话）")
     queues = {d: [] for d in devices}
     src = 0
     for i in range(need_total):
@@ -234,10 +231,10 @@ def main_ladder(args, devices):
 
     counts = {d: {"hw": 0, "sw": 0, "err": 0} for d in devices}
     held = []  # 保持打开的硬解实例: (dev, name, w, h, dec)
-    chn_next = {d: 0 for d in devices}  # 每 device 下一个要用的 vdec channel_id（从 0 递增）
-    print(f"阶梯保持测试：每 device 每轮新增 {batch} 路，批次间隔 {gap}s，最多 {rounds} 轮。\n"
+    chn_next = {d: 0 for d in devices}  # 旧 API 兼容参数（NVDEC 忽略）
+    print(f"阶梯保持测试：每 GPU 每轮新增 {batch} 路，批次间隔 {gap}s，最多 {rounds} 轮。\n"
           f"硬解实例将全程保持打开并持续解码（不释放），用于测稳态常驻上限。\n"
-          f"每 device 各路显式分配递增 vdec channel_id（0,1,2,...），规避插件默认共用 channel 0 的冲突。")
+          f"device_id 为 NVIDIA GPU 序号；channel_id 仅为旧 API 兼容。")
     t0 = time.time()
     zero_rounds = {d: 0 for d in devices}  # 连续无新增硬解的轮数
     for rnd in range(1, rounds + 1):
@@ -260,7 +257,7 @@ def main_ladder(args, devices):
                 new_hw[dev].append(f"{w}x{h}" if w else name)
             elif kind == "sw":
                 counts[dev]["sw"] += 1
-                if dec is not None:       # 软解不占 vdec 通道，释放省 CPU
+                if dec is not None:       # 软解不占 NVDEC，释放省 CPU
                     try:
                         dec.release()
                     except Exception:
@@ -513,9 +510,9 @@ def main():
     ap.add_argument("--indexes", default=None,
                     help="逗号分隔 indexCode（需业务 modules.utils.hik_rtsp）")
     ap.add_argument("--streams", type=int, default=8, help="并发路数（默认 8，均分到各 device）")
-    ap.add_argument("--device-id", type=int, default=0, help="昇腾设备号（默认 0）")
+    ap.add_argument("--device-id", type=int, default=0, help="NVIDIA GPU 序号（默认 0）")
     ap.add_argument("--devices", default=None,
-                    help="逗号分隔的昇腾设备号，多核心时把路数均分，如 0,1（默认用 --device-id）")
+                    help="逗号分隔的 NVIDIA GPU 序号，多卡时把路数均分，如 0,1（默认用 --device-id）")
     ap.add_argument("--stagger-ms", type=int, default=0,
                     help="错峰启动间隔(毫秒/路，默认 0=同时全开)。瞬时并发竞争时加大到 80~150 可显著提升硬解命中")
     ap.add_argument("--ladder", action="store_true",
@@ -527,7 +524,7 @@ def main():
     ap.add_argument("--watch", action="store_true",
                     help="连续解码单路(需 --url)并定时存帧，用于目测实际延迟")
     ap.add_argument("--channel-id", type=int, default=0,
-                    help="--watch 单路的 vdec channel_id（默认 0）")
+                    help="保留参数（channel_id；NVDEC 忽略）")
     ap.add_argument("--watch-idx", type=int, default=0,
                     help="--index-file/--indexes 用于 --watch 时取第几路（0基，默认 0）")
     ap.add_argument("--watch-all", action="store_true",
@@ -536,7 +533,7 @@ def main():
                     help="后台转 BGR/送槽限速 fps（watch/watch-all；0=不限速全速）。"
                          "设如 5 可验证延迟不再爬升（需新版 .so）")
     ap.add_argument("--decode-mode", choices=["all", "ip", "i"], default="all",
-                    help="解码帧型：all=全解(I/P/B)；ip=仅I/P(丢B，降 VDEC 负载)；"
+                    help="解码帧型：all=全解(I/P/B)；ip=仅I/P(丢B，降 NVDEC 负载)；"
                          "i=仅关键帧I（需新版 .so；也可用 env PY_VIDEODEC_DECODE_MODE）")
     ap.add_argument("--save-dir", default=None,
                     help="--watch 时 JPEG 保存目录（默认不保存）")

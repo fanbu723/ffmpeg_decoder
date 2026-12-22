@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-用 py_videodec（昇腾 FFmpeg）直接复现线上 PLAY 500
+用 py_videodec（NVIDIA FFmpeg-NVIDIA）直接复现线上 PLAY 500
 =====================================================
 
 目的
 ----
 线上 36 路失败报错是 `method PLAY failed: 500`，而标准 RTSP 客户端（TCP）
-48 路全成功。要确认是不是 py_videodec（昇腾定制 FFmpeg）与海康 openUrl
+48 路全成功。要确认是不是 py_videodec（NVIDIA 硬解 FFmpeg）与海康 openUrl
 网关的兼容问题，就必须用 py_videodec 本身来打开流 —— 外部 ffmpeg 二进制
 行为不同，测不了。
 
@@ -20,26 +20,26 @@
 用法
 ----
 # 停掉线上程序后，串行测 url.txt 前 10 个摄像头：
-python3 test/repro_py_videodec_ascend.py --count 10 --device-id 0
+python3 test/repro_py_videodec_nvidia.py --count 10 --device-id 0
 
 # 指定要测的摄像头 indexCode：
-python3 test/repro_py_videodec_ascend.py --indexes 000384,000385 --device-id 0
+python3 test/repro_py_videodec_nvidia.py --indexes 000384,000385 --device-id 0
 
 # 单路持续解码 5 分钟（默认时长），并每隔 2 秒保存一帧 JPEG 核对真实出图：
-python3 test/repro_py_videodec_ascend.py --count 1 --duration 300 --save-dir /tmp/shots
+python3 test/repro_py_videodec_nvidia.py --count 1 --duration 300 --save-dir /tmp/shots
 
 # 只存图、缩短时长快速验证：
-python3 test/repro_py_videodec_ascend.py --count 1 --duration 30 \
+python3 test/repro_py_videodec_nvidia.py --count 1 --duration 30 \
     --save-dir /tmp/shots --save-interval 5
 
 # 直接指定一个 RTSP URL（跳过 indexCode 现申请）：
-python3 test/repro_py_videodec_ascend.py \
+python3 test/repro_py_videodec_nvidia.py \
     --url rtsp://10.201.1.53:554/openUrl/xxxx --duration 60 --save-dir /tmp/shots
 
 注意
 ----
-* 必须在昇腾盒子上运行（能 import py_videodec、有昇腾环境）。
-* 测试会真实占用昇腾硬解资源，请先停掉线上程序，避免争抢。
+* 必须在带 NVIDIA GPU/驱动的机器上运行（能 import py_videodec、有硬解环境）。
+* 测试会真实占用 NVDEC 硬解资源，请先停掉线上程序，避免争抢。
 * 串行执行（一路开完释放再开下一路），避免并发干扰。
 """
 
@@ -61,7 +61,7 @@ for _p in (BUILD, BASE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import py_videodec  # noqa: E402  昇腾 FFmpeg 封装，与线上 decoder.py 相同
+import py_videodec  # noqa: E402  NVIDIA 硬解 FFmpeg 封装，与线上 decoder.py 相同
 
 
 def rewrite_url_to_proxy(url, proxy_port):
@@ -168,7 +168,7 @@ def main():
     )
     parser.add_argument(
         "--device-id", type=int, default=0,
-        help="昇腾硬解设备号 decoder_device_id（默认 0）",
+        help="NVIDIA GPU 序号 device_id（nvidia-smi 中的 index，默认 0）",
     )
     parser.add_argument(
         "--timeout", type=float, default=10.0,
@@ -256,7 +256,7 @@ def main():
     if ok > 0 and fail == 0:
         print("结论: py_videodec 全部能打开出帧，未复现线上 500 —— 需再排查。")
     elif fail > 0:
-        print("结论: py_videodec 打开失败，已复现线上现象 → 是 py_videodec(昇腾FFmpeg) 与网关兼容问题。")
+        print("结论: py_videodec 打开失败，已复现线上现象 → 是 py_videodec(NVIDIA FFmpeg) 与网关兼容问题。")
     print("=" * 64)
 
 

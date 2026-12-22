@@ -4,20 +4,21 @@
 多路容量测试：在固定 target_fps 下，比较 decode_mode 三档（全解 / I-P / 稀疏）
 同时可稳定硬解的路数，并给出**每个 device 的硬解/软解回退分布**。
 
-背景：昇腾插件忽略 skip_frame，decode_mode=0 与 1 在硬解上等价（都全量解 25fps），
-decode_mode=2 走解复用层稀疏（关键帧 + tail 个 P 帧），大幅降低 VDEC/D2H 负载。
+背景：decode_mode=2 走解复用层稀疏（关键帧 + tail 个 P 帧），大幅降低 NVDEC
+解码/D2H 负载；decode_mode=0/1 为全解（NVDEC 侧是否跳过非参考帧取决于驱动实现）。
 
-做法：阶梯“开一路保一路”（全程不释放），同一 device 各路分配递增 channel_id
-（避免默认 channel 0 冲突）；每加一批后各流并行取帧 W 秒，统计
-“硬解路数 / 稳定出帧路数 / 平均帧率 / 错误数”及**每 device 明细**。
+做法：阶梯“开一路保一路”（全程不释放），device_id 为 NVIDIA GPU 序号（多卡时轮询）；
+channel_id 仅为旧 API 兼容保留（NVDEC 忽略）；每加一批后各流并行取帧 W 秒，统计
+“硬解路数 / 稳定出帧路数 / 平均帧率 / 错误数”及**每 GPU 明细**。
 
 用法：
-  export LD_LIBRARY_PATH=<ffmpeg-ascend>/lib:<ascend-toolkit>/lib64:<...>/runtime/lib64
+  export NVIDIA_FFMPEG_PREFIX=$PWD/temp/ffmpeg/build/ffmpeg-nvidia
+  export LD_LIBRARY_PATH=$NVIDIA_FFMPEG_PREFIX/lib:${LD_LIBRARY_PATH:-}
   python3 test/capacity_modes.py --urls-file temp/rtsp_url \
       --mode 2 --target-fps 2 --devices 0,1,2 --levels 12,24,36,48 \
       --settle 4 --measure 6 --min-fps 1.0
 
-  # 单芯片上限（逐芯片单独测）
+  # 单卡上限（逐 GPU 单独测）
   python3 test/capacity_modes.py --urls-file temp/rtsp_url --mode 0 \
       --devices 0 --levels 20,24,28,32 --measure 6
 """
@@ -133,7 +134,7 @@ def main():
     ap.add_argument("--min-fps", type=float, default=1.0)
     ap.add_argument("--open-workers", type=int, default=8)
     ap.add_argument("--channel-base", type=int, default=0,
-                    help="每 device 起始 channel_id（用于避开疑似泄漏的低位通道）")
+                    help="保留参数（channel_id 起始值；NVDEC 忽略）")
     args = ap.parse_args()
 
     urls = [l.strip() for l in open(args.urls_file, encoding="utf-8") if l.strip()]
