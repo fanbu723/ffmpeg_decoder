@@ -90,11 +90,37 @@ def load_indexes(path):
         return [ln.strip() for ln in f if ln.strip()]
 
 
+def load_url_file(path):
+    """每行一个 URL（忽略空行与 # 注释）。"""
+    urls = []
+    with open(path, "r", encoding="utf-8") as f:
+        for ln in f:
+            ln = ln.strip()
+            if ln and not ln.startswith("#"):
+                urls.append(ln)
+    return urls
+
+
+def _maybe_url_list(value):
+    """--url 既可传单个 RTSP URL，也可传每行一个 URL 的文件路径（如 temp/rtsp_url）。"""
+    if not value:
+        return []
+    if not value.startswith(("rtsp://", "rtsps://", "http://", "https://")) \
+            and os.path.isfile(value):
+        urls = load_url_file(value)
+        if not urls:
+            sys.exit("URL 文件为空: %s" % value)
+        return urls
+    return [value]
+
+
 def resolve_urls(args, needed=None):
     """取扁平 url 列表：--url 时循环；indexCode 模式逐个现申请（可截断到 needed 条）。"""
     urls = []
     if args.url:
-        urls = [args.url]
+        urls = _maybe_url_list(args.url)
+        if needed:
+            urls = urls[:needed]
     else:
         try:
             from modules.utils.hik_rtsp import hik_api_init
@@ -157,15 +183,17 @@ def _make_dec(url, device_id, chn, target_fps=0.0, decode_mode=0):
     return pyv.RtspDecoder(*base)
 
 
-def ladder_open_one(url, device_id, chn):
+def ladder_open_one(url, device_id, chn, decode_mode=0, target_fps=0.0):
     """开一路并保持：等能出一帧即返回 (device, kind, name, w, h, cost, dec|None, err)。
     硬解实例由调用方持有（不 release），模拟生产常驻解码；w/h 为输出帧尺寸≈源分辨率。
-    chn>=0 时给该实例指定 vdec channel_id（同一 device 各路需不同，避开默认 channel 0 冲突）。"""
+    chn>=0 时给该实例指定 vdec channel_id（同一 device 各路需不同，避开默认 channel 0 冲突）。
+    decode_mode/target_fps 透传，便于测稀疏/限速模式下的容量（默认全解不限速）。"""
     t0 = time.time()
     dec = None
     w = h = 0
     try:
-        dec = _make_dec(url, device_id, chn)
+        dec = _make_dec(url, device_id, chn, target_fps=target_fps,
+                        decode_mode=decode_mode)
         deadline = time.time() + 8.0
         while time.time() < deadline:
             f = dec.decode_frame()
@@ -221,7 +249,7 @@ def main_ladder(args, devices):
                 for _ in range(batch):
                     if queues[d]:
                         futs.append(ex.submit(ladder_open_one, queues[d].pop(0), d,
-                                              chn_next[d]))
+                                              chn_next[d], args.decode_mode, 0.0))
                         chn_next[d] += 1
             for f in as_completed(futs):
                 batch_res.append(f.result())
@@ -327,7 +355,8 @@ def main_watch(args):
     与画面可见时钟/OSD 对比即可目测端到端实际延迟。Ctrl-C 结束。
     源取 --url；或用 --index-file/--indexes + --watch-idx 指定第几路（默认第 0 路）。"""
     if args.url:
-        watch_url = args.url
+        us = _maybe_url_list(args.url)
+        watch_url = us[args.watch_idx % len(us)]
     else:
         urls = resolve_urls(args, needed=args.watch_idx + 1)
         if not urls:
@@ -389,7 +418,7 @@ def main_watch_all(args, devices):
     持续解码（同 device 各路分配递增 channel_id 以解锁多路硬解），各自按 --save-interval
     把最新帧存到 --save-dir 共 --duration 秒，用于同时目测各路端到端延迟。"""
     if args.url:
-        pool = [args.url]
+        pool = _maybe_url_list(args.url)
         count = max(1, args.streams)
     else:
         try:
@@ -477,7 +506,8 @@ def main_watch_all(args, devices):
 def main():
     ap = argparse.ArgumentParser(description="并发硬解通道上限探针")
     ap.add_argument("--url", default=None,
-                    help="单个 RTSP URL，--streams 并发开 N 路（无需海康 API）")
+                    help="单个 RTSP URL，或每行一个 URL 的文件路径（如 temp/rtsp_url）；"
+                         "--streams 并发开 N 路（无需海康 API）")
     ap.add_argument("--index-file", default=None,
                     help="每行一个 indexCode 的文件（需业务 modules.utils.hik_rtsp）")
     ap.add_argument("--indexes", default=None,
@@ -542,8 +572,10 @@ def main():
     # url_or_None 为 None 表示 indexCode，线程内现申请
     providers = []
     if args.url:
+        urls = _maybe_url_list(args.url)
         for i in range(args.streams):
-            providers.append((f"url{i}", args.url, devices[i % len(devices)]))
+            providers.append((f"url{i % len(urls)}", urls[i % len(urls)],
+                              devices[i % len(devices)]))
     else:
         try:
             from modules.utils.hik_rtsp import hik_api_init
