@@ -23,7 +23,7 @@ struct DecodeFrameExtra {
     bool published = false;         // 是否写入最新帧槽（Python worker）
     bool saved = false;             // 是否保存成功（CLI）
     bool pacing_skip = false;       // 本帧因 worker 限速跳过转换
-    bool pacing_late_reset = false; // 保留字段（昇腾分支固定间隔限速，恒 false）
+    bool pacing_late_reset = false; // 落后超过一个周期后重新对齐到期时刻
     bool key_filtered = false;      // 仅关键帧过滤掉了本帧（Python only_key_frame）
 };
 

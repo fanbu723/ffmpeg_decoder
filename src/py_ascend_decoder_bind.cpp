@@ -158,9 +158,15 @@ void RtspDecoder::release() {
 void RtspDecoder::worker_loop() {
     const uint8_t* data = nullptr;
     int w = 0, h = 0;
-    // 转 BGR/送槽限速间隔（worker_max_fps_>0 时生效；<=0 则每帧都转=旧行为）
-    const double min_interval = (worker_max_fps_ > 0.0) ? (1.0 / worker_max_fps_) : 0.0;
-    auto last_convert_at = std::chrono::steady_clock::now();
+    // 转 BGR/送槽限速（worker_max_fps_>0 时生效；<=0 则每帧都转=旧行为）：
+    // 用固定到期时刻（deadline）节拍。到期时刻按固定 1/fps 步进，不再从
+    // “上次转换开始”累加，避免转换耗时/取帧量化逐帧把输出间隔推长。
+    const bool pacing_enabled = worker_max_fps_ > 0.0;
+    const auto pace_interval =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(pacing_enabled ? 1.0 / worker_max_fps_ : 0.0));
+    auto next_due = std::chrono::steady_clock::now();
+    bool first_paced_frame = true;   // 首个发布帧对齐到期时刻，避免首帧后紧跟补发
     const bool tracing = decoder_->trace_enabled();
     for (;;) {
         {   // 检查是否被要求退出（不持锁调用解码器）
@@ -189,20 +195,27 @@ void RtspDecoder::worker_loop() {
         const bool frame_is_key = decoder_->last_packet_key();
         bool should = (!only_key_frame_ || frame_is_key);
         bool pacing_skip = false;
+        bool pacing_late_reset = false;
         bool key_filtered = false;
         if (!should && only_key_frame_) key_filtered = true;
         // 限速：只按需转码/送槽，避免多路全速 1080p 转 BGR 打满 CPU 使
         // “最新帧”落后实时越来越远（延迟爬升）。decode_frame 取到的始终是
         // 最近一次转好的帧，落后有界（≤1/worker_max_fps_）。
-        if (should && worker_max_fps_ > 0.0) {
+        if (should && pacing_enabled) {
             const auto now = std::chrono::steady_clock::now();
-            const double since =
-                std::chrono::duration<double>(now - last_convert_at).count();
-            if (since < min_interval) {
+            if (!first_paced_frame && now < next_due) {
                 should = false;
                 pacing_skip = true;
+            } else if (first_paced_frame) {
+                first_paced_frame = false;
+                next_due = now + pace_interval;
             } else {
-                last_convert_at = now;
+                next_due += pace_interval;
+                if (next_due <= now) {
+                    // 落后超过一个周期（如设备/系统停顿）：对齐当前时刻，避免连发补帧。
+                    next_due = now + pace_interval;
+                    pacing_late_reset = true;
+                }
             }
         }
         bool conv_attempted = false;
@@ -239,6 +252,7 @@ void RtspDecoder::worker_loop() {
             }
             extra.published = published;
             extra.pacing_skip = pacing_skip;
+            extra.pacing_late_reset = pacing_late_reset;
             extra.key_filtered = key_filtered;
             decoder_->trace_frame_done(extra);
         }
