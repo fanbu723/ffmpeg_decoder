@@ -27,6 +27,7 @@
 | D5 | **解复用层稀疏解码** | 插件忽略 `skip_frame`，`decode_mode=1/2` 对硬解无效，VDEC 全量解码（25fps/路） | `decode_mode=2`/`--keyframe-only` 只放行“关键帧 + 其后 `sparse_tail` 个 P 帧”；`sparse_tail<0` 按 `N=ceil(target_fps×GOP)+1` 自动估算 | 250 帧：全解 250 **→ tail0=5 / tail5=30**；单路负载约 **1/8** | `c2cfd30` |
 | D6 | **CLI / py 接口** | CLI 无 `--sw/--decode-mode/--sparse-tail/--keyframe-only`；py 无稀疏入口 | CLI 增上述参数；py `RtspDecoder` 增尾部 `sparse_tail`（默认 -1，向后兼容），`decode_mode=2` 自动接稀疏 | `--sw` **50/50**；`--keyframe-only` **5 帧** | `c2cfd30` |
 | D7 | **稀疏模式关闭 worker 限速** | 稀疏帧按 GOP 突发到达，叠加 worker 固定限速，GOP≈1s 时约 **1fps**（低于 target） | 稀疏模式 `worker_max_fps_=0`（稀疏本身已由关键帧+tail 限帧数） | 约 **1 → 2.7–3.2fps**（≥target） | `8408e2f` |
+| D8 | **worker 限速改固定到期节拍（deadline pacing）** | `last_convert_at=now` 从上次转换开始累计，转换耗时/取帧量化逐帧叠加；target_fps=2 实测均 ~522–528ms（目标 500ms） | `next_due` 按固定 1/fps 步进；首个发布帧对齐到期时刻；落后 >1 周期重置并置 `pacing_late_reset`，避免连发补帧 | 真实 RTSP 1080p25：稳态均值 **522.5 → 500.7ms**（38 间隔，>600ms=0） | `fceed6f` |
 | B1 | **官方 FFmpeg 编译脚本** | 无可重复的官方昇腾 FFmpeg 构建；不使用个人 fork | `ffmpeg/ffmpeg_build.ascend.sh` 固定官方 `Ascend/VisionSDK` 补丁 commit + SHA256，生成 `acl_dump.h` include overlay，幂等构建 + 冒烟 | `hwaccels=ascend`、`h264/h265/mjpeg_ascend` 齐全，硬解冒烟 **rc=0** | `85a6d4d` |
 | T1 | **容量测试工具** | 无面向“fps 定值 / 三档 / 每芯片”的容量工具 | `test/capacity_modes.py`：阶梯保持、每 device hw/sw 分布、`--channel-base` 规避泄漏通道 | 三档/每芯片容量可复跑（见 §6） | `6d4cdae`,`0d86cf9` |
 | T2 | **文档 / 测试报告** | 无优化规划与测试报告 | `docs/optimization-roadmap.md`、`docs/test-report-fps2-capacity.md`、脱敏证据 | 测试报告结论 **PASS（10/0/2）** | `5cb7a99`..`e42df6a` |
@@ -36,7 +37,7 @@
 - `src/decoder.cpp::read_frame()` — D1/D2/D4/D5 的读包/送包/排空/稀疏状态机。
 - `src/decoder.cpp::open_stream()` — D3 的 `NOBUFFER` 条件设置。
 - `src/decoder.cpp::set_keyframe_only()/set_target_fps()` — D5 稀疏配置。
-- `src/py_ascend_decoder_bind.cpp` — D4/D6/D7 py 侧接线。
+- `src/py_ascend_decoder_bind.cpp` — D4/D6/D7/D8 py 侧接线；`worker_loop()` 的 `next_due` 限速节拍。
 - `src/ascend_decoder.cpp` — D6 CLI 参数。
 - `ffmpeg/ffmpeg_build.ascend.sh` — B1 官方 FFmpeg 编译。
 - `test/capacity_modes.py` — T1 容量测试。
@@ -73,6 +74,7 @@
 
 ### P4. 稀疏解码的延迟优化（计划中）
 - 目标：在降负载同时改善“最新帧新鲜度”。当前 tail 集中在 GOP 前段，GOP 尾部可能变旧。
+- 进展：**全解/密集模式的 worker 限速已改为固定到期节拍（D8，`fceed6f`）**；稀疏模式（`decode_mode=2`）仍关闭 worker 限速，未做 deadline pacing。
 - 方案候选：
   1. 引入 deadline pacing（对齐 sophon `PY_VIDEODEC_PACE_SPARSE`），稳定输出目标 fps、避免突发补帧；
   2. 结合目标 fps 与 GOP，动态选择 `sparse_tail` 或“每 N 包送 1 包 + 周期性关键帧锚定”的混合策略。
@@ -80,11 +82,11 @@
 - 验证：端到端延迟（画面水印时间 vs 保存时刻）与 VDEC 帧率对比。
 - 涉及：`decoder.cpp`、`py_ascend_decoder_bind.cpp`。
 
-### P5. 容量 / 延迟探针工具（计划中）
+### P5. 容量 / 延迟探针工具（部分完成）
 - 目标：补齐容量与延迟的可观测性，指导参数选择。
-- 方案：移植 jetson/sophon 的 probe（`--watch`/`--watch-all`/`--worker-fps`），支持多路并发、定时存帧、码流指纹与能力探测。
+- 已完成：移植 sophon 容量探针为 `test/probe_ascend_capacity.py`（`info`/`latency`/`capacity`/`latency-frames`，含 `npu-smi` VDEC 采样）与 `test/decoder_utils.py`（`open_many` 并行开流 + 按 device 自动分配 `channel_id`）。
+- 待移植：`--watch`/`--watch-all` 定时存帧目测延迟、`--worker-fps` 变体与更完整的码流指纹能力探测。
 - 验证：探针能稳定跑 N 路并输出每路 fps/延迟/RSS。
-- 涉及：`test/`、`src/ascend_decoder.cpp`（如复用 CLI）。
 
 ### P6. 软解路径优化（暂缓）
 - 软解已由 `skip_frame`（`decode_mode=1/2`）降低负载；在硬解为主的生产场景优先级低。

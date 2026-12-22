@@ -232,6 +232,31 @@ python3 test/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
 > 实测结论（310P3）：同 device 多路硬解必须用不同 channel_id，否则只有第 1 路成功；
 > 显式分配后 48 路（24/device）同时常驻硬解、0 回退、每路 ~21-27fps 实时（未探到上限）。
 
+**`test/probe_ascend_capacity.py` — 容量 / 延迟 / 内存 / 码流信息探针**（移植自 sophon 容量探针）：
+
+```bash
+# 1) 逐路码流信息：编码/分辨率/帧率/pix_fmt/GOP/码率（ffprobe）
+python3 test/probe_ascend_capacity.py info --urls url.txt
+
+# 2) 端到端延迟（OSD OCR，需 cv2 + rapidocr_onnxruntime；--no-ocr 只测首帧/解码耗时）
+python3 test/probe_ascend_capacity.py latency --url "rtsp://..." --saves 20 --device-id 0
+
+# 3) 并发容量阶梯：自动按 device 分配递增 channel_id，并在每级结束采样 DVPP VDEC 利用率
+python3 test/probe_ascend_capacity.py capacity --url "rtsp://..." \
+    --channels 1,2,4,8,16 --duration 20 --target-fps 1 --device-id 0
+python3 test/probe_ascend_capacity.py capacity --urls url.txt \
+    --channels 8,16,24 --devices 0,1 --duration 20 --target-fps 2
+
+# 4) 对已有截图目录补做 OSD 延迟分析
+python3 test/probe_ascend_capacity.py latency-frames --dir /tmp/latency_shots
+```
+
+- 报每级：开流成功/失败数、硬解数、每路交付 fps（均/min/max）、达标路数、开流耗时、RSS/HWM/每路内存、fd/线程/CPU；加 `--no-npu` 可关闭 `npu-smi` 采样。
+- 设备利用率：脚本用 `npu-smi info -m` 把 CANN `device_id` 映射到 `(NPU ID, Chip ID)`，再读 `DVPP VDEC Usage Rate(%)`（AICore 不反映 VDEC 负载）。
+- 容量判读：开流数 = N 且硬解数 = N 且每路 fps ≥ `--min-fps` 为稳定级；出现软解回退/创建失败/fps 明显低于目标即到拐点。
+
+**`test/decoder_utils.py` — 批量开流工具**：`open_many()` 并行构造解码器（构造期释放 GIL），默认 `channel_id="auto"` 按 device 分组从 0 递增分配，`device_id` 支持传列表做多 device 轮询。
+
 ## pybind11 模块：py_videodec.so（沿用旧模块名，API 兼容）
 
 `src/py_ascend_decoder_bind.cpp` 用 pybind11 把同一套昇腾硬解逻辑封装成 `py_videodec` 模块，
@@ -305,6 +330,9 @@ bash build.sh py
   而滞后 10s+（修复前 mediamtx 会持续报 `reader is too slow`）。
   注意：`decode_frame()` 返回“最新帧”，低频调用会天然去重；若需逐帧处理请提高
   调用频率或按该语义调整上层逻辑。
+  `target_fps>0` 时后台转换/发布按**固定到期节拍**限速（`next_due` 每 `1/target_fps`
+  步进一次；首帧对齐到期时刻，落后超过一周期则重新对齐，不连发补帧），避免转换
+  耗时逐帧叠加把输出间隔推长。
 - **断流重连**在后台线程完成：断流后带退避（1s 起、封顶 5s）重连，重连预算由
   `timeout_reconnect` 推导（如 50 → 5 次）；预算耗尽后置 fatal，`decode_frame`
   抛 `RuntimeError`，交由上层 `decoder.py` 指数退避整体重建解码器。
@@ -350,6 +378,59 @@ bash build.sh py
   顺序出包，硬解参考帧错乱大量丢帧（实测 50 帧只出 20 帧）。仅 RTSP 保留（低延迟）。
 - **关键帧标记**：插件不设置 `AVFrame.key_frame`，改用解码核心维护的“关键包后的第一帧”
   （`last_packet_key()`），`only_key_frame=1` 才真正可用。
+
+## 诊断日志（默认关闭）
+
+CLI 和 Python 模块共用一套 JSONL 诊断日志（`include/log.hpp` + `src/log.cpp`，解码核心埋点 +
+调用方合并输出），默认完全关闭（关闭时 `DecodeTrace` 为 `nullptr`，调用点仅一次判空）：
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `ASCEND_DEC_LOG` | `off` | `off` / `summary`（每秒汇总）/ `frames`（逐帧 JSONL + 每秒 summary） |
+| `ASCEND_DEC_LOG_INTERVAL` | `1.0` | summary 周期（秒） |
+| `ASCEND_DEC_LOG_SAMPLE` | `1` | frames 模式每 N 帧输出一条（1=每帧） |
+| `ASCEND_DEC_LOG_SLOW_MS` | `0` | 慢帧阈值（本地端到端 ms）；>0 时未命中采样也强制输出该帧 |
+| `ASCEND_DEC_LOG_FILE` | 空 | 输出文件（追加写），空=stderr；**建议指定文件**避免与普通 stderr 日志交错 |
+
+```bash
+ASCEND_DEC_LOG=summary ASCEND_DEC_LOG_FILE=/tmp/dec.jsonl \
+  ./build/ascend_decoder -i "rtsp://..." -f 2
+
+# Python 模块同样生效（每 10 帧采一帧，慢于 200ms 必出）
+ASCEND_DEC_LOG=frames ASCEND_DEC_LOG_SAMPLE=10 ASCEND_DEC_LOG_SLOW_MS=200 \
+  ASCEND_DEC_LOG_FILE=/tmp/dec_frames.jsonl PYTHONPATH=$PWD/build python3 app.py
+```
+
+主要字段：
+
+- **帧标识**：`kind=frame`、`inst/pid`、`seq`、`pts/pts_ms`、`type`（I/P/B/S）、`key`、`pkt_size`、`epoch`（流重置/重连计数）。
+- **时间与延迟**：`arr_wall_ms`（包到达墙钟）、`demux_wait_ms`、`pkt_iat_ms`、`pkt_delta_ms`、`pkt_jitter_ms`、`send_to_recv_ms`、`decode_call_ms`、`loop_ms`、`conv_ms/conv_path`（昇腾当前为 `sws`/`none`）、`encode_ms/write_ms/save_ms`（CLI）、`local_e2e_ms`、`slot_age_ms`、`consumer_wait_ms`。
+- **网络/播放进度**：`pkt_drift_ms`、`dec_drift_ms`、`decoded_media_rate`（直播流用，1.0=跟上实时；绝对偏移无意义，看是否持续增长/小于 1）。
+- **挤压与背压**：`inflight/inflight_max`（近似已送包-已收帧，昇腾异步 VDEC 正常约 1~2，以本机稳态为准）、`send_eagain`、`pkt_gap`（>max(2×帧间隔,100ms) 的间隔计数）、`pts_map_miss`、`sparse_dropped`、`pacing_skip`、`pacing_late_reset`（落后超过一个周期后重新对齐到期时刻）、`key_filtered`、各类 `*_fps`、`in`/`drop` 计数。
+- **消费端**：`consumer_calls`、`consumer_missed_frames`、`consumer_seq_gap_max`、`slot_age_ms`、`consumer_wait_ms`。
+- **上下文**：`src`（已脱敏 `***@`）、`decoder`（如 `h264_ascend`/`h265_ascend`/`h264`）、`hw`、`channel_id`（VDEC 通道号，多路排查用）、`decode_mode`、`target_fps`、`sparse_tail`、`cpu_pct`（进程级）、`gop_ms`、`reconnect`。
+- **设备侧利用率不在日志内**：昇腾用 `npu-smi info -t usages -i <NPU ID> -c <Chip ID>` 看 `DVPP VDEC Usage Rate(%)`（注意 `-i` 是 NPU ID 而非 `device_id`，用 `npu-smi info -m` 映射）。`AICore(%)` 不反映 VDEC 解码负载。
+
+判定速查：
+
+1. `demux_wait` 尖峰/明显大于正常帧间隔（实时流正常约等帧间隔，25fps≈40ms）、`pkt_iat` p95/max 大、`pkt_gap` 多；`inflight` 稳定、`send_to_recv` 稳定、`npu-smi` VDEC 利用率空闲 → **网络/源端**。
+2. `demux_wait` 低、`dec_drift` 持续增长、`decoded_media_rate < 1`；`inflight` 升高、`send_eagain` 增加、`send_to_recv` 增长；`npu-smi` `DVPP VDEC Usage Rate` 接近 100% → **硬件解码来不及**。
+3. `conv_ms/loop_ms` 高、`pacing_skip` 高、CPU 高；`npu-smi` VDEC 利用率不高 → **本地转换/worker 瓶颈**（`inflight` 随后也会升高，别误判成解码慢）。
+4. `consumer_seq_gap_max > 1` 持续而 `slot_age_ms` 小 → **消费端慢但最新帧语义已吸收（丢旧帧）**；`slot_age_ms` 高先查 worker 发布频率、`target_fps`、调度/锁，不要直接归因消费端。
+5. `decode_mode=2` + `gop_ms`/`slot_age` 呈 GOP 周期、`dec_drift` 稳定 → **稀疏/GOP 固定延迟**。
+6. `hw=false` → **回退软解**（看 `decoder` 是否 `h264`/`hevc`；此时 `npu-smi` VDEC 利用率为 0 属正常）。
+7. 所有本地指标正常但 OSD 端到端仍高且稳定 → **摄像头/NVR 编码缓冲或 GOP**（需源侧配合；本日志的 `local_e2e_ms` 不包含摄像头→应用前的延迟）。
+
+离线分析：用仓库 skill [`skills/decoder-log-analysis`](skills/decoder-log-analysis/SKILL.md) 与脚本生成报告草稿（仅依赖 Python 3 标准库）：
+
+```bash
+python3 skills/decoder-log-analysis/scripts/analyze_decoder_log.py \
+  /tmp/dec_frames.jsonl [--app-log /path/app.log] \
+  [--focus-inst 0] [--top 10] [--stall-ms 200] -o /tmp/report.md
+
+# 脚本自测
+python3 skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py
+```
 
 ## 环境变量
 
@@ -433,9 +514,11 @@ captures/20260901_143523_012_0000.jpg
 ascend_decoder/
 ├── include/
 │   ├── decoder.h                  # 共享解码核心 API（lib 公共头，外部 C++ include）
+│   ├── log.hpp                    # 诊断日志接口（ASCEND_DEC_LOG）
 │   └── py_ascend_decoder_bind.hpp # pybind11 模块 RtspDecoder 类声明（内部）
 ├── src/
 │   ├── decoder.cpp                # 共享解码核心实现
+│   ├── log.cpp                    # 诊断日志实现（JSONL 汇总/逐帧/CPU 采样）
 │   ├── ascend_decoder.cpp         # CLI 主程序（参数解析 + JPEG 存图）
 │   └── py_ascend_decoder_bind.cpp # pybind11 模块实现 + 模块注册
 ├── CMakeLists.txt                # CMake 构建配置（含 libvideodec-c++.so 共享库）
@@ -447,6 +530,8 @@ ascend_decoder/
 │       └── capacity-fps2-results.txt # 测试证据摘录（已脱敏）
 ├── ffmpeg/
 │   └── ffmpeg_build.ascend.sh    # 昇腾官方 FFmpeg 编译脚本（n4.4.1 + 官方补丁）
+├── skills/
+│   └── decoder-log-analysis/     # 诊断日志分析 skill（流程 + 字段口径 + 报告脚本 + 自测）
 ├── test/                         # 测试 / 压测脚本
 │   ├── stress_decode.py          #   多路压测 + 断流注入 + RSS 观测
 │   ├── repro_py_videodec_ascend.py  #   现场复现 / 出帧验证（直连或现申请 RTSP）
