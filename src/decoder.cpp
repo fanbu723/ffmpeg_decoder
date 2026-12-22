@@ -33,11 +33,37 @@ void net_dec() {
 
 VideoDecoder::VideoDecoder() {
     frame_ = av_frame_alloc();
+    trace_ = DecodeTrace::create_from_env();
 }
 
 VideoDecoder::~VideoDecoder() {
     close();
     av_frame_free(&frame_);
+}
+
+bool VideoDecoder::trace_enabled() const { return trace_ != nullptr; }
+
+void VideoDecoder::trace_frame_done(const DecodeFrameExtra& extra) {
+    if (trace_) trace_->frame_done(extra);
+}
+
+void VideoDecoder::trace_consumer(int seq_gap, double wait_ms, double slot_age_ms) {
+    if (trace_) trace_->consumer(seq_gap, wait_ms, slot_age_ms);
+}
+
+void VideoDecoder::trace_sync_context() {
+    if (!trace_) return;
+    DecodeLogContext c;
+    c.decoder = decoder_name_ ? decoder_name_ : "none";
+    c.src = input_;
+    c.prefix = prefix_;
+    c.used_hw = used_hw_;
+    c.live = is_rtsp_;
+    c.channel_id = channel_id_;
+    c.decode_mode = keyframe_only_ ? 2 : decode_mode_active_;
+    c.target_fps = target_fps_;
+    c.sparse_tail = sparse_tail_;
+    trace_->set_context(c);
 }
 
 void VideoDecoder::set_transport(const std::string& t) { transport_ = t; }
@@ -78,6 +104,7 @@ bool VideoDecoder::open(const std::string& input, std::string* err) {
     input_ = input;
     is_rtsp_ = (input.rfind("rtsp://", 0) == 0 ||
                 input.rfind("rtsps://", 0) == 0);
+    if (trace_) trace_sync_context();
     net_inc();
     net_inited_ = true;
     if (open_stream() < 0) {
@@ -113,6 +140,7 @@ void VideoDecoder::close_stream() {
     // 稀疏解码运行态复位（配置 keyframe_only_/sparse_tail_/target_fps_ 保留）。
     tail_left_ = 0;
     prev_key_pts_ = AV_NOPTS_VALUE;
+    if (trace_) trace_->on_stream_reset();
 }
 
 void VideoDecoder::free_sws() {
@@ -160,6 +188,7 @@ int VideoDecoder::open_decoder() {
         const char* b = getenv("PY_VIDEODEC_SKIP_B");
         if (b && std::string(b) == "1") mode = 1;   // 兼容旧开关
     }
+    decode_mode_active_ = (mode < 0) ? 0 : mode;
     const AVDiscard discard = (mode == 2) ? AVDISCARD_NONKEY
                             : (mode == 1) ? AVDISCARD_NONREF
                                           : AVDISCARD_NONE;
@@ -309,11 +338,23 @@ int VideoDecoder::open_stream() {
         fprintf(stderr, "%s解码器=%s(%s) 分辨率=%dx%d\n", prefix_.c_str(),
                 decoder_name_, used_hw_ ? "hard" : "soft", src_w_, src_h_);
     }
+    if (trace_) trace_sync_context();
     return 0;
 }
 
 int VideoDecoder::read_frame() {
     if (!ifmt_ || !dec_ctx_) return 0;   // 未打开 / 已断开
+    if (trace_) {
+        trace_sync_context();
+        trace_->begin_read_frame();
+    }
+    double trace_tb_sec = 0.0;
+    bool trace_live = is_rtsp_;
+    double trace_demux_acc = 0.0;
+    if (trace_) {
+        const AVRational tb = ifmt_->streams[video_idx_]->time_base;
+        trace_tb_sec = av_q2d(tb);
+    }
 
     for (;;) {
         // 1) 先尝试取一帧。昇腾解码器是异步的：包送进去后帧要稍后才从内部
@@ -324,6 +365,9 @@ int VideoDecoder::read_frame() {
             // 插件不填 key_frame，用“关键包之后取到的第一帧”近似标记。
             last_pkt_key_ = (pending_key_frame_ > 0);
             if (pending_key_frame_ > 0) pending_key_frame_ = 0;
+            if (trace_)
+                trace_->on_frame_received(frame_->pts, (int)frame_->pict_type,
+                                         last_pkt_key_, trace_tb_sec, trace_live);
             return 1;
         }
         if (r == AVERROR_EOF) {            // flush 完成，尾帧已排空
@@ -356,7 +400,9 @@ int VideoDecoder::read_frame() {
 
         // 2) 供货：优先重发上轮因 EAGAIN 未送出的包，否则读下一个视频包。
         if (!pkt_pending_) {
+            double trace_demux_t0 = trace_ ? trace_->now_rel() : 0.0;
             int ret = av_read_frame(ifmt_, pkt_);
+            double trace_demux_ms = trace_ ? trace_->now_rel() - trace_demux_t0 : 0.0;
             if (ret == AVERROR_EOF) {
                 // 本地文件尾（RTSP 服务端正常收流也可能到此）：不能直接关流，
                 // 否则异步 VDEC 管线里尚未产出的帧会全部丢弃。先 flush 解码器
@@ -383,7 +429,15 @@ int VideoDecoder::read_frame() {
             }
             if (pkt_->stream_index != video_idx_) {
                 av_packet_unref(pkt_);
+                if (trace_) trace_demux_acc += trace_demux_ms;
                 continue;
+            }
+            if (trace_) {
+                trace_->on_video_packet(pkt_->pts, pkt_->dts, pkt_->size,
+                                        (pkt_->flags & AV_PKT_FLAG_KEY) != 0,
+                                        trace_demux_acc + trace_demux_ms,
+                                        trace_tb_sec, trace_live);
+                trace_demux_acc = 0.0;
             }
 
             // 解复用层稀疏解码：昇腾插件不实现 skip_frame，VDEC 会全量解码。
@@ -422,6 +476,7 @@ int VideoDecoder::read_frame() {
                     --tail_left_;
                 } else {
                     av_packet_unref(pkt_);   // 稀疏间隔内的非关键包：丢弃
+                    if (trace_) trace_->on_sparse_drop();
                     continue;
                 }
             }
@@ -431,8 +486,12 @@ int VideoDecoder::read_frame() {
         // 3) 送包。EAGAIN 表示解码器输入暂时满（buffer_frame 尚有帧未取走），
         //    必须保留本包、下次先 receive 腾空再重试，否则会丢包（实测快速
         //    读文件时每几十帧丢 1 帧）。
+        int64_t trace_send_pts = trace_ ? pkt_->pts : AV_NOPTS_VALUE;
         int sr = avcodec_send_packet(dec_ctx_, pkt_);
-        if (sr == AVERROR(EAGAIN)) continue;   // 保留 pkt_，下轮重试
+        if (sr == AVERROR(EAGAIN)) {
+            if (trace_) trace_->on_send_eagain();
+            continue;   // 保留 pkt_，下轮重试
+        }
         if (sr < 0) {
             if (verbose_)
                 fprintf(stderr, "%s送包失败: %s\n", prefix_.c_str(),
@@ -441,6 +500,7 @@ int VideoDecoder::read_frame() {
             av_packet_unref(pkt_);
             continue;
         }
+        if (trace_) trace_->on_packet_sent(trace_send_pts);
         // 关键帧标记只能由关键包置位，不被后续非关键包清零：插件送完关键包后
         // 往往还取不到帧（异步），此时若清零会把该关键帧误标成非关键帧。
         if (pkt_->flags & AV_PKT_FLAG_KEY) pending_key_frame_ = 1;
@@ -451,6 +511,7 @@ int VideoDecoder::read_frame() {
 
 bool VideoDecoder::reconnect() {
     if (reconnect_left_ <= 0) return false;
+    if (trace_) trace_->note_reconnect();
     reconnect_left_--;
     av_usleep(backoff_us_);
     if (open_stream() == 0) {

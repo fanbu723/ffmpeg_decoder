@@ -20,6 +20,10 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
+#include "log.hpp"
+
+#include <cstdint>
+#include <memory>
 #include <string>
 
 // 解码器选择策略
@@ -81,6 +85,20 @@ public:
     bool convert(const AVFrame* src, AVPixelFormat fmt, int req_w, int req_h,
                  const uint8_t** data, int* linesize, int* out_w, int* out_h);
 
+    // ---- 诊断日志（ASCEND_DEC_LOG=off|summary|frames，默认 off）----
+    // 控制项：
+    //   ASCEND_DEC_LOG           off|summary|frames（默认 off）
+    //   ASCEND_DEC_LOG_INTERVAL  summary 周期秒（默认 1.0）
+    //   ASCEND_DEC_LOG_SAMPLE    frames 模式每 N 帧输出一条（默认 1）
+    //   ASCEND_DEC_LOG_SLOW_MS   慢帧阈值（本地端到端 ms，>0 时未命中采样也强制记录）
+    //   ASCEND_DEC_LOG_FILE      输出文件路径（默认 stderr）
+    // 关闭时所有接口为 no-op，几乎无开销。
+    bool trace_enabled() const;
+    // 调用方在每帧处理完成后调用：合并本帧 core 侧与调用方侧耗时/状态。
+    void trace_frame_done(const DecodeFrameExtra& extra);
+    // Python decode_frame() 返回最新帧时调用：记录槽年龄/消费快照。
+    void trace_consumer(int seq_gap, double wait_ms, double slot_age_ms);
+
     // ---- 元数据 ----
     bool opened() const { return ifmt_ != nullptr; }
     bool is_rtsp() const { return is_rtsp_; }
@@ -96,6 +114,7 @@ private:
     int open_decoder();            // 选择并打开解码器
     void close_stream();           // 释放解码资源（保留网络引用）
     void free_sws();
+    void trace_sync_context();
 
     // 配置
     std::string input_;
@@ -105,6 +124,8 @@ private:
     int channel_id_ = -1;          // <0 表示不设置（插件默认）
     int decode_mode_ = -1;         // <0 表示用环境 PY_VIDEODEC_DECODE_MODE / 默认全解
     bool verbose_ = false;
+    std::unique_ptr<DecodeTrace> trace_;
+    int decode_mode_active_ = 0;   // 环境/默认解析后的有效解码帧型
 
     // 解复用层稀疏解码（见 set_keyframe_only）
     bool keyframe_only_ = false;

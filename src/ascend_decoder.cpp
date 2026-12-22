@@ -133,19 +133,51 @@ static int init_jpeg(VideoDecoder* dec, int quality) {
     return 0;
 }
 
+struct SaveTiming {
+    double conv_ms = -1.0;
+    double encode_ms = -1.0;
+    double write_ms = -1.0;
+    double save_ms = -1.0;
+};
+
+static double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+}
+
 // 把一帧转码成 JPEG 并写入文件
 static int save_frame(VideoDecoder* dec, const AVFrame* frame,
-                      const std::string& outdir, int seq, AVPacket* jpkt) {
+                      const std::string& outdir, int seq, AVPacket* jpkt,
+                      SaveTiming* timing = nullptr) {
+    const auto t_save0 = std::chrono::steady_clock::now();
     const uint8_t* data = nullptr;
     int linesize = 0, ow = 0, oh = 0;
-    if (!dec->convert(frame, g_jfmt, g_jw, g_jh, &data, &linesize, &ow, &oh))
+    const auto t_conv0 = std::chrono::steady_clock::now();
+    if (!dec->convert(frame, g_jfmt, g_jw, g_jh, &data, &linesize, &ow, &oh)) {
+        if (timing) timing->save_ms = ms_since(t_save0);
         return -1;
+    }
+    const double conv_ms = ms_since(t_conv0);
     av_image_fill_arrays(g_out_frame->data, g_out_frame->linesize,
                          const_cast<uint8_t*>(data), g_jfmt, g_jw, g_jh, 1);
-    if (avcodec_send_frame(g_jctx, g_out_frame) < 0) return -1;
+    const auto t_send0 = std::chrono::steady_clock::now();
+    if (avcodec_send_frame(g_jctx, g_out_frame) < 0) {
+        if (timing) {
+            timing->conv_ms = conv_ms;
+            timing->save_ms = ms_since(t_save0);
+        }
+        return -1;
+    }
     int wrote = 0;
     int ret;
-    while ((ret = avcodec_receive_packet(g_jctx, jpkt)) == 0) {
+    double enc_ms = ms_since(t_send0), write_ms = 0.0;
+    for (;;) {
+        const auto t_recv0 = std::chrono::steady_clock::now();
+        ret = avcodec_receive_packet(g_jctx, jpkt);
+        enc_ms += ms_since(t_recv0);
+        if (ret != 0) break;
+        const auto t_write0 = std::chrono::steady_clock::now();
         char name[512];
         make_timestamp_name(name, sizeof(name), outdir.c_str(), seq);
         FILE* f = fopen(name, "wb");
@@ -159,7 +191,14 @@ static int save_frame(VideoDecoder* dec, const AVFrame* frame,
             format_time(tb, sizeof(tb));
             fprintf(stderr, "\n[保存] %s → %s\n", tb, name);
         }
+        write_ms += ms_since(t_write0);
         av_packet_unref(jpkt);
+    }
+    if (timing) {
+        timing->conv_ms = conv_ms;
+        timing->encode_ms = enc_ms;
+        timing->write_ms = write_ms;
+        timing->save_ms = ms_since(t_save0);
     }
     return wrote ? 0 : -1;
 }
@@ -241,6 +280,7 @@ int main(int argc, char* argv[]) {
     bool finished = false;
 
     const bool is_rtsp = decoder.is_rtsp();
+    const bool tracing = decoder.trace_enabled();
     start = av_gettime();
     {
         char tbuf[32];
@@ -268,6 +308,8 @@ int main(int argc, char* argv[]) {
             continue;   // 预算未耗尽，退避后继续尝试
         }
 
+        const auto trace_loop_t0 = tracing ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
         t_dec0 = av_gettime();                  // 记录解码开始时刻
         int r = decoder.read_frame();
         if (r != 1) {   // 断流 / EOF：解码资源已由 read_frame 释放
@@ -277,11 +319,14 @@ int main(int argc, char* argv[]) {
         const AVFrame* frame = decoder.frame();
         decoded++;
         int64_t now = av_gettime();
+        SaveTiming st;
+        bool saved_this = false;
         bool need_save = (interval_s <= 0) ||
                          (now - last_save >= (int64_t)interval_s * 1000000);
         if (need_save && (max_saves == 0 || saved < (int64_t)max_saves)) {
             last_save = now;
-            if (save_frame(&decoder, frame, outdir, seq, jpkt) == 0) {
+            if (save_frame(&decoder, frame, outdir, seq, jpkt, &st) == 0) {
+                saved_this = true;
                 saved++;
                 seq++;
                 if (max_saves > 0 && saved >= (int64_t)max_saves) {
@@ -305,6 +350,17 @@ int main(int argc, char* argv[]) {
         }
         av_frame_unref(decoder.frame());
         decode_us += av_gettime() - t_dec0;   // 累加本次解码调用耗时
+        if (tracing) {
+            DecodeFrameExtra extra;
+            extra.loop_ms = ms_since(trace_loop_t0);
+            extra.conv_ms = st.conv_ms;
+            extra.encode_ms = st.encode_ms;
+            extra.write_ms = st.write_ms;
+            extra.save_ms = st.save_ms;
+            if (st.conv_ms >= 0.0) extra.conv_path = 0;   // swscale
+            extra.saved = saved_this;
+            decoder.trace_frame_done(extra);
+        }
     }
 
     {

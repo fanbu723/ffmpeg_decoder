@@ -25,7 +25,7 @@ include_directories(${FFMPEG_INCLUDE_DIRS})
 
 # ---- 共享解码核心：libvideodec-c++.so（供 C++ 链接）----
 # 编译 decoder.cpp 为共享库，CLI 与 py_videodec 模块共用，也可被外部 C++ 程序直接链接。
-add_library(ascend_core SHARED src/decoder.cpp)
+add_library(ascend_core SHARED src/decoder.cpp src/log.cpp)
 target_include_directories(ascend_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(ascend_core PUBLIC
     ${FFMPEG_LIBRARIES}

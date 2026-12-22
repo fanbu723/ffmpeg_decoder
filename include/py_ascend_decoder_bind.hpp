@@ -83,6 +83,7 @@ private:
     std::string fatal_reason_;
     uint64_t latest_seq_ = 0;       // 槽更新序号
     uint64_t last_returned_seq_ = 0;// 上次 decode_frame 返回序号
+    int64_t latest_publish_us_ = 0; // 槽最近一次发布时间（steady_clock 微秒）
     std::vector<uint8_t> latest_bgr_;
     int latest_w_ = 0, latest_h_ = 0;
 };
