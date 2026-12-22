@@ -1,6 +1,6 @@
 ---
 name: decoder-log-analysis
-description: '分析视频解码链路的结构化诊断日志（JSONL，summary/frame 记录），定位延迟、卡顿、吞吐与背压根因。触发于拿到 ASCEND_DEC_LOG 等输出的日志文件做性能诊断；不适用于普通文本日志检索、日志采集实现或没有诊断字段的日志。'
+description: '分析视频解码链路的结构化诊断日志（JSONL，summary/frame 记录），定位延迟、卡顿、吞吐与背压根因。触发于拿到 NVIDIA_DEC_LOG 等输出的日志文件做性能诊断；不适用于普通文本日志检索、日志采集实现或没有诊断字段的日志。'
 ---
 
 # decoder-log-analysis
@@ -12,7 +12,7 @@ description: '分析视频解码链路的结构化诊断日志（JSONL，summary
 - 输入为逐行 JSON 对象的解码/取帧诊断日志（JSONL），包含周期汇总记录 `kind=summary`，可选逐帧记录 `kind=frame`；
 - 诊断目标：端到端延迟、卡顿、吞吐不足、丢帧、背压、重连、软解回退、转换/消费端瓶颈；
 - 支持单文件内多进程/多实例交错写入；
-- 典型触发：拿到 `ASCEND_DEC_LOG=summary|frames` 生成的文件后，需要给出有证据的根因判断与下一步。
+- 典型触发：拿到 `NVIDIA_DEC_LOG=summary|frames` 生成的文件后，需要给出有证据的根因判断与下一步。
 
 ## 不适用场景
 
@@ -56,7 +56,7 @@ description: '分析视频解码链路的结构化诊断日志（JSONL，summary
    - 实时流：看 `dec_drift_ms`/`pkt_drift_ms` 是否持续增长、`decoded_media_rate` 是否持续低于 1；绝对偏移值本身无意义。
    - 吞吐：`pkt_fps`、`decoded_fps` 对比源帧率；`published_fps`/`saved_fps` 对比业务目标。
    - 挤压：`inflight`/`inflight_max` 是否高于本项目正常水平；`send_eagain`、`send_to_recv_ms` 是否增长。
-   - 各阶段：`demux_wait_ms`、`pkt_iat_ms`、`pkt_gap`、`decode_call_ms`、`loop_ms`、转换/编码/落盘耗时、`local_e2e_ms`、`slot_age_ms`、`consumer_wait_ms`、`cpu_pct`。昇腾设备侧硬件利用率（`DVPP VDEC Usage Rate(%)`）不在本日志内，需要同步用 `npu-smi info -t usages -i <NPU ID> -c <Chip ID>` 另行对照。
+   - 各阶段：`demux_wait_ms`、`pkt_iat_ms`、`pkt_gap`、`decode_call_ms`、`loop_ms`、转换/编码/落盘耗时、`local_e2e_ms`、`slot_age_ms`、`consumer_wait_ms`、`cpu_pct`。设备侧硬件利用率（NVDEC/GPU）不在本日志内，需要同步用 `nvidia-smi --query-gpu=index,utilization.gpu,utilization.decoder,memory.used,memory.total --format=csv,noheader,nounits` 另行对照。
    - 丢弃与限速：`pts_map_miss`、`sparse_dropped`、`pacing_skip`、`pacing_late_reset`、`key_filtered`、`consumer_seq_gap_max`、`consumer_missed_frames`。
 
 4. **归因（同时给支持证据与反证）**
@@ -72,21 +72,21 @@ description: '分析视频解码链路的结构化诊断日志（JSONL，summary
 
 6. **多实例/多进程**
    - 每个 `(pid, inst)` 单独出结论，再汇总全局影响；
-   - CPU（进程级）与设备侧 VDEC（`npu-smi` 设备级）是共享/全局视角，不能直接归因到单个实例，需结合并发实例数与 `channel_id`；
+   - CPU（进程级）与设备侧 NVDEC（`nvidia-smi` 设备级）是共享/全局视角，不能直接归因到单个实例，需结合并发实例数与 `device_id`（GPU 序号）；
    - 同时段多实例同时异常时，提示资源竞争可能并给隔离验证方法。
 
 ## 归因速查
 
 | 候选原因 | 支持证据 | 反证 / 注意 |
 |---|---|---|
-| 网络/源端 | `demux_wait_ms` 尖峰且大于正常帧间隔；`pkt_iat_ms` p95/max 大；`pkt_gap` 多；`pkt_drift_ms` 增长 | 在途稳定、`send_to_recv_ms` 稳定、`npu-smi` VDEC 利用率空闲；单次毛刺不等于持续问题 |
-| 硬件解码来不及 | `demux_wait_ms` 低；`dec_drift_ms` 持续增长；`decoded_media_rate<1`；`inflight` 升高；`send_eagain` 增长；`npu-smi` `DVPP VDEC Usage Rate(%)` 接近 100% | 先排除转换/循环瓶颈导致的在途升高 |
-| 本地转换/worker 瓶颈 | `conv_ms`/`loop_ms` 高；`pacing_skip` 高；CPU 高；`npu-smi` VDEC 利用率不高 | 在途随后升高是结果，不要误判为硬解慢 |
+| 网络/源端 | `demux_wait_ms` 尖峰且大于正常帧间隔；`pkt_iat_ms` p95/max 大；`pkt_gap` 多；`pkt_drift_ms` 增长 | 在途稳定、`send_to_recv_ms` 稳定、`nvidia-smi` NVDEC/GPU 利用率空闲；单次毛刺不等于持续问题 |
+| 硬件解码来不及 | `demux_wait_ms` 低；`dec_drift_ms` 持续增长；`decoded_media_rate<1`；`inflight` 升高；`send_eagain` 增长；`nvidia-smi` `utilization.decoder` 接近 100% | 先排除转换/循环瓶颈导致的在途升高 |
+| 本地转换/worker 瓶颈 | `conv_ms`/`loop_ms` 高；`pacing_skip` 高；CPU 高；`nvidia-smi` NVDEC 利用率不高 | 在途随后升高是结果，不要误判为硬解慢 |
 | 消费端慢 | `consumer_seq_gap_max>1` 持续；`consumer_wait_ms` 高 | `slot_age_ms` 小说明最新帧语义已吸收旧帧丢弃；`slot_age` 高先查发布频率、`target_fps`、调度/锁 |
 | 稀疏/GOP 固定延迟 | `decode_mode=2`；`gop_ms`/`slot_age_ms` 呈 GOP 周期；`dec_drift_ms` 稳定 | 延迟随 GOP 周期波动属预期，不按全解延迟口径判慢 |
 | 软解回退 | `hw=false`，`decoder` 为软件解码器 | 检查是否从不支持硬件路径或初始化失败回退 |
 | 上游摄像头/NVR 缓冲 | 本地各指标正常但外部端到端高且稳定 | 本诊断日志的 `local_e2e_ms` 不含摄像头到应用前延迟；需源侧配合确认 |
-| 多实例资源竞争 | 多会话同时段 CPU 高或 `npu-smi` VDEC 利用率高、各自等待上升 | 需单会话对照或减少并发复测，确认因果 |
+| 多实例资源竞争 | 多会话同时段 CPU 高或 `nvidia-smi` NVDEC 利用率高、各自等待上升 | 需单会话对照或减少并发复测，确认因果 |
 
 ## 自动化工具
 
@@ -107,7 +107,7 @@ python3 skills/decoder-log-analysis/scripts/analyze_decoder_log.py \
 - 采样/强制慢帧推断、summary 基线表、自适应分钟趋势；
 - 每实例 `inflight 1→2` 跳变检测与跳变前后 e2e/收帧/解复用/转换中位数对比；
 - `demux_wait_ms.max` 尖峰窗口、附近同时段多路并发计数；
-- CPU 尖峰事件分组/近似周期（设备侧利用率请另行 `npu-smi` 采集对照）；
+- CPU 尖峰事件分组/近似周期（设备侧利用率请另行 `nvidia-smi` 采集对照）；
 - 全局慢帧 Top-N；
 - 可选 `--app-log`：解析 `[Producer-N]` 相机映射与“解码2fps 出图间隔”统计，`--focus-camera/--focus-channel/--focus-inst` 关联焦点实例窗口/慢帧并给出启发式线索。
 
@@ -142,18 +142,18 @@ python3 skills/decoder-log-analysis/scripts/analyze_decoder_log.py \
 
 | 项 | 本项目取值 |
 |---|---|
-| 日志开关与模式 | `ASCEND_DEC_LOG=off\|summary\|frames`（默认 off） |
-| 输出与采样控制 | `ASCEND_DEC_LOG_FILE`（追加写，推荐指定文件）；`ASCEND_DEC_LOG_INTERVAL`、`ASCEND_DEC_LOG_SAMPLE`、`ASCEND_DEC_LOG_SLOW_MS` |
-| 字段映射、单位、哨兵与基线 | 见 [`references/ascend-dec-log.md`](references/ascend-dec-log.md) |
+| 日志开关与模式 | `NVIDIA_DEC_LOG=off\|summary\|frames`（默认 off） |
+| 输出与采样控制 | `NVIDIA_DEC_LOG_FILE`（追加写，推荐指定文件）；`NVIDIA_DEC_LOG_INTERVAL`、`NVIDIA_DEC_LOG_SAMPLE`、`NVIDIA_DEC_LOG_SLOW_MS` |
+| 字段映射、单位、哨兵与基线 | 见 [`references/nvidia-dec-log.md`](references/nvidia-dec-log.md) |
 | 文档位置 | 项目 `README.md` 的「诊断日志（默认关闭）」章节 |
-| 硬件利用率补充采集 | 日志不含设备利用率；昇腾用 `npu-smi info -t usages -i <NPU ID> -c <Chip ID>` 看 `DVPP VDEC Usage Rate(%)`（注意 `-i` 是 NPU ID，用 `npu-smi info -m` 映射 `device_id`） |
+| 硬件利用率补充采集 | 日志不含设备利用率；用 `nvidia-smi --query-gpu=index,utilization.gpu,utilization.decoder,memory.used,memory.total --format=csv,noheader,nounits` 看 GPU/NVDEC（`utilization.decoder`）与显存，`index` 即 `device_id` |
 | 验证入口 | `python3 skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py` |
 
 ## 验证方式
 
 - 执行 `python3 skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py`：用合成 JSONL + 合成应用日志验证快照/坏行、采样推断、`inflight` 跳变、源端停顿、CPU 尖峰、相机映射与事件关联、Markdown 输出；
 - 用真实日志运行 `analyze_decoder_log.py`，核对自动线索与人工检查一致，并记录日志来源与命令；未实际运行不得声明通过；
-- 对照 [`references/ascend-dec-log.md`](references/ascend-dec-log.md) 的读取片段运行解析，确认坏行统计、分组和慢帧 Top-N 输出正确。
+- 对照 [`references/nvidia-dec-log.md`](references/nvidia-dec-log.md) 的读取片段运行解析，确认坏行统计、分组和慢帧 Top-N 输出正确。
 
 ## 检查表
 

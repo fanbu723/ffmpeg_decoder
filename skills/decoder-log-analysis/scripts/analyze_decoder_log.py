@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""自动分析 ASCEND_DEC_LOG JSONL 诊断日志并输出 Markdown 报告草稿。
+"""自动分析 NVIDIA_DEC_LOG JSONL 诊断日志并输出 Markdown 报告草稿。
 
 用法示例：
   python3 skills/decoder-log-analysis/scripts/analyze_decoder_log.py \
@@ -787,7 +787,7 @@ def build_markdown(args, rows, meta, sessions, other_kinds, metrics, app_info, f
                 cid, fmt(median(d["inst"]), 0), fmt(max(d["inst"]) if d["inst"] else None, 0),
                 fmt(median(d["long"]), 0), fmt(max(d["long"]) if d["long"] else None, 0),
             ))
-        add("- **设备利用率（仅旧日志含 `vpu` 字段；昇腾日志不含，需 `npu-smi info -t usages` 另看）**：%s" % "；".join(vtxt))
+        add("- **设备利用率（仅旧日志含 `vpu` 字段；NVIDIA 日志不含，需 `nvidia-smi --query-gpu=utilization.gpu,utilization.decoder` 另看）**：%s" % "；".join(vtxt))
     add("- **采样/逐帧限制**：见 §2；frame 级分位数受采样与慢帧强制记录影响偏保守（偏高），总体统计以 summary 为准。")
     add()
 
@@ -799,7 +799,7 @@ def build_markdown(args, rows, meta, sessions, other_kinds, metrics, app_info, f
     forced_min_vals = [m["sampling"]["forced_min_e2e"] for m in metrics if m["sampling"]["forced_min_e2e"] is not None]
     add("- **summary 周期**：主周期按各会话 `dt_s` 中位数；扫描 `demux_wait_ms`/`local_e2e_ms`/`.p95/.max` 时，`-1`/`null` 不作为 0 参与统计。")
     step_txt = (str(steps[0]) if len(steps) == 1 else str(steps)) if steps else "无 frame 记录"
-    add("- **逐帧采样推断**：`seq` 差众数=%s；非采样强制记录合计 %d 条；其 `local_e2e_ms` 最小值范围 %s ms → 若存在强制记录，推断 `ASCEND_DEC_LOG_SLOW_MS≈%s`（仅推断，不保证配置值）"
+    add("- **逐帧采样推断**：`seq` 差众数=%s；非采样强制记录合计 %d 条；其 `local_e2e_ms` 最小值范围 %s ms → 若存在强制记录，推断 `NVIDIA_DEC_LOG_SLOW_MS≈%s`（仅推断，不保证配置值）"
         % (step_txt, forced_total,
            ("%.2f–%.2f" % (min(forced_min_vals), max(forced_min_vals))) if forced_min_vals else "无",
            fmt(min(forced_min_vals), 1) if forced_min_vals else "未知"))
@@ -812,7 +812,7 @@ def build_markdown(args, rows, meta, sessions, other_kinds, metrics, app_info, f
         add("- **summary 时间断档**：%d 处：%s" % (len(gaps_any), "; ".join("inst%s %s→%s" % (inst, ts_str(a), ts_str(b)) for inst, (a, b) in gaps_any[:10])))
     else:
         add("- **summary 时间断档**：未发现 >max(5s, 3×窗口) 的断档。")
-    add("- **注意事项**：`local_e2e_ms` 不含摄像头/编码器到应用前的延迟；`cpu_pct` 是进程级；昇腾日志不含设备利用率（`npu-smi info -t usages` 另看）；逐帧采样按 `seq%N==0` 会欠采样关键帧，不能用 frame `type/key` 分布断言刷新/无关键帧。")
+    add("- **注意事项**：`local_e2e_ms` 不含摄像头/编码器到应用前的延迟；`cpu_pct` 是进程级；NVIDIA 日志不含设备利用率（`nvidia-smi` 另看）；逐帧采样按 `seq%N==0` 会欠采样关键帧，不能用 frame `type/key` 分布断言刷新/无关键帧。")
     add()
 
     # 3. 会话清单与基线
@@ -1109,7 +1109,7 @@ def build_markdown(args, rows, meta, sessions, other_kinds, metrics, app_info, f
     if vpu:
         for cid in sorted(vpu):
             d = vpu[cid]
-            add("- VPU core%d（旧日志 `vpu` 字段；昇腾日志不含）：`inst` 中位 %s%%/最大 %s%%；`long` 中位 %s%%/最大 %s%%；links 中位 %s"
+            add("- VPU core%d（旧日志 `vpu` 字段；NVIDIA 日志不含）：`inst` 中位 %s%%/最大 %s%%；`long` 中位 %s%%/最大 %s%%；links 中位 %s"
                 % (cid, fmt(median(d["inst"]), 0), fmt(max(d["inst"]) if d["inst"] else None, 0),
                    fmt(median(d["long"]), 0), fmt(max(d["long"]) if d["long"] else None, 0),
                    fmt(median(d["links"]), 0)))
@@ -1199,9 +1199,9 @@ def build_markdown(args, rows, meta, sessions, other_kinds, metrics, app_info, f
     if focus_m and focus_m["cams"] and app_info and app_info.get("intervals"):
         add("- 优先复核应用日志出图间隔主异常时间与 §4 焦点实例窗口的对应关系；若应用间隔异常而不伴 decoder `demux/iat` 尖峰，转查 producer 线程调度/GIL/CPU 尖峰。")
     if transitions:
-        add("- 对 `inflight 1→2` 实例可短时开启 `ASCEND_DEC_LOG_SAMPLE=1` 抓过渡前后逐帧，确认是解码管线/驱动多缓冲一帧还是流参数/重排变化。")
+        add("- 对 `inflight 1→2` 实例可短时开启 `NVIDIA_DEC_LOG_SAMPLE=1` 抓过渡前后逐帧，确认是解码管线/驱动多缓冲一帧还是流参数/重排变化。")
     if not all_frames:
-        add("- 当前为 summary-only 日志；如需逐帧因果链，请改用 `ASCEND_DEC_LOG=frames`（建议短时采样 `SAMPLE=10` + `SLOW_MS=200`）另存新文件。")
+        add("- 当前为 summary-only 日志；如需逐帧因果链，请改用 `NVIDIA_DEC_LOG=frames`（建议短时采样 `SAMPLE=10` + `SLOW_MS=200`）另存新文件。")
     add("- 复测时请使用新日志文件或记录快照时间；输出文件是追加写，混入旧轮日志会污染会话/时间范围。")
     add("- 业务阈值（可接受的 `local_e2e_ms` / 出图间隔 / 帧率）确认后，应将其作为本工具判定通过线的外部输入，而非硬编码在脚本中。")
     add()
@@ -1254,7 +1254,7 @@ def resolve_focus(args, metrics, app_info):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="分析 ASCEND_DEC_LOG JSONL 并输出 Markdown 报告草稿")
+    parser = argparse.ArgumentParser(description="分析 NVIDIA_DEC_LOG JSONL 并输出 Markdown 报告草稿")
     parser.add_argument("input", help="JSONL 日志路径")
     parser.add_argument("--app-log", default="", help="可选应用日志（解析 Producer 相机映射与解码出图间隔）")
     parser.add_argument("--focus-inst", default=None, help="重点 decoder inst")
