@@ -5,8 +5,10 @@
 提供三种产物：**CLI**（`ascend_decoder` 命令行取帧）、**共享库**（`libvideodec-c++.so`，供 C++ 程序链接）、
 **Python 模块**（`py_videodec.so`，沿用旧模块名，`RtspDecoder` API 兼容）。
 
-> 性能/健壮性优化的**已完成记录与后续规划**见
-> [`docs/optimization-roadmap.md`](docs/optimization-roadmap.md)。
+> 优化建议、已完成项与后续规划见
+> [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md)；故障排查见
+> [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)；容量/实时性测试数据见
+> [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md)。
 
 ## 功能特性
 
@@ -524,10 +526,9 @@ ascend_decoder/
 ├── CMakeLists.txt                # CMake 构建配置（含 libvideodec-c++.so 共享库）
 ├── build.sh                      # 一键构建脚本（cli / lib / py / all）
 ├── docs/
-│   ├── optimization-roadmap.md   # 优化路线图（前后对比 / 后续规划 / 提交规范）
-│   ├── test-report-fps2-capacity.md  # fps=2 三档模式容量测试报告
-│   └── test-evidence/
-│       └── capacity-fps2-results.txt # 测试证据摘录（已脱敏）
+│   ├── OPTIMIZATION.md           # 优化建议、已完成项与后续规划
+│   ├── TROUBLESHOOTING.md        # 故障排查记录（现象 / 原因 / 处理 / 验证）
+│   └── TEST_REPORT.md            # 测试报告（容量 / 实时性 / 限速验证）
 ├── ffmpeg/
 │   └── ffmpeg_build.ascend.sh    # 昇腾官方 FFmpeg 编译脚本（n4.4.1 + 官方补丁）
 ├── skills/
@@ -536,6 +537,8 @@ ascend_decoder/
 │   ├── stress_decode.py          #   多路压测 + 断流注入 + RSS 观测
 │   ├── repro_py_videodec_ascend.py  #   现场复现 / 出帧验证（直连或现申请 RTSP）
 │   ├── probe_hw_concurrency.py   #   硬解通道容量探针（并发 / 阶梯保持 / channel_id 验证）
+│   ├── probe_ascend_capacity.py  #   容量/延迟/内存探针（info/latency/capacity/latency-frames）
+│   ├── decoder_utils.py          #   批量开流 open_many（channel_id 按 device 自动分配）
 │   └── capacity_modes.py         #   fps 定值下三档 decode_mode 容量测试（每 device 分布）
 ├── build/                        # 构建目录（不纳入版本管理）
 │   ├── cpp/                      #   cli / lib 的 CMake 构建树
