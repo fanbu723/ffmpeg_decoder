@@ -2,11 +2,11 @@
 // decoder.h — 共享解码核心 VideoDecoder
 //
 // 基于 FFmpeg 的视频解码器，被两个程序共用：
-//   - ascend_decoder    （CLI：本地文件 / RTSP → JPEG 取帧）
-//   - py_ascend_decoder_bind  （pybind11：RTSP → BGR numpy）
+//   - nvidia_decoder            （CLI：本地文件 / RTSP → JPEG 取帧）
+//   - py_nvidia_decoder_bind    （pybind11：RTSP → BGR numpy）
 //
-// 职责：打开输入、选择昇腾硬解（h264_ascend / h265_ascend）、
-// 读取解码帧、按需像素格式 / 分辨率转换、RTSP 断流重连。
+// 职责：打开输入、选择 NVIDIA NVDEC 硬解（h264_cuvid / hevc_cuvid 等 CUVID
+// 解码器）、读取解码帧、按需像素格式 / 分辨率转换、RTSP 断流重连。
 // =============================================================
 #pragma once
 
@@ -28,8 +28,8 @@ extern "C" {
 
 // 解码器选择策略
 enum class DecoderChoice {
-    Auto,  // 优先昇腾硬解，失败回退软解（默认）
-    Hw,    // 强制昇腾硬解，找不到则失败
+    Auto,  // 优先 NVIDIA NVDEC 硬解，失败回退软解（默认）
+    Hw,    // 强制 NVIDIA NVDEC 硬解，找不到/打不开则失败
     Sw,    // 强制软解
 };
 
@@ -44,11 +44,11 @@ public:
     // ---- 配置（须在 open() 之前设置） ----
     void set_transport(const std::string& t);   // RTSP 传输协议 tcp/udp，默认 tcp
     void set_decoder_choice(DecoderChoice c);   // 默认 Auto
-    void set_device_id(int id);                 // 昇腾 device_id，默认 0
-    void set_channel_id(int id);                // vdec channel_id（<0=不设置交插件默认；多路需各给不同值）
+    void set_device_id(int id);                 // NVIDIA GPU 序号（cuvid 的 gpu 选项），默认 0
+    void set_channel_id(int id);                // 保留 API 兼容；NVDEC 不需要，忽略
     void set_decode_mode(int mode);             // 解码帧型：0=全解 1=仅I/P(丢B) 2=仅关键帧I；<0=用环境/默认
     // 解复用层稀疏解码：只放行关键帧及其后 tail 个 P 帧，其余包直接丢弃。
-    // 用于硬解忽略 skip_frame 的场景（如昇腾插件），真正降低 VDEC 负载。
+    // 低频取帧时显著降低 NVDEC 解码负载，同时保持解复用全速读包不积压。
     // tail<0 = 自动（按 target_fps×GOP 计算每 GOP 保留帧数）。
     void set_keyframe_only(bool on, int tail = 0);
     void set_target_fps(double fps);            // 稀疏 tail 自动估算用
@@ -69,8 +69,8 @@ public:
     // 返回 -1 表示致命错误。
     int read_frame();
     AVFrame* frame() { return frame_; }
-    // 上一次 read_frame() 返回的帧是否来自关键包。昇腾插件不设置
-    // AVFrame.key_frame/pict_type，只能用“关键包后的第一帧”近似判定。
+    // 上一次 read_frame() 返回的帧是否来自关键包（“关键包后的第一帧”近似判定，
+    // 兼容不填 AVFrame.key_frame 的解码器；cuvid 自身也会填 pict_type/key_frame）。
     bool last_packet_key() const { return last_pkt_key_; }
 
     // 尝试一次断流重连（带退避）。成功返回 true 并复位重连预算。
@@ -85,13 +85,13 @@ public:
     bool convert(const AVFrame* src, AVPixelFormat fmt, int req_w, int req_h,
                  const uint8_t** data, int* linesize, int* out_w, int* out_h);
 
-    // ---- 诊断日志（ASCEND_DEC_LOG=off|summary|frames，默认 off）----
+    // ---- 诊断日志（NVIDIA_DEC_LOG=off|summary|frames，默认 off）----
     // 控制项：
-    //   ASCEND_DEC_LOG           off|summary|frames（默认 off）
-    //   ASCEND_DEC_LOG_INTERVAL  summary 周期秒（默认 1.0）
-    //   ASCEND_DEC_LOG_SAMPLE    frames 模式每 N 帧输出一条（默认 1）
-    //   ASCEND_DEC_LOG_SLOW_MS   慢帧阈值（本地端到端 ms，>0 时未命中采样也强制记录）
-    //   ASCEND_DEC_LOG_FILE      输出文件路径（默认 stderr）
+    //   NVIDIA_DEC_LOG           off|summary|frames（默认 off）
+    //   NVIDIA_DEC_LOG_INTERVAL  summary 周期秒（默认 1.0）
+    //   NVIDIA_DEC_LOG_SAMPLE    frames 模式每 N 帧输出一条（默认 1）
+    //   NVIDIA_DEC_LOG_SLOW_MS   慢帧阈值（本地端到端 ms，>0 时未命中采样也强制记录）
+    //   NVIDIA_DEC_LOG_FILE      输出文件路径（默认 stderr）
     // 关闭时所有接口为 no-op，几乎无开销。
     bool trace_enabled() const;
     // 调用方在每帧处理完成后调用：合并本帧 core 侧与调用方侧耗时/状态。
@@ -121,7 +121,7 @@ private:
     std::string transport_ = "tcp";
     DecoderChoice choice_ = DecoderChoice::Auto;
     int device_id_ = 0;
-    int channel_id_ = -1;          // <0 表示不设置（插件默认）
+    int channel_id_ = -1;          // 保留 API 兼容；NVDEC 不使用
     int decode_mode_ = -1;         // <0 表示用环境 PY_VIDEODEC_DECODE_MODE / 默认全解
     bool verbose_ = false;
     std::unique_ptr<DecodeTrace> trace_;
@@ -147,7 +147,7 @@ private:
     AVFrame* frame_ = nullptr;
     bool is_rtsp_ = false;
 
-    // 异步解码（昇腾 VDEC 有自己的输出队列）状态：
+    // 异步解码（NVDEC/CUVID 与软解均可能有延迟帧）状态：
     //   draining_       解复用已 EOF，已向解码器送 flush(NULL)，正在排空尾帧
     //   pending_key_frame_  已送出关键包、尚未取到对应帧
     //   last_pkt_key_   上一次返回帧是否源自关键包（供 only_key_frame）

@@ -1,11 +1,11 @@
 // =============================================================
-// log.cpp — 诊断日志实现（ASCEND_DEC_LOG=off|summary|frames）
+// log.cpp — 诊断日志实现（NVIDIA_DEC_LOG=off|summary|frames）
 //
 // 负责：
 //   - 环境变量解析、JSONL 输出与进程级 CPU 采样；
 //   - core 侧（解复用/解码/背压）与调用方侧（转换/限速/消费）指标合并；
 //   - 默认关闭：DecodeTrace::create_from_env() 返回 nullptr，调用点零开销。
-//   - 昇腾设备利用率（DVPP VDEC 等）不由本日志采集，用 npu-smi 另行观察。
+//   - NVIDIA GPU/NVDEC 利用率不由本日志采集，用 nvidia-smi 另行观察。
 // =============================================================
 #include "log.hpp"
 
@@ -32,7 +32,7 @@ extern "C" {
 
 namespace {
 
-// ---- 诊断日志辅助（仅 ASCEND_DEC_LOG 开启时使用） ----
+// ---- 诊断日志辅助（仅 NVIDIA_DEC_LOG 开启时使用） ----
 double trace_mono_ms() {
     using namespace std::chrono;
     return duration_cast<duration<double, std::milli>>(
@@ -235,7 +235,7 @@ struct DecodeTrace::Impl {
     LastFrame last_frame_;
 
     Impl() {
-        const char* s = getenv("ASCEND_DEC_LOG");
+        const char* s = getenv("NVIDIA_DEC_LOG");
         if (s && *s) {
             std::string v(s);
             if (v == "summary" || v == "1" || v == "true")
@@ -243,16 +243,16 @@ struct DecodeTrace::Impl {
             else if (v == "frames" || v == "all" || v == "2")
                 mode_ = FRAMES;
         }
-        const char* iv = getenv("ASCEND_DEC_LOG_INTERVAL");
+        const char* iv = getenv("NVIDIA_DEC_LOG_INTERVAL");
         double sec = (iv && *iv) ? atof(iv) : 1.0;
         if (sec > 0.0) interval_ms_ = sec * 1000.0;
-        const char* smp = getenv("ASCEND_DEC_LOG_SAMPLE");
+        const char* smp = getenv("NVIDIA_DEC_LOG_SAMPLE");
         int n = (smp && *smp) ? atoi(smp) : 1;
         if (n > 0) sample_ = n;
-        const char* sl = getenv("ASCEND_DEC_LOG_SLOW_MS");
+        const char* sl = getenv("NVIDIA_DEC_LOG_SLOW_MS");
         double slow = (sl && *sl) ? atof(sl) : 0.0;
         if (slow > 0.0) slow_ms_ = slow;
-        const char* f = getenv("ASCEND_DEC_LOG_FILE");
+        const char* f = getenv("NVIDIA_DEC_LOG_FILE");
         if (f && *f) file_ = f;
         inst_id_ = ++g_trace_inst;
         t0_mono_ = trace_mono_ms();

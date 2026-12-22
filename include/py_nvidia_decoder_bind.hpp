@@ -1,11 +1,11 @@
 // =============================================================
-// py_ascend_decoder_bind.hpp — pybind11 模块 py_videodec 的 RtspDecoder 声明
+// py_nvidia_decoder_bind.hpp — pybind11 模块 py_videodec 的 RtspDecoder 声明
 //
 // 定义 py_videodec.RtspDecoder 的类接口（产物 py_videodec.so）；
-// 实现见 py_ascend_decoder_bind.cpp，解码核心见 decoder.h / decoder.cpp。
+// 实现见 py_nvidia_decoder_bind.cpp，解码核心见 decoder.h / decoder.cpp。
 //
 // 注意：本头依赖 pybind11（py::object / py::gil_scoped_release），
-// 仅由 py_ascend_decoder_bind.cpp 使用，勿被非 pybind 目标 include。
+// 仅由 py_nvidia_decoder_bind.cpp 使用，勿被非 pybind 目标 include。
 // =============================================================
 #pragma once
 
@@ -24,7 +24,7 @@
 
 namespace py = pybind11;
 
-// 昇腾硬解码器 pybind11 封装：RTSP → BGR uint8 numpy (H, W, 3)。
+// NVIDIA NVDEC 硬解码器 pybind11 封装：RTSP → BGR uint8 numpy (H, W, 3)。
 // API 与旧 py_videodec.RtspDecoder 兼容。
 class RtspDecoder {
 public:
@@ -50,8 +50,8 @@ public:
     py::object decode_frame();
 
     // ---- 诊断 / 软硬解判断（重连后可能变化）----
-    bool used_hw();                    // 当前是否昇腾硬解（h264_ascend/h265_ascend）
-    std::string decoder_name();        // 当前解码器名（如 h265_ascend / hevc）
+    bool used_hw();                    // 当前是否 NVIDIA 硬解（h264_cuvid/hevc_cuvid 等）
+    std::string decoder_name();        // 当前解码器名（如 hevc_cuvid / hevc）
 
 private:
     void worker_loop();   // 后台消费线程：read_frame → convert → 更新最新帧槽
@@ -62,8 +62,8 @@ private:
     double target_fps_ = 0.0;
     double worker_max_fps_ = 0.0;  // 后台转 BGR/送槽限速（0=不限速）；随 target_fps 或 PY_VIDEODEC_WORKER_FPS
     bool only_key_frame_ = false;
-    int device_id_ = 0;
-    int channel_id_ = -1;
+    int device_id_ = 0;      // NVIDIA GPU 序号
+    int channel_id_ = -1;    // 保留 API 兼容；NVDEC 忽略
     int decode_mode_ = -1;  // 0=全解 1=仅I/P 2=仅关键帧；<0=环境/默认
     int sparse_tail_ = -1;  // decode_mode=2 时每关键帧后额外解 P 帧数（<0=自动）
     int output_width_ = 0;

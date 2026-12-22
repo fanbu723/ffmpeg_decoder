@@ -1,8 +1,8 @@
 // =============================================================
 // decoder.cpp — 共享解码核心 VideoDecoder 实现
 //
-// 被 ascend_decoder（CLI）与 py_ascend_decoder_bind（pybind11）共用，
-// 避免两套程序各自维护一份「打开 RTSP / 选昇腾硬解 / 转换 / 重连」逻辑。
+// 被 nvidia_decoder（CLI）与 py_nvidia_decoder_bind（pybind11）共用，
+// 避免两套程序各自维护一份「打开 RTSP / 选 NVIDIA NVDEC 硬解 / 转换 / 重连」逻辑。
 // =============================================================
 #include "decoder.h"
 
@@ -27,6 +27,27 @@ void net_inc() {
 void net_dec() {
     std::lock_guard<std::mutex> lk(g_net_mtx);
     if (g_net_refs > 0 && --g_net_refs == 0) avformat_network_deinit();
+}
+
+// 按编码类型返回 NVIDIA CUVID 硬解解码器名（FFmpeg nvdec/cuvid，底层 NVDEC）。
+// 实际是否存在由 avcodec_find_decoder_by_name() 判定（取决于 FFmpeg 编译选项
+// 与驱动），不支持或未编译时返回 nullptr 并回退软解。
+const char* nvidia_decoder_name(AVCodecID id) {
+    switch (id) {
+        case AV_CODEC_ID_H264:       return "h264_cuvid";
+        case AV_CODEC_ID_HEVC:       return "hevc_cuvid";
+        case AV_CODEC_ID_MPEG4:      return "mpeg4_cuvid";
+        case AV_CODEC_ID_MPEG2VIDEO: return "mpeg2_cuvid";
+        case AV_CODEC_ID_MPEG1VIDEO: return "mpeg1_cuvid";
+        case AV_CODEC_ID_VC1:        return "vc1_cuvid";
+        case AV_CODEC_ID_VP8:        return "vp8_cuvid";
+        case AV_CODEC_ID_VP9:        return "vp9_cuvid";
+#ifdef AV_CODEC_ID_AV1
+        case AV_CODEC_ID_AV1:        return "av1_cuvid";
+#endif
+        case AV_CODEC_ID_MJPEG:      return "mjpeg_cuvid";
+        default:                     return nullptr;
+    }
 }
 
 }  // namespace
@@ -59,7 +80,7 @@ void VideoDecoder::trace_sync_context() {
     c.prefix = prefix_;
     c.used_hw = used_hw_;
     c.live = is_rtsp_;
-    c.channel_id = channel_id_;
+    c.channel_id = -1;   // NVDEC 无 channel_id 概念
     c.decode_mode = keyframe_only_ ? 2 : decode_mode_active_;
     c.target_fps = target_fps_;
     c.sparse_tail = sparse_tail_;
@@ -157,21 +178,16 @@ int VideoDecoder::open_decoder() {
     AVCodecParameters* par = ifmt_->streams[video_idx_]->codecpar;
     const AVCodec* hw = nullptr;
     const AVCodec* sw = avcodec_find_decoder(par->codec_id);
-    if (par->codec_id == AV_CODEC_ID_H264)
-        hw = avcodec_find_decoder_by_name("h264_ascend");
-    else if (par->codec_id == AV_CODEC_ID_HEVC)
-        hw = avcodec_find_decoder_by_name("h265_ascend");
+    const char* hw_name = nvidia_decoder_name(par->codec_id);
+    if (hw_name) hw = avcodec_find_decoder_by_name(hw_name);
     const bool force_sw = (choice_ == DecoderChoice::Sw);
     const bool force_hw = (choice_ == DecoderChoice::Hw);
     used_hw_ = false;
 
     // 解码帧型模式：0=全解(I/P/B) 1=仅I/P(丢B) 2=仅关键帧I。
-    // 目的：降低 VDEC 实际解码帧数，46 路贴卡持续上限(~565fps/卡)时不漂移。
+    // 目的：降低 NVDEC 实际解码帧数；低频取帧场景也可用解码层稀疏（decode_mode=2）。
     // 优先级：程序 set_decode_mode() > 环境 PY_VIDEODEC_DECODE_MODE(all|ip|i / 0|1|2)
     //        > 旧开关 PY_VIDEODEC_SKIP_B=1(=ip) > 默认全解。
-    // 实现：仅设解码器 skip_frame（软解路径确定生效；盒子上 h264_ascend/h265_ascend
-    // 实测也生效——3989221 46 路硬解延迟稳定 ~1s）。曾经尝试“送解码器前丢 B 包”的
-    // 包级过滤，实测反而更差（延迟又爬升），故回退为纯 skip_frame。
     int mode = decode_mode_;
     if (mode < 0) {
         if (const char* s = getenv("PY_VIDEODEC_DECODE_MODE")) {
@@ -198,30 +214,30 @@ int VideoDecoder::open_decoder() {
     else if (mode == 2)
         fprintf(stderr, "%s[decode_mode] i：仅解关键帧(I)\n", prefix_.c_str());
 
-    // 尝试硬解（auto/hw 且存在 hw 解码器）
+    // 尝试硬解（auto/hw 且存在对应 CUVID 解码器）
     if (!force_sw && hw) {
-        // 高并发几十路同时初始化时，DVPP/VDEC 通道可能瞬时不足
-        // （HiMpi create vdec channel failed），先带退避重试几次尽量保持硬解，
+        // 并发启动/驱动瞬时资源不足时，先带退避重试几次尽量保持硬解，
         // 多次仍失败才回退软解（auto）或退出（hw）。
-        const int max_try = 4;                 // 1 次初始 + 3 次重试
+        const int max_try = 3;                 // 1 次初始 + 2 次重试
         int ret = -1;
+        const AVRational stream_tb = ifmt_->streams[video_idx_]->time_base;
         for (int attempt = 0; attempt < max_try; ++attempt) {
             AVCodecContext* dc = avcodec_alloc_context3(hw);
             avcodec_parameters_to_context(dc, par);
+            // cuvid 需要 pkt_timebase 才能正确换算帧 PTS（否则警告 Invalid pkt_timebase）
+            dc->pkt_timebase = stream_tb;
             // LOW_DELAY 必须在 avcodec_open2 之前设置才会生效（解码器初始化时读取）
             dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
             if (discard != AVDISCARD_NONE) dc->skip_frame = discard;  // 解码帧型 all/ip/i
             AVDictionary* copts = nullptr;
-            av_dict_set(&copts, "device_id", std::to_string(device_id_).c_str(), 0);
-            // 关键：显式指定 vdec channel_id。插件默认（不设）会让所有实例共用同一
-            // channel id（常见为 0）→ 同一 device 上第 2 路硬解会因通道被占而
-            // create 失败(-1610252284)，表现为"每 device 只能 1 路活跃"。
-            // 多路并发时给每路分配不同的 channel_id 才能同时硬解（310P3 支持几十路）。
-            if (channel_id_ >= 0)
-                av_dict_set(&copts, "channel_id", std::to_string(channel_id_).c_str(), 0);
+            // 多卡时按 device_id 指定 NVDEC 使用的 GPU（cuvid 的 gpu 选项，0 起）。
+            if (device_id_ >= 0)
+                av_dict_set(&copts, "gpu", std::to_string(device_id_).c_str(), 0);
             ret = avcodec_open2(dc, hw, &copts);
             av_dict_free(&copts);
             if (ret == 0) {
+                // cuvid 默认协商为 NV12（8bit）/P010/P016（10/12bit）；
+                // 极少数版本未指定时兜底 NV12。
                 if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_NV12;
                 used_hw_ = true;
                 dec_ctx_ = dc;
@@ -229,27 +245,28 @@ int VideoDecoder::open_decoder() {
             }
             avcodec_free_context(&dc);
             if (attempt < max_try - 1) {
-                const int64_t delay_us = 250000LL << attempt;   // 250/500/1000ms
+                const int64_t delay_us = 200000LL << attempt;   // 200/400ms
                 fprintf(stderr,
-                        "%s昇腾硬解打开失败(%s)，%dms 后重试(%d/%d)...\n",
+                        "%sNVIDIA 硬解打开失败(%s)，%dms 后重试(%d/%d)...\n",
                         prefix_.c_str(), av_err(ret).c_str(),
                         (int)(delay_us / 1000), attempt + 1, max_try);
                 av_usleep(delay_us);
             }
         }
-        fprintf(stderr, "%s昇腾硬解打开失败(%s)，重试%d次仍失败，%s\n",
+        fprintf(stderr, "%sNVIDIA 硬解打开失败(%s)，重试%d次仍失败，%s\n",
                 prefix_.c_str(), av_err(ret).c_str(), max_try - 1,
                 force_hw ? "退出" : "回退软解");
         if (force_hw) return -1;
     } else if (force_hw) {
-        fprintf(stderr, "%s强制硬解但未找到 h264_ascend/h265_ascend\n",
-                prefix_.c_str());
+        fprintf(stderr, "%s强制硬解但未找到 NVIDIA CUVID 解码器（%s）\n",
+                prefix_.c_str(), hw_name ? hw_name : "无对应编码");
         return -1;
     }
 
     if (!sw) return -1;
     AVCodecContext* dc = avcodec_alloc_context3(sw);
     avcodec_parameters_to_context(dc, par);
+    dc->pkt_timebase = ifmt_->streams[video_idx_]->time_base;
     dc->flags |= AV_CODEC_FLAG_LOW_DELAY;   // 必须在 open2 之前设置才生效
     if (discard != AVDISCARD_NONE) dc->skip_frame = discard;   // 解码帧型 all/ip/i
     int ret = avcodec_open2(dc, sw, nullptr);
@@ -272,9 +289,10 @@ int VideoDecoder::open_stream() {
 
     // RTSP：tcp + 5s socket 超时。关键：不要设置 allowed_media_types ——
     // 保持默认（全部轨），否则海康 openUrl 网关会对"只 SETUP 视频轨"的
-    // 会话在 PLAY 时返回 500。
+    // 会话在 PLAY 时返回 500。FFmpeg 6.x 的 RTSP socket 超时选项是 timeout
+    // （stimeout 在 6.x 已移除/告警），这里按主要版本选择。
     av_dict_set(&opts, "rtsp_transport", transport_.c_str(), 0);
-    av_dict_set(&opts, "stimeout", "5000000", 0);   // 5 秒 socket 超时
+    av_dict_set(&opts, "timeout", "5000000", 0);   // 5 秒 socket 超时（微秒）
     int ret = avformat_open_input(&i, input_.c_str(), nullptr, &opts);
     av_dict_free(&opts);
     if (ret < 0) {
@@ -301,9 +319,9 @@ int VideoDecoder::open_stream() {
     // RTSP 的 SDP/fmtp 若已带宽高（sprop-parameter-sets / sprop-vps/sps/pps 被
     // 解析进 codecpar），可直接按 codecpar 打开解码器、无需 find_stream_info 的
     // “软解探测”（该探测用软解解码开头若干包，海康起始包非关键帧会刷屏 PPS/
-    // cabac 报错）；但海康 openUrl 的 SDP 常【不带分辨率】（codecpar 宽高为 0），
-    // 此时必须探测以拿到首帧 SPS 的宽高，否则 h264_ascend/h265_ascend 会因
-    // 分辨率 0x0（Invalid argument）打不开而误回退软解。
+    // 但海康 openUrl 的 SDP 常【不带分辨率】（codecpar 宽高为 0），
+    // 此时必须探测以拿到首帧 SPS 的宽高，否则 CUVID 解码器会因
+    // 分辨率 0x0 打不开而误回退软解。
     bool need_probe = !is_rtsp_;
     if (!need_probe) {
         const AVCodecParameters* p = i->streams[vidx]->codecpar;
@@ -357,9 +375,9 @@ int VideoDecoder::read_frame() {
     }
 
     for (;;) {
-        // 1) 先尝试取一帧。昇腾解码器是异步的：包送进去后帧要稍后才从内部
-        //    队列产出。send_packet 内部已消费的包所产出的帧会缓存在 FFmpeg
-        //    的 buffer_frame 里，这里取走即可，避免尾帧堆在解码器里丢失。
+        // 1) 先尝试取一帧。NVDEC/CUVID 与软解均可能有内部延迟：包送进去后帧
+        //    要稍后才产出。send_packet 内部已消费的包所产出的帧会缓存在
+        //    FFmpeg 的 buffer_frame 里，这里取走即可，避免尾帧堆在解码器里丢失。
         int r = avcodec_receive_frame(dec_ctx_, frame_);
         if (r == 0) {
             // 插件不填 key_frame，用“关键包之后取到的第一帧”近似标记。
@@ -405,14 +423,13 @@ int VideoDecoder::read_frame() {
             double trace_demux_ms = trace_ ? trace_->now_rel() - trace_demux_t0 : 0.0;
             if (ret == AVERROR_EOF) {
                 // 本地文件尾（RTSP 服务端正常收流也可能到此）：不能直接关流，
-                // 否则异步 VDEC 管线里尚未产出的帧会全部丢弃。先 flush 解码器
+                // 否则解码器内部尚未产出的帧会全部丢弃。先 flush 解码器
                 // （送 NULL 包），再逐帧排空，直到 receive 返回 AVERROR_EOF。
                 if (verbose_)
                     fprintf(stderr, "%s解复用 EOF，flush 解码器排空尾帧\n",
                             prefix_.c_str());
                 draining_ = true;
                 pending_key_frame_ = 0;
-                av_usleep(100000);   // 100ms，等 VDEC 把已送出的包解完
                 int fr = avcodec_send_packet(dec_ctx_, nullptr);
                 // EAGAIN：bsf 里还有包未消费，下轮先 receive 腾空再重发 flush。
                 flush_pending_ = (fr == AVERROR(EAGAIN));
@@ -440,9 +457,9 @@ int VideoDecoder::read_frame() {
                 trace_demux_acc = 0.0;
             }
 
-            // 解复用层稀疏解码：昇腾插件不实现 skip_frame，VDEC 会全量解码。
-            // 低帧率取帧场景下只放行关键帧及其后 tail 个 P 帧，其余包直接
-            // 丢弃，显著降低 VDEC 负载；每段都从关键帧起解，参考链完整。
+            // 解复用层稀疏解码：低帧率取帧场景下只放行关键帧及其后 tail 个
+            // P 帧，其余包直接丢弃，显著降低 NVDEC 解码负载；每段都从关键帧
+            // 起解，参考链完整。
             if (keyframe_only_) {
                 const bool k = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
                 if (k) {

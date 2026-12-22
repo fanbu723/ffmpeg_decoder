@@ -1,7 +1,7 @@
 build/
 build_py/
 temp/
-ascend_decoder
+nvidia_decoder
 libvideodec-c++.so
 py_videodec*.so
 captures/

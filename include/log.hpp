@@ -1,5 +1,5 @@
 // =============================================================
-// log.hpp — 诊断日志接口（ASCEND_DEC_LOG=off|summary|frames）
+// log.hpp — 诊断日志接口（NVIDIA_DEC_LOG=off|summary|frames）
 //
 // 每个 VideoDecoder 实例独占一个 DecodeTrace；环境变量关闭时
 // DecodeTrace::create_from_env() 返回 nullptr，调用点只需 `if (trace_)`，
@@ -34,7 +34,7 @@ struct DecodeLogContext {
     std::string prefix;
     bool used_hw = false;
     bool live = false;
-    int channel_id = -1;            // 昇腾 VDEC channel_id（多路排查用）
+    int channel_id = -1;            // 保留字段（NVDEC 不使用，恒为 -1）
     int decode_mode = 0;
     double target_fps = 0.0;
     int sparse_tail = -1;
@@ -42,7 +42,7 @@ struct DecodeLogContext {
 
 class DecodeTrace {
 public:
-    // 解析 ASCEND_DEC_LOG / INTERVAL / SAMPLE / SLOW_MS / FILE。
+    // 解析 NVIDIA_DEC_LOG / INTERVAL / SAMPLE / SLOW_MS / FILE。
     // 关闭时返回 nullptr。
     static std::unique_ptr<DecodeTrace> create_from_env();
     ~DecodeTrace();

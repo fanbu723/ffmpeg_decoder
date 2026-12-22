@@ -1,7 +1,7 @@
 // =============================================================
-// py_ascend_decoder_bind.cpp — pybind11 模块 py_videodec：RtspDecoder 实现
+// py_nvidia_decoder_bind.cpp — pybind11 模块 py_videodec：RtspDecoder 实现
 //
-// 类声明见 py_ascend_decoder_bind.hpp；解码核心见 decoder.h / decoder.cpp。
+// 类声明见 py_nvidia_decoder_bind.hpp；解码核心见 decoder.h / decoder.cpp。
 // API 兼容旧 py_videodec.so：
 // 产物：build/py_videodec.so（import py_videodec）
 //   frame = decoder.decode_frame()   # numpy uint8 BGR (H, W, 3)，空帧返回 None
@@ -10,9 +10,9 @@
 // 关键：打开 RTSP 时【不设置 allowed_media_types】（默认建全部轨），
 // 解决海康 openUrl 网关"单轨 PLAY 500"问题（见 docs/rtsp_play500/README.md）。
 //
-// 构建：见 build.sh py（容器内，链接 /app/ffmpeg-ascend）。
+// 构建：见 build.sh py（链接带 nvdec/cuvid 的 FFmpeg，如 temp/ffmpeg/build/ffmpeg-nvidia）。
 // =============================================================
-#include "py_ascend_decoder_bind.hpp"
+#include "py_nvidia_decoder_bind.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -63,7 +63,7 @@ RtspDecoder::RtspDecoder(const std::string& url,
     sparse_tail_ = sparse_tail;
     output_width_ = std::max(0, output_width);
     output_height_ = std::max(0, output_height);
-    // 后台转换限速：默认随 target_fps（生产 decoderFps≈1，只需低频帧，避免 46 路
+    // 后台转换限速：默认随 target_fps（生产 decoderFps≈1，只需低频帧，避免多路
     // 全速 1080p 转 BGR 打满 CPU 导致延迟随时间爬升）；target_fps=0 时可用环境变量
     // PY_VIDEODEC_WORKER_FPS 手动限速（供探针/验证用）。注意：read_frame 仍全速排空
     // socket，只是“转 BGR/送槽”按该帧率做——最新帧槽始终接近实时且不积压。
@@ -87,18 +87,17 @@ RtspDecoder::RtspDecoder(const std::string& url,
         decoder_->set_decoder_choice(DecoderChoice::Sw);
     else
         decoder_->set_decoder_choice(DecoderChoice::Auto);
-    decoder_->set_device_id(device_id_);
-    decoder_->set_channel_id(channel_id_);   // <0 时不设（插件默认）；多路需给每路不同值
+    decoder_->set_device_id(device_id_);     // NVIDIA GPU 序号
+    decoder_->set_channel_id(channel_id_);   // 保留 API；NVDEC 忽略
     decoder_->set_decode_mode(decode_mode_); // 0=全解 1=仅I/P 2=仅关键帧；<0=环境/默认
-    // decode_mode=2 时开启解复用层稀疏解码。昇腾插件忽略 skip_frame，纯靠
-    // skip_frame 对硬解无效；稀疏解码真正降低 VDEC 负载。sparse_tail<0=自动。
+    // decode_mode=2 时开启解复用层稀疏解码：只在解复用层把关键帧及其后 tail 个
+    // P 帧送进解码器，其余包直接丢弃，降低 NVDEC 负载；sparse_tail<0=自动。
     if (decode_mode_ == 2) {
         decoder_->set_target_fps(target_fps_);
         decoder_->set_keyframe_only(true, sparse_tail_);
         // 稀疏模式已由“关键帧+tail”限制解码帧数，且帧按 GOP 突发到达；
-        // 若再叠加 worker 限速，会把同一突发里的第 2/3 帧也砍掉（实测
-        // GOP≈1s 时低于 target_fps，仅 ~1fps）。故稀疏模式关闭 worker 限速，
-        // 由稀疏自然帧率（≈ceil(target_fps×GOP)+1 每 GOP）输出。
+        // 若再叠加 worker 限速，会把同一突发里的第 2/3 帧也砍掉（GOP≈1s 时
+        // 低于 target_fps）。故稀疏模式关闭 worker 限速，由稀疏自然帧率输出。
         worker_max_fps_ = 0.0;
     }
     decoder_->set_verbose(verbose_);
@@ -173,7 +172,15 @@ void RtspDecoder::worker_loop() {
             std::lock_guard<std::mutex> lk(mtx_);
             if (!running_) return;
         }
-        if (!decoder_->opened()) {   // 断流 -> 重连
+        if (!decoder_->opened()) {   // 断流/EOF
+            if (!decoder_->is_rtsp()) {
+                // 本地文件 EOF：不重连，停止 worker；decode_frame 返回 None
+                std::lock_guard<std::mutex> lk(mtx_);
+                if (!running_) return;
+                running_ = false;
+                cv_.notify_all();
+                return;
+            }
             if (!decoder_->reconnect()) {
                 // 重连预算耗尽：通知上层抛 RuntimeError
                 std::lock_guard<std::mutex> lk(mtx_);
@@ -191,7 +198,7 @@ void RtspDecoder::worker_loop() {
         const int r = decoder_->read_frame();   // 全速消费，socket 不积压
         if (r != 1) continue;                   // 断流：下轮重连
         const AVFrame* f = decoder_->frame();
-        // 昇腾插件不设置 AVFrame.key_frame，改用解码核心维护的“关键包后的第一帧”标志。
+        // 用解码核心维护的“关键包后的第一帧”标志判定关键帧（兼容不填充 key_frame 的解码器）。
         const bool frame_is_key = decoder_->last_packet_key();
         bool should = (!only_key_frame_ || frame_is_key);
         bool pacing_skip = false;
@@ -331,12 +338,18 @@ std::string RtspDecoder::decoder_name() {
 }
 
 PYBIND11_MODULE(py_videodec, m) {
-    m.doc() = "昇腾硬解码 py_videodec 实现（pybind11），沿用旧 py_videodec 模块名/API，"
+    m.doc() = "NVIDIA NVDEC 硬解码 py_videodec 实现（pybind11），沿用旧 py_videodec 模块名/API，"
               "修复海康 openUrl 单轨 PLAY 500（不限制 allowed_media_types）";
     m.attr("__version__") = "2.1.0";
 
     // 60 路并发时 FFmpeg 的 swscaler 等 WARNING 会刷屏；只保留 ERROR。
     av_log_set_level(AV_LOG_ERROR);
+
+    // 预加载 numpy：pybind11 的 numpy 接口是“首次用到时才 import”的懒初始化。
+    // 如果首次 import 发生在后台线程（多路并发取帧很常见），CPython 导入锁 + GIL
+    // 会死锁：多个线程全卡在 numpy 导入链上，主线程也拿不到 GIL。
+    // 在模块导入阶段（通常主线程）先 import 一次即可规避。
+    py::module_::import("numpy");
 
     py::class_<RtspDecoder>(m, "RtspDecoder")
         .def(py::init([](const std::string& url,
@@ -370,7 +383,7 @@ PYBIND11_MODULE(py_videodec, m) {
              "解码下一帧，返回 BGR uint8 numpy (H,W,3)；空帧返回 None")
         .def("release", &RtspDecoder::release, "释放解码资源")
         .def("used_hw", &RtspDecoder::used_hw,
-             "当前是否昇腾硬解（h264_ascend/h265_ascend）")
+             "当前是否 NVIDIA 硬解（h264_cuvid/hevc_cuvid 等）")
         .def("decoder_name", &RtspDecoder::decoder_name,
-             "当前解码器名（如 h265_ascend / hevc）");
+             "当前解码器名（如 hevc_cuvid / hevc）");
 }
