@@ -6,6 +6,7 @@ libvideodec-c++.so
 py_videodec*.so
 captures/
 test_captures/
+logs/
 
 __pycache__/
 *.pyc
