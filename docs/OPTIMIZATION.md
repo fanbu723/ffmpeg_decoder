@@ -1,171 +1,188 @@
-# 优化建议
+# 优化建议与基线记录
 
-本文件基于当前仓库状态登记可追溯、可验收的优化项；不在此文件内执行重构。
-已完成项保留在「已完成 / 已否决」中，便于回归对照。
+本文件登记 `nvidia-ffmpeg` 分支基于现状证据、可追溯、可独立验收的优化项与后续规划；
+不在此文件中直接执行重构。结构说明见 [`ARCHITECTURE.md`](ARCHITECTURE.md)「项目结构与职责」，
+本机测试证据见 [`TEST_REPORT.md`](TEST_REPORT.md)。
 
 ## 现状快照
 
 - 最后更新：2026-12-22
-- 分析范围：`ascend-ffmpeg` 分支全量（`src/`、`include/`、`test/`、`skills/`、`docs/`、`build.sh`、`CMakeLists.txt`）
-- 结构说明：`docs/ARCHITECTURE.md`「项目结构」（README 只保留概览、快速开始与文档导航）
-- 基线命令与结果：
-  - `bash build.sh cli`：通过（exit 0；产物 `build/ascend_decoder`、`build/libvideodec-c++.so`）
-  - `bash build.sh py`：通过（exit 0；产物 `build/py_videodec.so`）
-  - `python3 -m pytest skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py -q`：2 passed
-  - `python3 -m py_compile test/probe_ascend_capacity.py test/probe_hw_concurrency.py test/decoder_utils.py test/capacity_modes.py`：通过
+- 分析范围：`nvidia-ffmpeg` 分支全量（`include/`、`src/`、`test/`、`skills/`、`docs/`、
+  `ffmpeg/`、`build.sh`、`CMakeLists.txt`）
+- 结构说明：[`docs/ARCHITECTURE.md`](ARCHITECTURE.md)「项目结构与职责」
+- 基线命令与结果（执行目录：仓库根；本机 Ubuntu 24.04 / RTX 3050 / 系统 FFmpeg 6.1.1）：
+  - `NVIDIA_FFMPEG_PREFIX=<ffmpeg-prefix> bash build.sh cli`：通过（产物 `build/nvidia_decoder`、
+    `build/libvideodec-c++.so`）
+  - `NVIDIA_FFMPEG_PREFIX=<ffmpeg-prefix> bash build.sh py`：通过（产物 `build/py_videodec.so`）
+  - `bash -n build.sh ffmpeg/ffmpeg_build.nvidia.sh`：通过
+  - `python3 -m py_compile test/*.py skills/decoder-log-analysis/scripts/*.py`：通过
+  - `python3 skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py`：2 tests OK
+  - `python3 test/probe_nvidia_capacity.py info --urls temp/rtsp_urls`：16/16 流可达
+  - 单路/容量/并发/60s 压测结果：见 `TEST_REPORT.md` §5–§6（16 路真实 HEVC 1080p25 全硬解；
+    16 路 60s+重建 0 错误；24 路复用 URL 23/24 开流、23/23 硬解）
   - `git diff --check`：通过
 - 已知约束与风险：
-  - 无 CI；`test/` 下均为手动 CLI 脚本，无针对解码核心的自动化用例。
-  - 运行需 `LD_LIBRARY_PATH` 同时包含 ffmpeg-ascend 与昇腾运行库，否则会误退系统 FFmpeg 软解。
-  - 容量上限受源端 RTSP 会话数影响（见 `docs/TEST_REPORT.md`）。
-  - `build/`、`temp/`、`logs/` 已忽略；`temp/rtsp_url` 含凭据，不入库。
+  - 无 CI；容量/容量尾值受源端公网流波动影响（同源对比，非隔离网络）。
+  - 运行时必须加载带 cuvid 的 FFmpeg-NVIDIA；否则 `Auto` 退软解。
+  - `ffmpeg/ffmpeg_build.nvidia.sh` 目标 FFmpeg 6.0，本次本机验证用系统 FFmpeg 6.1.1，
+    自编脚本完整编译流程未实测（见 OPT-008）。
+  - 多路内存约 260 MB/路（1080p HEVC + NVDEC/CUDA 运行时）；未测 >24 路、多 GPU 与 2h soak。
 
-## 优化项
+## 待优化项
 
-### OPT-001 为解码核心补可自动化的本地样本冒烟测试
+### OPT-001 增加本地样本自动化冒烟测试
 
 - 状态：`proposed`
 - 优先级：P1
 - 类别：测试与验证
-- 证据：`test/` 下 5 个脚本均为手动 CLI（`grep -ln "pytest\|unittest" test/*.py` 无命中）；
-  唯一自动化测试是 `skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py`；
-  出帧完整性（EOF 尾帧 / EAGAIN / mp4 包序）目前靠手工命令与本地样本验证
-  （见 `docs/TROUBLESHOOTING.md` 3.1）。
-- 问题与影响：解码核心回归需要人工执行且依赖本地样本，缺陷不易在提交前发现。
-- 建议：新增 `test/test_decoder_smoke.py`，用 `build/ascend_decoder` 对给定 mp4
-  （环境变量 `SAMPLE_MP4`）跑全解/软解，断言输出帧数与 `ffprobe -count_frames` 一致；
-  未提供样本时 `pytest.skip()` 并说明原因。
+- 证据：本机冒烟与容量验证目前均为手工命令（`TEST_REPORT.md` §5）；`test/` 下脚本需要
+  RTSP 或手工准备样本，缺少可在 CI/提交前运行的本地文件自动化用例。
+- 问题与影响：回归需要人工执行且依赖本地 mp4，缺陷不易在提交前发现。
+- 建议：新增 `test/test_decoder_smoke.py`，用 `SAMPLE_MP4` 环境变量指定样本，调用
+  `build/nvidia_decoder` 断言解码/保存帧数与 `ffprobe -count_frames` 一致，覆盖
+  `--hw`/`--sw`/`--keyframe-only`；未提供样本时 `pytest.skip()` 并说明原因。
 - 验收标准与验证命令：`SAMPLE_MP4=/path/sample.mp4 python3 -m pytest test/test_decoder_smoke.py -q`
-  通过；未设 `SAMPLE_MP4` 时输出 skip 且退出码 0。
-- 风险与回滚：仅新增测试文件，不改产物；删除文件即可回滚。
-- 涉及路径：`test/`
+  通过；未设环境变量时输出 skip 且退出码 0。
+- 风险与回滚：仅新增测试文件，可删除回滚。
+- 涉及路径：`test/test_decoder_smoke.py`（新增）
 - 发现日期：2026-12-22
 
-### OPT-002 修正 `probe_ascend_capacity.py` 的文档与默认路径漂移
+### OPT-002 补充 CUVID 帧类型（pict_type）诊断
 
 - 状态：`proposed`
 - 优先级：P2
-- 类别：文档同步
-- 证据：文件头 docstring 列有 `4) all — info + latency + capacity`，但 `main()` 仅注册
-  `info` / `latency` / `capacity` / `latency-frames`（`test/probe_ascend_capacity.py:5-13`、`611-665`）；
-  默认 `--urls` 为 `temp/rtsp_urls`（`test/probe_ascend_capacity.py:262`、`617`），
-  本地实际文件为 `temp/rtsp_url`（单数）；文件头还称 `decode_mode=2` 是“本项目生产用法”
-  （`test/probe_ascend_capacity.py:14-16`），与现场 `decode_mode=0` 参数（`docs/TEST_REPORT.md` §5.2）不一致。
-- 问题与影响：使用者按文档找不到 `all` 子命令、默认路径指向不存在的文件，并可能误判生产参数口径。
-- 建议：移除或实现 `all` 子命令；统一默认 URL 清单名（或改为必填并在缺失时给出明确报错）；
-  同步 docstring 中的生产 `decode_mode` 描述。
-- 验收标准与验证命令：`python3 test/probe_ascend_capacity.py --help` 与文件头示例一致；
-  `python3 test/probe_ascend_capacity.py capacity --help` 可运行；
-  `grep -rn "temp/rtsp_urls\| all " test/probe_ascend_capacity.py docs/USAGE.md` 无未实现项；
-  `grep -n "生产用法" test/probe_ascend_capacity.py` 无与现场口径冲突的表述。
-- 风险与回滚：仅文档/默认值调整，改动行级可回滚。
-- 涉及路径：`test/probe_ascend_capacity.py`、`docs/USAGE.md`
+- 类别：诊断/可观测性
+- 证据：实测 `h264_cuvid`/`hevc_cuvid` 输出帧 `pict_type` 为 `AV_PICTURE_TYPE_NONE`，
+  `NVIDIA_DEC_LOG` 的 `type` 字段显示 `?`（`TEST_REPORT.md` §5.2 备注）。
+- 问题与影响：逐帧日志无法按 I/P/B 过滤与统计帧型，只能依赖关键包近似关键帧。
+- 建议：在核心“关键包后首帧”标志外，结合 `AVFrame.key_frame`（若可用）或码流 NALU
+  解析补充帧类型，仅用于诊断日志与 `only_key_frame` 参考，不改变解码路径。
+- 验收标准与验证命令：`NVIDIA_DEC_LOG=frames` 对本地 H.264/HEVC 样本输出 I 帧 `type=I`，
+  非关键帧不再全为 `?`；关键帧计数与 `sparse_dropped` 统计一致。
+- 风险与回滚：需多码流实测验证，避免误标影响 `only_key_frame`；可仅改日志字段并单笔回滚。
+- 涉及路径：`src/decoder.cpp`、`src/log.cpp`、`include/log.hpp`
 - 发现日期：2026-12-22
 
-### OPT-003 统一测试/探针脚本的 `build/` 导入路径
+### OPT-003 长跑 soak、多 GPU 与 OSD 端到端补测
 
 - 状态：`proposed`
-- 优先级：P2
-- 类别：入口与脚本
-- 证据：`test/capacity_modes.py:32-36`、`test/probe_hw_concurrency.py:55-61`、
-  `test/repro_py_videodec_ascend.py:61-62`、`test/stress_decode.py:41-42` 都把 `build/`
-  加入 `sys.path`；`test/probe_ascend_capacity.py` 只加入自身目录（`:56`），
-  在 `import_decoder()` 直接 `import py_videodec`（`:289`）。
-- 问题与影响：仓库根目录直接运行 `probe_ascend_capacity.py` 会因为找不到 `py_videodec`
-  失败，必须额外设置 `PYTHONPATH=$PWD/build`，与其他脚本不一致。
-- 建议：在 `probe_ascend_capacity.py` 的导入处按其他脚本同样的方式加入
-  `build/` 与仓库根目录。
-- 验收标准与验证命令：`cd <repo> && env -u PYTHONPATH python3 -c "import sys; sys.path.insert(0,'test'); import probe_ascend_capacity as p; p.import_decoder()"` 能成功导入；
-  四个脚本的 `--help` 均可运行。
-- 风险与回滚：仅导入路径，低风险；单文件可回滚。
-- 涉及路径：`test/probe_ascend_capacity.py`
+- 优先级：P1
+- 类别：测试与验证
+- 证据：现有本机报告仅覆盖单 RTX 3050、16 路真实流/24 路复用 URL、60s 压测与本地首帧
+  耗时（`TEST_REPORT.md` §5.4、§9）；无 2h 长跑、多 GPU 分配、无 cv2/OCR 的 OSD 实测。
+- 问题与影响：长期内存趋势、跨 GPU 选择与摄像头端到端延迟尚未验证，发布前风险未知。
+- 建议：在目标机补跑：
+  - `python3 test/stress_decode.py --urls-file temp/rtsp_urls --streams 16 --runtime 7200 --inject-every 30 --decoder auto --device-id 0`
+  - `python3 test/probe_nvidia_capacity.py capacity --urls temp/rtsp_urls --channels 24,32 --devices 0,1 --duration 20 --target-fps 2 --decode-mode 0`
+  - 安装 cv2+OCR 后用 `python3 test/probe_nvidia_capacity.py latency --url <单路RTSP> --saves 20`
+- 验收标准与验证命令：2h 压测 0 非环境性错误且 RSS/句柄无持续增长趋势；多卡输出每路
+  `device_id` 与 nvidia-smi 一致；OSD 延迟样本写入 `TEST_REPORT.md`。
+- 风险与回滚：占用 GPU、源端会话与长时间窗口；仅运行测试不改代码，无回滚风险。
+- 涉及路径：`docs/TEST_REPORT.md`、`test/stress_decode.py`、`test/probe_nvidia_capacity.py`
 - 发现日期：2026-12-22
 
-### OPT-004 统一运行环境设置，减少重复的 `LD_LIBRARY_PATH` 说明
+### OPT-004 统一构建/运行环境脚本
 
 - 状态：`proposed`
 - 优先级：P2
 - 类别：入口与脚本
-- 证据：同一组环境变量在 `docs/USAGE.md`（运行环境）、`docs/TROUBLESHOOTING.md` 1.1、
-  `docs/TEST_REPORT.md` §5 多处重复；漏配时表现为全软解
-  （`docs/TROUBLESHOOTING.md` 1.1）。
-- 问题与影响：环境配置重复且易漂移，是现场 “硬解数为 0” 的主要诱因。
-- 建议：新增 `scripts/env.sh`，按 `FFMPEG_ASCEND` / `ASCEND_TOOLKIT_HOME` 检测并导出
-  `LD_LIBRARY_PATH`、`PYTHONPATH`；文档引用该脚本，保留一处完整命令。
-- 验收标准与验证命令：`source scripts/env.sh && ldd build/py_videodec.so | grep -c "not found"` 输出 0；
-  `docs/` 与 README 中完整命令只保留一处（其余为链接）。
-- 风险与回滚：纯新增脚本，不影响构建/运行；可删除。
+- 证据：`NVIDIA_FFMPEG_PREFIX`、`LD_LIBRARY_PATH`、`PYTHONPATH` 在 `README.md`、
+  `docs/USAGE.md`、`docs/TROUBLESHOOTING.md`、`docs/TEST_REPORT.md` 多处重复。
+- 问题与影响：环境漏配会导致误退软解或 `import py_videodec` 失败，重复命令易漂移。
+- 建议：新增 `scripts/env.sh`，按 `NVIDIA_FFMPEG_PREFIX` / `/app/ffmpeg-nvidia` /
+  `temp/ffmpeg/build/ffmpeg-nvidia` 探测并导出环境变量；文档引用该脚本。
+- 验收标准与验证命令：`source scripts/env.sh && ldd build/py_videodec.so | grep -c 'not found'`
+  输出 0；`docs/` 与 `README.md` 完整命令只保留一处或均指向脚本。
+- 风险与回滚：纯新增脚本，不影响构建/运行；可删除回滚。
 - 涉及路径：`scripts/env.sh`（新增）、`docs/USAGE.md`、`docs/TROUBLESHOOTING.md`
 - 发现日期：2026-12-22
 
-### OPT-005 处理 `Decode sem_timewait = -1` 同 channel 释放超时
+### OPT-005 多卡调度与显存/会话资源保护
 
 - 状态：`proposed`
 - 优先级：P2
-- 类别：性能（可靠性）
-- 证据：`docs/TROUBLESHOOTING.md` 5.3：同进程多实例都用默认 `channel_id=0` 时，
-  `release()` 偶发等 `eos_sema` 超时并打印 `Decode sem_timewait = -1`；
-  `src/decoder.cpp` 中无对应 drain/超时处理。
-- 问题与影响：多路默认 channel 场景下释放可能卡顿；目前仅靠“每路唯一 `channel_id`”规避。
-- 建议：`release()` 前先 drain/flush（或在关闭前等待 inflight 归零）并设置释放超时上限；
-  或在 py 绑定默认拒绝/告警重复 channel。
-- 验收标准与验证命令：同一 device 连续创建/释放 20 次（默认 channel）无 `Decode sem_timewait` 日志
-  且释放耗时可控；`bash build.sh cli`、`bash build.sh py` 通过。
-- 风险与回滚：涉及关闭路径，需实机回归；按需回退该提交。
-- 涉及路径：`src/decoder.cpp`、`include/decoder.h`、`src/py_ascend_decoder_bind.cpp`
+- 类别：性能/可靠性
+- 证据：`device_id` 仅透传 cuvid `gpu` 选项（`src/decoder.cpp`）；多卡轮询由调用方
+  `test/decoder_utils.open_many(device_id=[0,1])` 完成；高并发时无显存/会话上限预检或告警。
+- 问题与影响：单卡超额时可能打开失败或回退软解，调用方缺少自动调度与明确的资源告警。
+- 建议：打开硬解前可选查询显存/会话状态，或根据连续失败自动调度到其他 GPU；失败回退
+  日志输出 GPU index 与错误码。默认保持现有行为。
+- 验收标准与验证命令：多卡环境模拟单卡高占用时可按配置切换 GPU 或输出明确告警；
+  单卡路径 `probe_hw_concurrency` 行为不变。
+- 风险与回滚：涉及驱动查询，需多卡验证；保留开关默认关闭，必要时 revert 该提交。
+- 涉及路径：`src/decoder.cpp`、`include/decoder.h`、`test/probe_hw_concurrency.py`
 - 发现日期：2026-12-22
 
-### OPT-006 明确两个容量探针的定位并消除说明重叠
+### OPT-006 保留最近一次解码器元数据（API 生命周期）
 
 - 状态：`proposed`
 - 优先级：P2
-- 类别：文档同步
-- 证据：`test/probe_hw_concurrency.py`（`--ladder`/`--watch-all`/`--url` 文件）与
-  `test/probe_ascend_capacity.py`（`capacity`/`latency`/`latency-frames`）都提供并发阶梯能力，
-  `docs/USAGE.md`「测试 / 压测脚本」两节分别描述，未说明各自适用场景。
-- 问题与影响：使用者难以判断该用哪个探针，参数口径不同易混用。
-- 建议：在 `docs/USAGE.md` 与两个脚本 docstring 各加一句定位说明：
-  `probe_hw_concurrency.py` 用于硬解通道/channel_id 并发验证；
-  `probe_ascend_capacity.py` 用于容量/延迟/内存/设备利用率综合测量。
-- 验收标准与验证命令：两脚本 `--help` 与 `docs/USAGE.md` 描述一致；无互相矛盾的参数说明。
-- 风险与回滚：文档改动，低风险。
-- 涉及路径：`docs/USAGE.md`、`test/probe_hw_concurrency.py`、`test/probe_ascend_capacity.py`
+- 类别：接口/文档同步
+- 证据：`used_hw()`/`decoder_name()` 在 EOF/释放 `close_stream()` 后复位为 false/none
+  （`TEST_REPORT.md` §5.2 备注）；脚本/调用方若在结束后读取会得到误判。
+- 问题与影响：API 语义易被误用；当前仅靠文档提示在解码期间读取。
+- 建议：可选在 `close_stream()` 保留最近一次 decoder 名称与 used_hw 供诊断/统计读取，
+  或增加显式“最后一次元数据”接口；同步更新 `docs/USAGE.md` 与测试。
+- 验收标准与验证命令：本地样本解码 EOF 后 `used_hw()` 仍能反映刚结束的解码器（若选择该
+  方案）且现有 `probe`/`bench` 脚本行为一致；`python3 -m py_compile test/*.py` 通过。
+- 风险与回滚：改元数据生命周期需回归所有 `used_hw` 读取点；可回退该次改动。
+- 涉及路径：`src/decoder.cpp`、`src/py_nvidia_decoder_bind.cpp`、`docs/USAGE.md`
+- 发现日期：2026-12-22
+
+### OPT-007 容量脚本设备利用率改为周期采样
+
+- 状态：`proposed`
+- 优先级：P2
+- 类别：测试与验证
+- 证据：`test/probe_nvidia_capacity.py` 的 `nvidia_gpu_usage()` 仅在每级结束时采样一次；
+  稀疏模式按 GOP 突发导致 NVDEC 瞬时值在 0%~24% 波动（`TEST_REPORT.md` §5.4 C2 脚注）。
+- 问题与影响：单点采样可能低估/高估 GPU 负载，不利于跨模式对比。
+- 建议：在每级测量窗口内每秒采样一次，汇总 avg/max/p95 写入 JSON 与打印行；保留
+  `--no-npu`/`--no-gpu` 开关。
+- 验收标准与验证命令：`python3 test/probe_nvidia_capacity.py capacity --urls temp/rtsp_urls --channels 4 --duration 10 --decode-mode 2 --json /tmp/cap.json`
+  输出包含 GPU/NVDEC 的 avg 与 max；字段与旧 JSON 向后兼容。
+- 风险与回滚：仅测试脚本改动，不影响库/CLI；单文件可回滚。
+- 涉及路径：`test/probe_nvidia_capacity.py`
+- 发现日期：2026-12-22
+
+### OPT-008 实测 FFmpeg-NVIDIA 构建脚本完整流程
+
+- 状态：`proposed`
+- 优先级：P1
+- 类别：构建与文档同步
+- 证据：本机验证使用系统 FFmpeg 6.1.1（含 cuvid）；`ffmpeg/ffmpeg_build.nvidia.sh` 目标
+  FFmpeg 6.0，脚本本次仅做语法检查（`bash -n`），未完整编译/冒烟（`TEST_REPORT.md` §9）。
+- 问题与影响：脚本中的 nv-codec-headers tag、configure 参数与冒烟路径未经端到端实证，
+  部署到新机器可能在 configure/编译阶段失败。
+- 建议：在干净 x86_64 + NVIDIA 驱动环境运行
+  `bash ffmpeg/ffmpeg_build.nvidia.sh --sample sample.h264`，记录耗时与产物；
+  如脚本失败，修正后更新 `docs/USAGE.md` 的 tag/参数说明。
+- 验收标准与验证命令：脚本末尾打印 `h264_cuvid / hevc_cuvid / cuda` 检查与硬解冒烟通过；
+  `build.sh py` 能使用该前缀构建并 `import py_videodec` 实测 `used_hw()=true`。
+- 风险与回滚：构建耗时与磁盘占用（`temp/` 已忽略）；脚本失败仅影响构建流程，可回退脚本。
+- 涉及路径：`ffmpeg/ffmpeg_build.nvidia.sh`、`docs/USAGE.md`
 - 发现日期：2026-12-22
 
 ## 已完成 / 已否决
 
 | 编号 | 结果 | 证据或原因 | 日期 |
 |---|---|---|---|
-| OPT-007 结构说明从 README 迁至 `docs/ARCHITECTURE.md` | done | README 精简为概览/快速开始/文档导航；项目结构见 `docs/ARCHITECTURE.md`，相关引用已同步 | 2026-12-22 |
-| OPT-101 出帧完整性（EOF flush / EAGAIN 不丢包 / 本地文件不设 NOBUFFER / 关键帧标记） | done | 50 帧样本 50/50；250 帧快速全解 250/250；见 `docs/TROUBLESHOOTING.md` 3.1 | 2026-12-15 |
-| OPT-102 解复用层稀疏解码（`decode_mode=2`） | done | 250 帧样本 tail0=5、tail5=30；单路负载约 1/8 | 2026-12-15 |
-| OPT-103 稀疏模式关闭 worker 限速 | done | 稀疏出帧 ~1 → 2.7–3.2fps（≥ target） | 2026-12-15 |
-| OPT-104 后台最新帧槽 + worker 限速（低频取帧不滞后） | done | 延迟有界（≤1/worker_max_fps_），socket 不积压 | 2026-12-15 |
-| OPT-105 GIL 释放 / 断流重连 / 内存加固 | done | 60 路软解 150s：0 错误、RSS 350~385MB；见 `docs/TROUBLESHOOTING.md` 5.1 | 2026-12-15 |
-| OPT-106 诊断日志 `ASCEND_DEC_LOG` + 分析 skill | done | 本地 mp4 `summary` 输出 JSONL；skill 测试 2 passed | 2026-12-22 |
-| OPT-107 容量/延迟探针与批量开流工具 | done | `probe_ascend_capacity.py`、`decoder_utils.py`、`--url` 文件模式可用 | 2026-12-22 |
-| OPT-108 worker deadline pacing | done | 真实 RTSP 1080p25、`target_fps=2` 稳态均值 522.5 → 500.7ms（>600ms=0） | 2026-12-22 |
-| OPT-109 `optimization-roadmap.md` 合并入本文件并删除 | done | 历史对比、已完成项与有证据的后续项已收敛到本文件与 `docs/TROUBLESHOOTING.md`；无证据的未来设想不保留（避免空泛建议）；同时避免维护两份优化文档 | 2026-12-22 |
-| OPT-110 包级丢 B 帧降载方案 | rejected | 盒子插件对 `skip_frame` 的行为与宿主源码不同，且解复用层稀疏已覆盖降载需求（见 `docs/TROUBLESHOOTING.md` 3.2） | 2026-12-15 |
-| OPT-111 测试报告与证据合并为 `docs/TEST_REPORT.md` | done | 原 `test-report-fps2-capacity.md` 与 `test-evidence/capacity-fps2-results.txt` 内容已并入；原文件删除 | 2026-12-22 |
+| OPT-101 | done | 移植/实现 NVIDIA NVDEC 硬解后端：CUVID 解码器映射、`device_id`→`gpu`、pkt_timebase、FFmpeg 6.x RTSP timeout、软解回退、稀疏解码、诊断日志；`bash build.sh cli/py` 通过 | 2026-12-22 |
+| OPT-102 | done | 修复多路并发 numpy 懒导入死锁：`src/py_nvidia_decoder_bind.cpp` 模块初始化预加载 numpy；4/8/12/16/24 路容量测试与 16 路压测稳定执行（`TEST_REPORT.md` §5.4、§6） | 2026-12-22 |
+| OPT-103 | done | 修复 `test/probe_nvidia_capacity.py`：FFmpeg 6.x `-stimeout`→`-timeout`；latency 元数据在 release 前保存；无 cv2 可跳过存图/OCR | 2026-12-22 |
+| OPT-104 | done | 新增 `test/bench_single_decode.py` 单路硬/软解/限速/稀疏基准并用于报告 §5 | 2026-12-22 |
+| OPT-105 | done | 完成本机真实流容量/并发/60s 压测与优化对比报告：`docs/TEST_REPORT.md`（16 路全硬解、24 路复用 23/24 开流） | 2026-12-22 |
+| OPT-106 | done | 按项目结构说明/测试报告/优化建议规范整理文档：补 `docs/ARCHITECTURE.md` 结构与职责、`docs/TEST_REPORT.md` 11 节结构、`docs/OPTIMIZATION.md` 基线与验收字段 | 2026-12-22 |
+
 
 ## 待确认问题
 
-- `temp/rtsp_urls` 默认名以哪个为准：统一为 `temp/rtsp_url`，还是要求 `--urls` 显式必填。
-- `Decode sem_timewait = -1`（OPT-005）是否安排实机验证与修复排期。
+- `decode_mode=2`（稀疏模式）是否作为生产低频取帧默认值：当前保持默认全解，生产由调用方
+  指定 `decode_mode`/`target_fps`；需业务侧确认对首帧 GOP 等待与帧突发延迟的容忍度。
 
 ## 变更记录
 
 | 日期 | 变更 | 验证 |
 |---|---|---|
-| 2026-12-22 | 初始分析；合并原 `optimization-roadmap.md` 内容并删除该文件 | `bash build.sh cli/py`、skill pytest 2 passed、`py_compile`、`git diff --check` 均通过 |
-| 2026-12-22 | 测试报告与证据合并为 `docs/TEST_REPORT.md`，删除旧报告与 `test-evidence/` | `docs/` 文档合并完成 |
-| 2026-12-22 | README 精简；详细内容拆到 `docs/USAGE.md`、`docs/ARCHITECTURE.md`、`docs/DIAGNOSTICS.md` | `git diff --check`、文档链接检查、skill pytest、py_compile、`bash build.sh cli/py` 通过 |
-
-## 附：开发与提交约定
-
-- 采用 Conventional Commits（中文描述），一次提交一个意图，精确 `git add`；
-  类型：`feat` / `fix` / `perf` / `refactor` / `docs` / `chore` / `build` / `test`。
-- 不提交构建产物与本地日志（`build/`、`temp/`、`logs/` 已在 `.gitignore`）。
-- 提交前自检：`bash build.sh cli`、`bash build.sh py` 与相关测试通过；
-  文档改动跑 `git diff --check`。
+| 2026-12-22 | 初始分析：NVIDIA 硬解移植、numpy 死锁/脚本修复、本机真实流测试与文档归档 | `bash build.sh cli/py`、`python3 -m py_compile ...`、skill 自测 2 passed、`git diff --check` |
+| 2026-12-22 | 按 project-structure / test-report 规范整理 `ARCHITECTURE.md`、`TEST_REPORT.md`、`OPTIMIZATION.md` | 文档结构与命令表核对；`git diff --check` |
