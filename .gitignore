@@ -1,5 +1,6 @@
 build/
 build_py/
+compile_commands.json
 temp/
 ascend_decoder
 libvideodec-c++.so
@@ -10,3 +11,6 @@ logs/
 
 __pycache__/
 *.pyc
+.pytest_cache/
+.cache/
+.zed/
