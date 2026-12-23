@@ -4,6 +4,9 @@
 并发硬解通道上限探针：同时开 N 路，统计每路是否昇腾硬解（used_hw），
 用于找到 310P3 等型号单 device 的 VDEC 硬解通道拐点。
 
+定位：用于硬解通道 / channel_id 并发验证（并发开流、阶梯保持、watch 延迟目测）；
+容量 / 延迟 / 内存 / 设备利用率的综合测量用 probe_ascend_capacity.py。
+
 用法（盒子上，在业务目录运行以 import modules/现申请 indexCode）：
   # 方式 A：同一个 URL 并发开 N 路（最快，每路占 1 个 vdec channel）
   python3 test/probe_hw_concurrency.py --url "rtsp://10.201.1.53:554/openUrl/xxxx" \

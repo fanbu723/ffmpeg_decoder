@@ -12,7 +12,7 @@ decode_mode=2 走解复用层稀疏（关键帧 + tail 个 P 帧），大幅降�
 “硬解路数 / 稳定出帧路数 / 平均帧率 / 错误数”及**每 device 明细**。
 
 用法：
-  export LD_LIBRARY_PATH=<ffmpeg-ascend>/lib:<ascend-toolkit>/lib64:<...>/runtime/lib64
+  source scripts/env.sh
   python3 test/capacity_modes.py --urls-file temp/rtsp_url \
       --mode 2 --target-fps 2 --devices 0,1,2 --levels 12,24,36,48 \
       --settle 4 --measure 6 --min-fps 1.0

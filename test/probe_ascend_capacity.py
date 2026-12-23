@@ -10,11 +10,14 @@ probe_ascend_capacity.py — 昇腾平台 RTSP 硬解容量 / 延迟 / 内存探
                  同时给出“首帧出图耗时”与“单帧解码耗时”
   3) capacity  — 并发路数阶梯：N = 1,2,4,8,... 逐级开流，统计成功路数、每路交付
                  帧率、进程 RSS / 每路内存、CPU 占用、fd 数；找出稳定支持的最大路数
-  4) all       — info + latency + capacity
+  4) latency-frames — 对已有截图目录补做 OSD 延迟分析
 
 约定：
-  - 这是“稀疏取帧”场景的容量（decode_mode=2 只解关键帧 + sparse_tail，target_fps
-    限速转 BGR），也正是本项目生产用法；可用 --decode-mode 0 测全量解码对比。
+  - 定位：用于容量 / 延迟 / 内存 / 设备利用率综合测量；硬解通道 / channel_id
+    并发验证请用 probe_hw_concurrency.py。
+  - 脚本默认按稀疏取帧测量（decode_mode=2 只解关键帧 + sparse_tail，target_fps
+    限速转 BGR）；现场生产参数为 decode_mode=0（全解），复测生产口径请显式传
+    --decode-mode 0。
   - 内存以进程 VmRSS / VmHWM 计。昇腾硬解输出帧由 FFmpeg 分配/拷贝在进程内存，RSS 可反映；
     设备侧 VDEC 利用率/显存用 `npu-smi info -t usages` 另行观察，本脚本在每级测量结束时
     追加采样一次 `DVPP VDEC Usage Rate(%)`（可用 --no-npu 关闭）。
@@ -23,7 +26,7 @@ probe_ascend_capacity.py — 昇腾平台 RTSP 硬解容量 / 延迟 / 内存探
 
 用法示例：
   # 1) 全部流的码流信息
-  python3 test/probe_ascend_capacity.py info --urls temp/rtsp_urls
+  python3 test/probe_ascend_capacity.py info --urls temp/rtsp_url
 
   # 2) 单路端到端延迟（需 cv2 + rapidocr_onnxruntime，可用 --no-ocr 跳过 OCR）
   python3 test/probe_ascend_capacity.py latency --url "rtsp://..." --saves 20 --device-id 0
@@ -33,12 +36,11 @@ probe_ascend_capacity.py — 昇腾平台 RTSP 硬解容量 / 延迟 / 内存探
       --channels 1,2,4,8,16 --duration 20 --target-fps 1
 
   # 4) 用清单里的 16 路不同流做容量阶梯，双 device 轮询
-  python3 test/probe_ascend_capacity.py capacity --urls temp/rtsp_urls \
+  python3 test/probe_ascend_capacity.py capacity --urls temp/rtsp_url \
       --channels 8,16,24 --devices 0,1 --duration 20
 
 环境：
-  export PYTHONPATH="$PWD/build:$PYTHONPATH"
-  export LD_LIBRARY_PATH="/app/ffmpeg-ascend/lib:<Ascend 运行库>:${LD_LIBRARY_PATH:-}"
+  source scripts/env.sh    # 设置 LD_LIBRARY_PATH / PYTHONPATH（见 docs/USAGE.md）
   FFPROBE 自动查找：FFMPEG_ROOT/bin → /app/ffmpeg-ascend/bin → temp/ffmpeg/build/ffmpeg-ascend/bin → PATH
 """
 
@@ -52,11 +54,15 @@ import subprocess
 import sys
 import time
 
-# 同目录工具（decoder_utils：并行开流参考实现）
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
+# 仓库根、build/ 与同目录工具（与其他 test/ 脚本一致）
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = os.path.join(BASE, "build")
+for _p in (os.path.dirname(os.path.abspath(__file__)), BUILD, BASE):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
 FFMPEG_ROOT = os.environ.get("FFMPEG_ROOT", "")
+DEFAULT_URLS_FILE = "temp/rtsp_url"
 
 
 def _find_ffprobe():
@@ -259,7 +265,9 @@ def cmd_info(args):
 def _urls_from_args(args):
     if getattr(args, "url", None):
         return [args.url]
-    path = getattr(args, "urls", None) or "temp/rtsp_urls"
+    path = getattr(args, "urls", None) or DEFAULT_URLS_FILE
+    if not os.path.isfile(path):
+        raise SystemExit("URL 清单不存在: %s（用 --urls 指定文件，或 --url 指定单路）" % path)
     return load_urls(path)
 
 
@@ -614,7 +622,7 @@ def main():
 
     def add_common(p):
         p.add_argument("--url", help="单个 RTSP URL")
-        p.add_argument("--urls", help="URL 清单文件（每行一个），默认 temp/rtsp_urls")
+        p.add_argument("--urls", help="URL 清单文件（每行一个），默认 temp/rtsp_url")
         p.add_argument("--json", help="结果写入 JSON 文件")
         p.add_argument("--dec-log", choices=["off", "summary", "frames"], default="off",
                        help="打开解码诊断日志 ASCEND_DEC_LOG（off/summary/frames，默认 off）")
