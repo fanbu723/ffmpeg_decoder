@@ -38,6 +38,8 @@ ascend_decoder/
 │   └── OPTIMIZATION.md           # 优化建议、已完成项与后续规划
 ├── ffmpeg/
 │   └── ffmpeg_build.ascend.sh    # 昇腾官方 FFmpeg 编译脚本（n4.4.1 + 官方补丁）
+├── scripts/
+│   └── env.sh                    # 运行环境初始化（检测 FFmpeg/toolkit 并导出 LD_LIBRARY_PATH/PYTHONPATH）
 ├── skills/
 │   └── decoder-log-analysis/     # 诊断日志分析 skill（流程 + 字段口径 + 报告脚本 + 自测）
 ├── test/                         # 测试 / 压测脚本
@@ -46,7 +48,8 @@ ascend_decoder/
 │   ├── probe_hw_concurrency.py   #   硬解通道容量探针（并发 / 阶梯保持 / channel_id 验证）
 │   ├── probe_ascend_capacity.py  #   容量/延迟/内存探针（info/latency/capacity/latency-frames）
 │   ├── decoder_utils.py          #   批量开流 open_many（channel_id 按 device 自动分配）
-│   └── capacity_modes.py         #   fps 定值下三档 decode_mode 容量测试（每 device 分布）
+│   ├── capacity_modes.py         #   fps 定值下三档 decode_mode 容量测试（每 device 分布）
+│   └── test_decoder_smoke.py     #   解码核心样本冒烟测试（pytest，SAMPLE_MP4 可选）
 ├── build/                        # 构建目录（不纳入版本管理）
 │   ├── cpp/                      #   cli / lib 的 CMake 构建树
 │   ├── py/                       #   py 模块的 CMake 构建树

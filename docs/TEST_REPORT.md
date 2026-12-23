@@ -57,7 +57,7 @@
 **轮次 A 统一前置**（执行目录：仓库根目录；需已 `bash build.sh py` 生成 `build/py_videodec.so`）：
 
 ```bash
-export LD_LIBRARY_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib:<ASCEND_TOOLKIT>/lib64:<ASCEND_TOOLKIT>/runtime/lib64:${LD_LIBRARY_PATH:-}"
+source scripts/env.sh   # 见 docs/USAGE.md「运行环境」
 ```
 
 > `<urls-file>`、`<single-lan-url-file>`、`<mixed-urls-file>` 为脱敏后的源清单；

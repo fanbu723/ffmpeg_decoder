@@ -49,6 +49,7 @@ PY
 
 - `include/`、`src/`：共享解码核心、CLI 与 pybind11 模块（产物输出到 `build/`）
 - `test/`：多路压测、容量/延迟探针与现场复现脚本
+- `scripts/env.sh`：运行环境初始化（检测昇腾 FFmpeg / toolkit，导出 `LD_LIBRARY_PATH`、`PYTHONPATH`）
 - `skills/decoder-log-analysis/`：诊断日志分析 skill
 - `ffmpeg/ffmpeg_build.ascend.sh`：昇腾官方 FFmpeg 编译脚本
 - `docs/`：详细文档（见「文档导航」）

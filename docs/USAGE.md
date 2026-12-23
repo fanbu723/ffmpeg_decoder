@@ -72,21 +72,32 @@ ASCEND_FFMPEG_PREFIX="$PWD/temp/ffmpeg/build/ffmpeg-ascend" bash build.sh py
 
 ## 运行环境
 
-- `LD_LIBRARY_PATH` 需含 ffmpeg-ascend 的 lib（如 `temp/ffmpeg/build/ffmpeg-ascend/lib`
-  或 `/app/ffmpeg-ascend/lib`）与昇腾运行库；容器内先执行
-  `source "$ASCEND_TOOLKIT_HOME/set_env.sh"`。
-- `PYTHONPATH` 需含模块所在目录（如 `build/`）。
-- 解码器选择环境变量 `PY_VIDEODEC_DECODER`：`auto`（默认，硬解优先、失败回退软解）/
-  `hw`（强制硬解）/ `sw`（强制软解）。
+在仓库根目录执行：
 
-示例：
+```bash
+source scripts/env.sh
+```
+
+脚本按 `FFMPEG_ASCEND` / `ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` →
+`temp/ffmpeg/build/ffmpeg-ascend` 检测昇腾 FFmpeg，并结合 `ASCEND_TOOLKIT_HOME`
+（默认 `/usr/local/Ascend/ascend-toolkit/latest`）导出 `LD_LIBRARY_PATH`、`PYTHONPATH`。
+
+等价的完整手工命令（仅保留此处，其余文档引用本脚本）：
 
 ```bash
 export ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}
-source "$ASCEND_TOOLKIT_HOME/set_env.sh"
-export LD_LIBRARY_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib:${LD_LIBRARY_PATH:-}"
-export PYTHONPATH="$PWD/build:${PYTHONPATH:-}"
+source "$ASCEND_TOOLKIT_HOME/set_env.sh" 2>/dev/null || true            # 若 toolkit 提供
+source "$ASCEND_TOOLKIT_HOME/../set_env.sh" 2>/dev/null || true
+export FFMPEG_ASCEND="$PWD/temp/ffmpeg/build/ffmpeg-ascend"
+export LD_LIBRARY_PATH="$FFMPEG_ASCEND/lib:$ASCEND_TOOLKIT_HOME/lib64:$ASCEND_TOOLKIT_HOME/runtime/lib64:$PWD/build:${LD_LIBRARY_PATH:-}"
+export PYTHONPATH="$PWD/build:$PWD:${PYTHONPATH:-}"
 ```
+
+- `LD_LIBRARY_PATH` 需含产物目录、ffmpeg-ascend 的 lib 与昇腾运行库，否则可能加载系统
+  FFmpeg（硬解回退软解，见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 1.1）。
+- `PYTHONPATH` 需含模块所在目录（如 `build/`）。
+- 解码器选择环境变量 `PY_VIDEODEC_DECODER`：`auto`（默认，硬解优先、失败回退软解）/
+  `hw`（强制硬解）/ `sw`（强制软解）。
 
 ## CLI
 
@@ -273,6 +284,9 @@ python3 test/repro_py_videodec_ascend.py --url rtsp://ip:554/openUrl/xxxx \
 
 **`test/probe_hw_concurrency.py` — 硬解通道容量探针**（并发/常驻测试、channel_id 验证）：
 
+> 定位：用于硬解通道 / `channel_id` 并发验证；容量 / 延迟 / 内存 / 设备利用率综合测量用
+> 下方 `probe_ascend_capacity.py`。
+
 ```bash
 # 阶梯保持：开一条保一条（不释放）逐路加到上限；每卡每路自动分配递增 channel_id
 python3 test/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
@@ -285,6 +299,12 @@ python3 test/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
 > 显式分配后 48 路（24/device）同时常驻硬解、0 回退、每路 ~21-27fps 实时（未探到上限）。
 
 **`test/probe_ascend_capacity.py` — 容量 / 延迟 / 内存 / 码流信息探针**：
+
+> 定位：用于容量 / 延迟 / 内存 / 设备利用率综合测量；硬解通道 / `channel_id` 并发验证用
+> 上方 `probe_hw_concurrency.py`。`--urls` 默认读 `temp/rtsp_url`，文件不存在会报错退出。
+
+> 注意：探针脚本默认 `decode_mode=2`（稀疏取帧）测量；现场生产参数为 `decode_mode=0`
+> （全解），对比/复测请显式传 `--decode-mode 0`（见 [TEST_REPORT.md](TEST_REPORT.md) 5.2）。
 
 ```bash
 # 1) 逐路码流信息：编码/分辨率/帧率/pix_fmt/GOP/码率（ffprobe）
@@ -315,3 +335,11 @@ python3 test/probe_ascend_capacity.py latency-frames --dir /tmp/latency_shots
 
 **`test/capacity_modes.py` — fps 定值下三档 `decode_mode` 容量测试**：统计每 device 硬解/软解
 分布，支持 `--channel-base` 规避泄漏通道；示例见脚本 docstring 与 [TEST_REPORT.md](TEST_REPORT.md)。
+
+**`test/test_decoder_smoke.py` — 解码核心样本冒烟测试**（pytest）：用 `build/ascend_decoder`
+对给定 mp4 跑全解（`--sw` 与默认 auto），断言保存帧数与 `ffprobe -count_frames` 一致；
+未设 `SAMPLE_MP4` 时 skip：
+
+```bash
+SAMPLE_MP4=/path/sample.mp4 python3 -m pytest test/test_decoder_smoke.py -q
+```

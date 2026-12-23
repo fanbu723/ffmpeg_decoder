@@ -53,13 +53,8 @@
 - **原因**：运行时加载了系统 FFmpeg（soname 相同，如 `libavcodec.so.58`）。两个产物
   （`py_videodec.so`、`libvideodec-c++.so`）没有指向 ffmpeg-ascend 的 RPATH，
   由 `LD_LIBRARY_PATH` 决定。
-- **处理**：把昇腾 FFmpeg 与运行库放到最前：
-
-  ```bash
-  export FFMPEG_ASCEND=/path/to/ffmpeg-ascend
-  export ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}
-  export LD_LIBRARY_PATH="$FFMPEG_ASCEND/lib:$ASCEND_TOOLKIT_HOME/lib64:$ASCEND_TOOLKIT_HOME/runtime/lib64:${LD_LIBRARY_PATH:-}"
-  ```
+- **处理**：在仓库根目录执行 `source scripts/env.sh`（自动检测 ffmpeg-ascend 与昇腾运行库并
+  导出 `LD_LIBRARY_PATH` / `PYTHONPATH`）；手工配置见 [USAGE.md](USAGE.md)「运行环境」。
 
 - **验证**：`$FFMPEG_ASCEND/bin/ffmpeg -hide_banner -decoders | grep -E 'h264_ascend|h265_ascend|mjpeg_ascend'`
   与 `-hwaccels | grep ascend` 均命中；解码日志 `decoder` 字段为 `h264_ascend`/`h265_ascend`。
@@ -94,9 +89,9 @@
 
 - **结论**：需要 ffmpeg-ascend 的**共享库 `.so`**（脚本为 `--enable-shared --disable-static`，
   不产出 `.a`），外加昇腾运行库 `libascendcl.so`、`libacl_dvpp_mpi.so`。
-- **处理**：`py_videodec.so` 与 `libvideodec-c++.so` 必须同目录；运行时
-  `LD_LIBRARY_PATH` 含产物目录、`<ffmpeg-ascend>/lib`、`$ASCEND_TOOLKIT_HOME/lib64`、
-  `$ASCEND_TOOLKIT_HOME/runtime/lib64`。
+- **处理**：`py_videodec.so` 与 `libvideodec-c++.so` 必须同目录；运行前执行
+  `source scripts/env.sh`（`LD_LIBRARY_PATH` 会含产物目录、`<ffmpeg-ascend>/lib`、
+  `$ASCEND_TOOLKIT_HOME/lib64`、`$ASCEND_TOOLKIT_HOME/runtime/lib64`）。
 - **验证**：`ldd build/py_videodec.so` 无 `not found`；
   `PYTHONPATH=$PWD/build python3 -c 'import py_videodec'` 成功。
 
@@ -105,8 +100,9 @@
 - **现象**：`ModuleNotFoundError: py_videodec`；测试脚本找不到模块；CMake 报
   `std::make_unique` 不支持；或生成带 ABI 后缀的 `.so`。
 - **原因**：`PYTHONPATH` 未含 `build/`；C++ 标准过低；pybind11 默认产物带 ABI 后缀。
-- **处理**：`PYTHONPATH=$PWD/build`；用当前 `CMakeLists.txt`（C++14）与 `build.sh`；
-  产物名固定为 `build/py_videodec.so`、`build/libvideodec-c++.so`。
+- **处理**：`source scripts/env.sh`（会把 `build/` 加入 `PYTHONPATH`）；用当前
+  `CMakeLists.txt`（C++14）与 `build.sh`；产物名固定为 `build/py_videodec.so`、
+  `build/libvideodec-c++.so`。
 - **验证**：`bash build.sh cli`、`bash build.sh py` 均成功并列出产物。
 
 ---

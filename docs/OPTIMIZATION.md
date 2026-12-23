@@ -5,26 +5,28 @@
 
 ## 现状快照
 
-- 最后更新：2026-12-22
-- 分析范围：`ascend-ffmpeg` 分支全量（`src/`、`include/`、`test/`、`skills/`、`docs/`、`build.sh`、`CMakeLists.txt`）
+- 最后更新：2026-12-23
+- 分析范围：`ascend-ffmpeg` 分支全量（`src/`、`include/`、`test/`、`skills/`、`docs/`、`scripts/`、`build.sh`、`CMakeLists.txt`）
 - 结构说明：`docs/ARCHITECTURE.md`「项目结构」（README 只保留概览、快速开始与文档导航）
 - 基线命令与结果：
   - `bash build.sh cli`：通过（exit 0；产物 `build/ascend_decoder`、`build/libvideodec-c++.so`）
   - `bash build.sh py`：通过（exit 0；产物 `build/py_videodec.so`）
+  - `SAMPLE_MP4=/tmp/sample_smoke.mp4 python3 -m pytest test/test_decoder_smoke.py -q`：2 passed；未设 `SAMPLE_MP4` 时 2 skipped
   - `python3 -m pytest skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py -q`：2 passed
-  - `python3 -m py_compile test/probe_ascend_capacity.py test/probe_hw_concurrency.py test/decoder_utils.py test/capacity_modes.py`：通过
+  - `source scripts/env.sh && ldd build/py_videodec.so | grep -c "not found"`：0
+  - `python3 -m py_compile test/probe_ascend_capacity.py test/probe_hw_concurrency.py test/decoder_utils.py test/capacity_modes.py test/test_decoder_smoke.py`：通过
   - `git diff --check`：通过
 - 已知约束与风险：
-  - 无 CI；`test/` 下均为手动 CLI 脚本，无针对解码核心的自动化用例。
-  - 运行需 `LD_LIBRARY_PATH` 同时包含 ffmpeg-ascend 与昇腾运行库，否则会误退系统 FFmpeg 软解。
+  - 无 CI；`test/test_decoder_smoke.py` 为可选本地样本（`SAMPLE_MP4`）冒烟用例，其余 `test/` 为手动 CLI 脚本。
+  - 运行需 `LD_LIBRARY_PATH` 同时包含 ffmpeg-ascend 与昇腾运行库（可用 `source scripts/env.sh` 初始化），否则会误退系统 FFmpeg 软解。
   - 容量上限受源端 RTSP 会话数影响（见 `docs/TEST_REPORT.md`）。
-  - `build/`、`temp/`、`logs/` 已忽略；`temp/rtsp_url` 含凭据，不入库。
+  - `build/`、`temp/`、`logs/`、`.cache/`、`.zed/` 已忽略；`temp/rtsp_url` 含凭据，不入库。
 
 ## 优化项
 
 ### OPT-001 为解码核心补可自动化的本地样本冒烟测试
 
-- 状态：`proposed`
+- 状态：`done`
 - 优先级：P1
 - 类别：测试与验证
 - 证据：`test/` 下 5 个脚本均为手动 CLI（`grep -ln "pytest\|unittest" test/*.py` 无命中）；
@@ -37,13 +39,14 @@
   未提供样本时 `pytest.skip()` 并说明原因。
 - 验收标准与验证命令：`SAMPLE_MP4=/path/sample.mp4 python3 -m pytest test/test_decoder_smoke.py -q`
   通过；未设 `SAMPLE_MP4` 时输出 skip 且退出码 0。
+- 完成结果：新增 `test/test_decoder_smoke.py`（`--sw` / 默认 auto 两组；缺 `SAMPLE_MP4`、未构建 CLI 或找不到 `ffprobe` 时 skip）；50 帧 h264 mp4 全解两组均通过，未设 `SAMPLE_MP4` 时 2 skipped。
 - 风险与回滚：仅新增测试文件，不改产物；删除文件即可回滚。
 - 涉及路径：`test/`
 - 发现日期：2026-12-22
 
 ### OPT-002 修正 `probe_ascend_capacity.py` 的文档与默认路径漂移
 
-- 状态：`proposed`
+- 状态：`done`
 - 优先级：P2
 - 类别：文档同步
 - 证据：文件头 docstring 列有 `4) all — info + latency + capacity`，但 `main()` 仅注册
@@ -56,15 +59,16 @@
   同步 docstring 中的生产 `decode_mode` 描述。
 - 验收标准与验证命令：`python3 test/probe_ascend_capacity.py --help` 与文件头示例一致；
   `python3 test/probe_ascend_capacity.py capacity --help` 可运行；
-  `grep -rn "temp/rtsp_urls\| all " test/probe_ascend_capacity.py docs/USAGE.md` 无未实现项；
+  `grep -rn "temp/rtsp_urls" test/probe_ascend_capacity.py docs/USAGE.md` 无命中；
   `grep -n "生产用法" test/probe_ascend_capacity.py` 无与现场口径冲突的表述。
+- 完成结果：移除未实现的 `all` 描述；默认清单统一为 `temp/rtsp_url`，缺失时报错提示 `--urls`/`--url`；docstring 明确“现场生产参数为 `decode_mode=0`，脚本默认 `decode_mode=2` 用于降载测量”。
 - 风险与回滚：仅文档/默认值调整，改动行级可回滚。
 - 涉及路径：`test/probe_ascend_capacity.py`、`docs/USAGE.md`
 - 发现日期：2026-12-22
 
 ### OPT-003 统一测试/探针脚本的 `build/` 导入路径
 
-- 状态：`proposed`
+- 状态：`done`
 - 优先级：P2
 - 类别：入口与脚本
 - 证据：`test/capacity_modes.py:32-36`、`test/probe_hw_concurrency.py:55-61`、
@@ -77,13 +81,14 @@
   `build/` 与仓库根目录。
 - 验收标准与验证命令：`cd <repo> && env -u PYTHONPATH python3 -c "import sys; sys.path.insert(0,'test'); import probe_ascend_capacity as p; p.import_decoder()"` 能成功导入；
   四个脚本的 `--help` 均可运行。
+- 完成结果：`probe_ascend_capacity.py` 启动时按其他脚本同样方式加入 `build/`、仓库根与自身目录；`source scripts/env.sh` 后以 `env -u PYTHONPATH` 导入 `p.import_decoder()` 通过。
 - 风险与回滚：仅导入路径，低风险；单文件可回滚。
 - 涉及路径：`test/probe_ascend_capacity.py`
 - 发现日期：2026-12-22
 
 ### OPT-004 统一运行环境设置，减少重复的 `LD_LIBRARY_PATH` 说明
 
-- 状态：`proposed`
+- 状态：`done`
 - 优先级：P2
 - 类别：入口与脚本
 - 证据：同一组环境变量在 `docs/USAGE.md`（运行环境）、`docs/TROUBLESHOOTING.md` 1.1、
@@ -94,6 +99,7 @@
   `LD_LIBRARY_PATH`、`PYTHONPATH`；文档引用该脚本，保留一处完整命令。
 - 验收标准与验证命令：`source scripts/env.sh && ldd build/py_videodec.so | grep -c "not found"` 输出 0；
   `docs/` 与 README 中完整命令只保留一处（其余为链接）。
+- 完成结果：新增 `scripts/env.sh`（检测 `FFMPEG_ASCEND`/`ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` → `temp/ffmpeg/build/ffmpeg-ascend`，结合 `ASCEND_TOOLKIT_HOME` 导出 `LD_LIBRARY_PATH`/`PYTHONPATH`）；`source scripts/env.sh && ldd build/py_videodec.so | grep -c "not found"` 输出 0；USAGE 保留一处完整手工命令，TROUBLESHOOTING 与脚本 docstring 改为引用该脚本。
 - 风险与回滚：纯新增脚本，不影响构建/运行；可删除。
 - 涉及路径：`scripts/env.sh`（新增）、`docs/USAGE.md`、`docs/TROUBLESHOOTING.md`
 - 发现日期：2026-12-22
@@ -117,7 +123,7 @@
 
 ### OPT-006 明确两个容量探针的定位并消除说明重叠
 
-- 状态：`proposed`
+- 状态：`done`
 - 优先级：P2
 - 类别：文档同步
 - 证据：`test/probe_hw_concurrency.py`（`--ladder`/`--watch-all`/`--url` 文件）与
@@ -128,6 +134,7 @@
   `probe_hw_concurrency.py` 用于硬解通道/channel_id 并发验证；
   `probe_ascend_capacity.py` 用于容量/延迟/内存/设备利用率综合测量。
 - 验收标准与验证命令：两脚本 `--help` 与 `docs/USAGE.md` 描述一致；无互相矛盾的参数说明。
+- 完成结果：`docs/USAGE.md` 与两脚本 docstring 各补充定位句：`probe_hw_concurrency.py` 用于硬解通道 / `channel_id` 并发验证；`probe_ascend_capacity.py` 用于容量 / 延迟 / 内存 / 设备利用率综合测量。
 - 风险与回滚：文档改动，低风险。
 - 涉及路径：`docs/USAGE.md`、`test/probe_hw_concurrency.py`、`test/probe_ascend_capacity.py`
 - 发现日期：2026-12-22
@@ -136,6 +143,11 @@
 
 | 编号 | 结果 | 证据或原因 | 日期 |
 |---|---|---|---|
+| OPT-001 解码核心样本冒烟测试 | done | 新增 `test/test_decoder_smoke.py`，50 帧样本全解 2 passed，未设 `SAMPLE_MP4` 时 2 skipped | 2026-12-23 |
+| OPT-002 探针文档与默认路径对齐 | done | 移除 `all` 描述；默认清单 `temp/rtsp_url` 缺失报错；生产 `decode_mode=0` 口径已写明 | 2026-12-23 |
+| OPT-003 探针导入路径统一 | done | `probe_ascend_capacity.py` 加入 `build/` 与仓库根；`env -u PYTHONPATH` 导入通过 | 2026-12-23 |
+| OPT-004 运行环境脚本 | done | 新增 `scripts/env.sh`；`ldd` 无 `not found`；文档仅保留一处完整手工命令 | 2026-12-23 |
+| OPT-006 两个容量探针定位 | done | `docs/USAGE.md` 与两脚本 docstring 补充适用场景说明 | 2026-12-23 |
 | OPT-007 结构说明从 README 迁至 `docs/ARCHITECTURE.md` | done | README 精简为概览/快速开始/文档导航；项目结构见 `docs/ARCHITECTURE.md`，相关引用已同步 | 2026-12-22 |
 | OPT-101 出帧完整性（EOF flush / EAGAIN 不丢包 / 本地文件不设 NOBUFFER / 关键帧标记） | done | 50 帧样本 50/50；250 帧快速全解 250/250；见 `docs/TROUBLESHOOTING.md` 3.1 | 2026-12-15 |
 | OPT-102 解复用层稀疏解码（`decode_mode=2`） | done | 250 帧样本 tail0=5、tail5=30；单路负载约 1/8 | 2026-12-15 |
@@ -151,7 +163,6 @@
 
 ## 待确认问题
 
-- `temp/rtsp_urls` 默认名以哪个为准：统一为 `temp/rtsp_url`，还是要求 `--urls` 显式必填。
 - `Decode sem_timewait = -1`（OPT-005）是否安排实机验证与修复排期。
 
 ## 变更记录
@@ -161,6 +172,7 @@
 | 2026-12-22 | 初始分析；合并原 `optimization-roadmap.md` 内容并删除该文件 | `bash build.sh cli/py`、skill pytest 2 passed、`py_compile`、`git diff --check` 均通过 |
 | 2026-12-22 | 测试报告与证据合并为 `docs/TEST_REPORT.md`，删除旧报告与 `test-evidence/` | `docs/` 文档合并完成 |
 | 2026-12-22 | README 精简；详细内容拆到 `docs/USAGE.md`、`docs/ARCHITECTURE.md`、`docs/DIAGNOSTICS.md` | `git diff --check`、文档链接检查、skill pytest、py_compile、`bash build.sh cli/py` 通过 |
+| 2026-12-23 | 完成 OPT-001/002/003/004/006；新增冒烟测试与 `scripts/env.sh`，同步探针文档与定位 | `bash build.sh cli/py`、`test_decoder_smoke` 2 passed（未设样本 2 skipped）、skill pytest 2 passed、`source scripts/env.sh` 后 `ldd` 无 `not found`、`py_compile`、`git diff --check` 均通过 |
 
 ## 附：开发与提交约定
 
