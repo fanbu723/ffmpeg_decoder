@@ -26,12 +26,57 @@ pkg_check_modules(FFMPEG REQUIRED
 
 include_directories(${FFMPEG_INCLUDE_DIRS})
 
+# ---- VisionSDK / CANN DVPP（VDEC）依赖 ----
+# 解码硬解路径直接使用 VisionSDK mxBase 同源的 DVPP/HiMpi VDEC 接口：
+#   acl/acl.h + acl/dvpp/hi_dvpp.h / libacl_dvpp_mpi + libascendcl
+set(_ascend_hints)
+if(DEFINED ENV{ASCEND_TOOLKIT_HOME})
+    list(APPEND _ascend_hints "$ENV{ASCEND_TOOLKIT_HOME}")
+endif()
+if(DEFINED ENV{ASCEND_HOME_PATH})
+    list(APPEND _ascend_hints "$ENV{ASCEND_HOME_PATH}")
+endif()
+if(DEFINED ENV{ASCEND_HOME})
+    list(APPEND _ascend_hints "$ENV{ASCEND_HOME}/ascend-toolkit/latest" "$ENV{ASCEND_HOME}")
+endif()
+list(APPEND _ascend_hints
+    /usr/local/Ascend/ascend-toolkit/latest
+    /app/ascend-toolkit/latest)
+
+set(_ascend_include_hints)
+set(_ascend_lib_hints)
+foreach(_h ${_ascend_hints})
+    list(APPEND _ascend_include_hints "${_h}/include" "${_h}/aarch64-linux/include")
+    list(APPEND _ascend_lib_hints
+        "${_h}/lib64" "${_h}/runtime/lib64" "${_h}/aarch64-linux/lib64")
+endforeach()
+
+find_path(ASCEND_ACL_INCLUDE_DIR
+    NAMES acl/acl.h
+    HINTS ${_ascend_include_hints})
+find_library(ACL_DVPP_MPI_LIB
+    NAMES acl_dvpp_mpi
+    HINTS ${_ascend_lib_hints})
+find_library(ASCENDCL_LIB
+    NAMES ascendcl
+    HINTS ${_ascend_lib_hints})
+if(NOT ASCEND_ACL_INCLUDE_DIR OR NOT ACL_DVPP_MPI_LIB OR NOT ASCENDCL_LIB)
+    message(FATAL_ERROR
+        "未找到 CANN/VisionSDK DVPP 依赖（acl/acl.h、libacl_dvpp_mpi、libascendcl）。"
+        " 请设置 ASCEND_TOOLKIT_HOME（当前提示: ${_ascend_hints}）")
+endif()
+message(STATUS "Ascend include: ${ASCEND_ACL_INCLUDE_DIR}")
+message(STATUS "Ascend libs: ${ACL_DVPP_MPI_LIB} ${ASCENDCL_LIB}")
+
 # ---- 共享解码核心：libvideodec-c++.so（供 C++ 链接）----
 # 编译 decoder.cpp 为共享库，CLI 与 py_videodec 模块共用，也可被外部 C++ 程序直接链接。
-add_library(ascend_core SHARED src/decoder.cpp src/log.cpp)
+add_library(ascend_core SHARED src/decoder.cpp src/log.cpp src/vision_sdk_vdec.cpp)
 target_include_directories(ascend_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(ascend_core PRIVATE ${ASCEND_ACL_INCLUDE_DIR})
 target_link_libraries(ascend_core PUBLIC
     ${FFMPEG_LIBRARIES}
+    ${ACL_DVPP_MPI_LIB}
+    ${ASCENDCL_LIB}
     pthread dl
 )
 set_target_properties(ascend_core PROPERTIES

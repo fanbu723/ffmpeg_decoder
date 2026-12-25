@@ -5,18 +5,58 @@
 // 避免两套程序各自维护一份「打开 RTSP / 选昇腾硬解 / 转换 / 重连」逻辑。
 // =============================================================
 #include "decoder.h"
+#include "vision_sdk_vdec.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 
 namespace {
 
 std::mutex g_net_mtx;
 int g_net_refs = 0;
+
+// VisionSDK VDEC 实例表：保持 include/decoder.h 公共头完全不变。
+std::mutex g_vdec_mtx;
+std::unordered_map<const VideoDecoder*, std::unique_ptr<VisionSdkVdec>> g_vdecs;
+
+VisionSdkVdec* vdec_for(const VideoDecoder* owner) {
+    std::lock_guard<std::mutex> lk(g_vdec_mtx);
+    auto it = g_vdecs.find(owner);
+    return it == g_vdecs.end() ? nullptr : it->second.get();
+}
+
+void vdec_set(const VideoDecoder* owner, std::unique_ptr<VisionSdkVdec> vd) {
+    std::unique_ptr<VisionSdkVdec> old;
+    {
+        std::lock_guard<std::mutex> lk(g_vdec_mtx);
+        auto it = g_vdecs.find(owner);
+        if (it != g_vdecs.end()) {
+            old = std::move(it->second);
+            it->second = std::move(vd);
+        } else {
+            g_vdecs.emplace(owner, std::move(vd));
+        }
+    }
+    if (old) old->close();
+}
+
+void vdec_clear(const VideoDecoder* owner) {
+    std::unique_ptr<VisionSdkVdec> dead;
+    {
+        std::lock_guard<std::mutex> lk(g_vdec_mtx);
+        auto it = g_vdecs.find(owner);
+        if (it == g_vdecs.end()) return;
+        dead = std::move(it->second);
+        g_vdecs.erase(it);
+    }
+    if (dead) dead->close();
+}
 
 // avformat_network_init/deinit 在多实例（几十路）下做引用计数，避免实例
 // 交替创建/销毁时网络初始化计数失衡（FFmpeg 4.x 中实际为 no-op，仍做防御）。
@@ -126,6 +166,7 @@ void VideoDecoder::close() {
 
 void VideoDecoder::close_stream() {
     free_sws();
+    vdec_clear(this);
     if (dec_ctx_) { avcodec_free_context(&dec_ctx_); dec_ctx_ = nullptr; }
     if (ifmt_) { avformat_close_input(&ifmt_); ifmt_ = nullptr; }
     if (pkt_) { av_packet_free(&pkt_); pkt_ = nullptr; }
@@ -155,12 +196,7 @@ void VideoDecoder::free_sws() {
 
 int VideoDecoder::open_decoder() {
     AVCodecParameters* par = ifmt_->streams[video_idx_]->codecpar;
-    const AVCodec* hw = nullptr;
     const AVCodec* sw = avcodec_find_decoder(par->codec_id);
-    if (par->codec_id == AV_CODEC_ID_H264)
-        hw = avcodec_find_decoder_by_name("h264_ascend");
-    else if (par->codec_id == AV_CODEC_ID_HEVC)
-        hw = avcodec_find_decoder_by_name("h265_ascend");
     const bool force_sw = (choice_ == DecoderChoice::Sw);
     const bool force_hw = (choice_ == DecoderChoice::Hw);
     used_hw_ = false;
@@ -198,51 +234,44 @@ int VideoDecoder::open_decoder() {
     else if (mode == 2)
         fprintf(stderr, "%s[decode_mode] i：仅解关键帧(I)\n", prefix_.c_str());
 
-    // 尝试硬解（auto/hw 且存在 hw 解码器）
-    if (!force_sw && hw) {
-        // 高并发几十路同时初始化时，DVPP/VDEC 通道可能瞬时不足
-        // （HiMpi create vdec channel failed），先带退避重试几次尽量保持硬解，
-        // 多次仍失败才回退软解（auto）或退出（hw）。
+    // 尝试使用 VisionSDK DVPP/HiMpi VDEC 硬解（H264/H265，auto/hw 且非强制软解）
+    const bool vdec_supported =
+        (par->codec_id == AV_CODEC_ID_H264 || par->codec_id == AV_CODEC_ID_HEVC);
+    if (!force_sw && vdec_supported) {
+        // 高并发几十路同时初始化时，VDEC 通道可能瞬时不足；先带退避重试几次
+        // 尽量保持硬解，多次仍失败才回退软解（auto）或退出（hw）。
         const int max_try = 4;                 // 1 次初始 + 3 次重试
-        int ret = -1;
+        std::string last_err;
         for (int attempt = 0; attempt < max_try; ++attempt) {
-            AVCodecContext* dc = avcodec_alloc_context3(hw);
-            avcodec_parameters_to_context(dc, par);
-            // LOW_DELAY 必须在 avcodec_open2 之前设置才会生效（解码器初始化时读取）
-            dc->flags |= AV_CODEC_FLAG_LOW_DELAY;
-            if (discard != AVDISCARD_NONE) dc->skip_frame = discard;  // 解码帧型 all/ip/i
-            AVDictionary* copts = nullptr;
-            av_dict_set(&copts, "device_id", std::to_string(device_id_).c_str(), 0);
-            // 关键：显式指定 vdec channel_id。插件默认（不设）会让所有实例共用同一
-            // channel id（常见为 0）→ 同一 device 上第 2 路硬解会因通道被占而
-            // create 失败(-1610252284)，表现为"每 device 只能 1 路活跃"。
-            // 多路并发时给每路分配不同的 channel_id 才能同时硬解（310P3 支持几十路）。
-            if (channel_id_ >= 0)
-                av_dict_set(&copts, "channel_id", std::to_string(channel_id_).c_str(), 0);
-            ret = avcodec_open2(dc, hw, &copts);
-            av_dict_free(&copts);
-            if (ret == 0) {
-                if (dc->pix_fmt == AV_PIX_FMT_NONE) dc->pix_fmt = AV_PIX_FMT_NV12;
+            auto vd = std::unique_ptr<VisionSdkVdec>(new VisionSdkVdec());
+            std::string verr;
+            if (vd->open(par, par->width, par->height, device_id_, channel_id_,
+                         decode_mode_active_, &verr)) {
                 used_hw_ = true;
-                dec_ctx_ = dc;
+                decoder_name_ = (par->codec_id == AV_CODEC_ID_H264)
+                                    ? "h264_visionsdk" : "h265_visionsdk";
+                src_w_ = par->width;
+                src_h_ = par->height;
+                src_pix_fmt_ = AV_PIX_FMT_NV12;
+                vdec_set(this, std::move(vd));
                 return 0;
             }
-            avcodec_free_context(&dc);
+            last_err = verr;
             if (attempt < max_try - 1) {
                 const int64_t delay_us = 250000LL << attempt;   // 250/500/1000ms
                 fprintf(stderr,
-                        "%s昇腾硬解打开失败(%s)，%dms 后重试(%d/%d)...\n",
-                        prefix_.c_str(), av_err(ret).c_str(),
+                        "%sVisionSDK 硬解打开失败(%s)，%dms 后重试(%d/%d)...\n",
+                        prefix_.c_str(), verr.c_str(),
                         (int)(delay_us / 1000), attempt + 1, max_try);
                 av_usleep(delay_us);
             }
         }
-        fprintf(stderr, "%s昇腾硬解打开失败(%s)，重试%d次仍失败，%s\n",
-                prefix_.c_str(), av_err(ret).c_str(), max_try - 1,
+        fprintf(stderr, "%sVisionSDK 硬解打开失败(%s)，重试%d次仍失败，%s\n",
+                prefix_.c_str(), last_err.c_str(), max_try - 1,
                 force_hw ? "退出" : "回退软解");
         if (force_hw) return -1;
     } else if (force_hw) {
-        fprintf(stderr, "%s强制硬解但未找到 h264_ascend/h265_ascend\n",
+        fprintf(stderr, "%s强制硬解但 VisionSDK VDEC 不支持该编码\n",
                 prefix_.c_str());
         return -1;
     }
@@ -325,10 +354,12 @@ int VideoDecoder::open_stream() {
         video_idx_ = -1;
         return -1;
     }
-    src_w_ = dec_ctx_->width;
-    src_h_ = dec_ctx_->height;
-    src_pix_fmt_ = dec_ctx_->pix_fmt;
-    decoder_name_ = dec_ctx_->codec ? dec_ctx_->codec->name : "none";
+    if (dec_ctx_) {   // 软解路径；VisionSDK 硬解在 open_decoder() 已填好元数据
+        src_w_ = dec_ctx_->width;
+        src_h_ = dec_ctx_->height;
+        src_pix_fmt_ = dec_ctx_->pix_fmt;
+        decoder_name_ = dec_ctx_->codec ? dec_ctx_->codec->name : "none";
+    }
     pkt_ = av_packet_alloc();
     if (!pkt_) {
         close_stream();
@@ -343,7 +374,8 @@ int VideoDecoder::open_stream() {
 }
 
 int VideoDecoder::read_frame() {
-    if (!ifmt_ || !dec_ctx_) return 0;   // 未打开 / 已断开
+    VisionSdkVdec* vd = vdec_for(this);
+    if (!ifmt_ || (!dec_ctx_ && !vd)) return 0;   // 未打开 / 已断开
     if (trace_) {
         trace_sync_context();
         trace_->begin_read_frame();
@@ -357,45 +389,61 @@ int VideoDecoder::read_frame() {
     }
 
     for (;;) {
-        // 1) 先尝试取一帧。昇腾解码器是异步的：包送进去后帧要稍后才从内部
-        //    队列产出。send_packet 内部已消费的包所产出的帧会缓存在 FFmpeg
-        //    的 buffer_frame 里，这里取走即可，避免尾帧堆在解码器里丢失。
-        int r = avcodec_receive_frame(dec_ctx_, frame_);
-        if (r == 0) {
-            // 插件不填 key_frame，用“关键包之后取到的第一帧”近似标记。
-            last_pkt_key_ = (pending_key_frame_ > 0);
-            if (pending_key_frame_ > 0) pending_key_frame_ = 0;
-            if (trace_)
-                trace_->on_frame_received(frame_->pts, (int)frame_->pict_type,
-                                         last_pkt_key_, trace_tb_sec, trace_live);
-            return 1;
-        }
-        if (r == AVERROR_EOF) {            // flush 完成，尾帧已排空
-            close_stream();
-            return 0;
-        }
-        if (r != AVERROR(EAGAIN)) {
-            // 坏包/解码出错：不直接断流，记录后继续取下一帧（与送包解耦）。
-            if (verbose_)
-                fprintf(stderr, "%s解码错误: %s\n", prefix_.c_str(),
-                        av_err(r).c_str());
-        }
-
-        if (draining_) {
-            if (!flush_pending_) {         // 已经 flush 且再取不到帧
+        // 1) 先尝试取一帧。VDEC/FFmpeg 硬解都是异步的：包送进去后帧要稍后
+        //    才产出，先取帧再决定是否继续送包。
+        if (vd) {
+            int r = vd->receive_frame(frame_, draining_ ? 10 : 0);
+            if (r == 1) {
+                last_pkt_key_ = (pending_key_frame_ > 0);
+                if (pending_key_frame_ > 0) pending_key_frame_ = 0;
+                if (trace_)
+                    trace_->on_frame_received(frame_->pts, (int)frame_->pict_type,
+                                             last_pkt_key_, trace_tb_sec, trace_live);
+                return 1;
+            }
+            if (r == -1) {                 // EOS/尾帧已排空
                 close_stream();
                 return 0;
             }
-            // flush(NULL) 上轮因 EAGAIN 未送出，此时输入已腾空，重试。
-            int fr = avcodec_send_packet(dec_ctx_, nullptr);
-            if (fr == AVERROR(EAGAIN)) continue;   // 下轮再 receive 后重试
-            if (fr < 0 && fr != AVERROR_EOF) {
-                if (verbose_)
-                    fprintf(stderr, "%sflush 失败: %s\n", prefix_.c_str(),
-                            av_err(fr).c_str());
+            if (draining_) continue;       // 等待尾帧/EOS
+        } else {
+            int r = avcodec_receive_frame(dec_ctx_, frame_);
+            if (r == 0) {
+                // 插件不填 key_frame，用“关键包之后取到的第一帧”近似标记。
+                last_pkt_key_ = (pending_key_frame_ > 0);
+                if (pending_key_frame_ > 0) pending_key_frame_ = 0;
+                if (trace_)
+                    trace_->on_frame_received(frame_->pts, (int)frame_->pict_type,
+                                             last_pkt_key_, trace_tb_sec, trace_live);
+                return 1;
             }
-            flush_pending_ = false;
-            continue;
+            if (r == AVERROR_EOF) {        // flush 完成，尾帧已排空
+                close_stream();
+                return 0;
+            }
+            if (r != AVERROR(EAGAIN)) {
+                // 坏包/解码出错：不直接断流，记录后继续取下一帧（与送包解耦）。
+                if (verbose_)
+                    fprintf(stderr, "%s解码错误: %s\n", prefix_.c_str(),
+                            av_err(r).c_str());
+            }
+
+            if (draining_) {
+                if (!flush_pending_) {     // 已经 flush 且再取不到帧
+                    close_stream();
+                    return 0;
+                }
+                // flush(NULL) 上轮因 EAGAIN 未送出，此时输入已腾空，重试。
+                int fr = avcodec_send_packet(dec_ctx_, nullptr);
+                if (fr == AVERROR(EAGAIN)) continue;   // 下轮再 receive 后重试
+                if (fr < 0 && fr != AVERROR_EOF) {
+                    if (verbose_)
+                        fprintf(stderr, "%sflush 失败: %s\n", prefix_.c_str(),
+                                av_err(fr).c_str());
+                }
+                flush_pending_ = false;
+                continue;
+            }
         }
 
         // 2) 供货：优先重发上轮因 EAGAIN 未送出的包，否则读下一个视频包。
@@ -413,6 +461,17 @@ int VideoDecoder::read_frame() {
                 draining_ = true;
                 pending_key_frame_ = 0;
                 av_usleep(100000);   // 100ms，等 VDEC 把已送出的包解完
+                if (vd) {
+                    std::string ferr;
+                    if (vd->flush(&ferr) != 0) {
+                        if (verbose_)
+                            fprintf(stderr, "%sflush 失败: %s\n", prefix_.c_str(),
+                                    ferr.c_str());
+                        close_stream();
+                        return -1;
+                    }
+                    continue;
+                }
                 int fr = avcodec_send_packet(dec_ctx_, nullptr);
                 // EAGAIN：bsf 里还有包未消费，下轮先 receive 腾空再重发 flush。
                 flush_pending_ = (fr == AVERROR(EAGAIN));
@@ -479,6 +538,21 @@ int VideoDecoder::read_frame() {
                     if (trace_) trace_->on_sparse_drop();
                     continue;
                 }
+            }
+            if (vd) {
+                int64_t trace_send_pts = trace_ ? pkt_->pts : AV_NOPTS_VALUE;
+                std::string serr;
+                if (vd->send_packet(pkt_, &serr) != 0) {
+                    if (verbose_)
+                        fprintf(stderr, "%s送包失败: %s\n", prefix_.c_str(),
+                                serr.c_str());
+                    av_packet_unref(pkt_);
+                    continue;
+                }
+                if (trace_) trace_->on_packet_sent(trace_send_pts);
+                if (pkt_->flags & AV_PKT_FLAG_KEY) pending_key_frame_ = 1;
+                av_packet_unref(pkt_);
+                continue;
             }
             pkt_pending_ = true;
         }
