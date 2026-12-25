@@ -248,7 +248,22 @@ decoder.release()
 | `PY_VIDEODEC_WORKER_FPS` | 后台转 BGR/送槽限速（`target_fps=0` 时生效） | 未设 |
 
 > 说明：环境变量名沿用旧 `PY_VIDEODEC_*`，保持不变。
-> 诊断日志环境变量 `ASCEND_DEC_LOG*` 见 [DIAGNOSTICS.md](DIAGNOSTICS.md)。
+> 诊断日志环境变量 `ASCEND_DEC_LOG*` 见 [DIAGNOSTICS.md](DIAGNOSTICS.md)。现场启动可直接使用 [`scripts/start_nofar_with_decoder_log.sh`](../scripts/start_nofar_with_decoder_log.sh)。不要使用 `SOPHON_DEC_LOG*`，当前实现不会读取该名称。
+
+### Nofar 打包产物启动（含解码诊断）
+
+```bash
+# 在仓库根目录执行；默认查找 ./dist/nofar-ai-box*.bin
+NOFAR_BIN=/absolute/path/to/nofar-ai-box.bin \
+  bash scripts/start_nofar_with_decoder_log.sh
+
+# 默认输出：/data/seu/out/logs/dec.jsonl 和 /data/seu/out/logs/log_all
+# 验证进程实际产生了 JSONL summary：
+grep -c '"kind":"summary"' /data/seu/out/logs/dec.jsonl
+```
+
+脚本使用仓库实际支持的 `ASCEND_DEC_LOG*` 变量。若部署目录不同，可覆盖
+`LOG_DIR`、`DEC_LOG_FILE`、`APP_LOG_FILE`；日志文件采用追加写，启动前不会清空历史记录。
 
 ## 测试 / 压测脚本（test/）
 
