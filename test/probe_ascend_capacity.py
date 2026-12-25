@@ -18,7 +18,7 @@ probe_ascend_capacity.py — 昇腾平台 RTSP 硬解容量 / 延迟 / 内存探
   - 脚本默认按稀疏取帧测量（decode_mode=2 只解关键帧 + sparse_tail，target_fps
     限速转 BGR）；现场生产参数为 decode_mode=0（全解），复测生产口径请显式传
     --decode-mode 0。
-  - 内存以进程 VmRSS / VmHWM 计。昇腾硬解输出帧由 FFmpeg 分配/拷贝在进程内存，RSS 可反映；
+  - 内存以进程 VmRSS / VmHWM 计。昇腾硬解输出帧由解码核心分配/拷贝在进程内存，RSS 可反映；
     设备侧 VDEC 利用率/显存用 `npu-smi info -t usages` 另行观察，本脚本在每级测量结束时
     追加采样一次 `DVPP VDEC Usage Rate(%)`（可用 --no-npu 关闭）。
   - 端到端延迟包含：摄像头编码 + 网络 + 解复用缓冲 + VDEC 解码 + 转 BGR，以 OSD 为准。
@@ -41,7 +41,7 @@ probe_ascend_capacity.py — 昇腾平台 RTSP 硬解容量 / 延迟 / 内存探
 
 环境：
   source scripts/env.sh    # 设置 LD_LIBRARY_PATH / PYTHONPATH（见 docs/USAGE.md）
-  FFPROBE 自动查找：FFMPEG_ROOT/bin → /app/ffmpeg-ascend/bin → temp/ffmpeg/build/ffmpeg-ascend/bin → PATH
+  FFPROBE 查找：FFPROBE 环境变量或 PATH 中的 ffprobe
 """
 
 import argparse
@@ -61,23 +61,8 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), BUILD, BASE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-FFMPEG_ROOT = os.environ.get("FFMPEG_ROOT", "")
 DEFAULT_URLS_FILE = "temp/rtsp_url"
-
-
-def _find_ffprobe():
-    cands = []
-    if FFMPEG_ROOT:
-        cands.append(os.path.join(FFMPEG_ROOT, "bin", "ffprobe"))
-    cands += ["/app/ffmpeg-ascend/bin/ffprobe",
-              os.path.join(BASE, "temp/ffmpeg/build/ffmpeg-ascend/bin/ffprobe")]
-    for c in cands:
-        if os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
-    return "ffprobe"
-
-
-FFPROBE = _find_ffprobe()
+FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 
 
 # ---------------- 基础工具 ----------------

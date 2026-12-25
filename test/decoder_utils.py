@@ -7,7 +7,7 @@ open_many(): 并行创建多路 RtspDecoder。
 
 背景：单路构造包含打开 RTSP、读流信息、初始化昇腾 VDEC 解码器，约 1s 上下。
 RtspDecoder 构造期已释放 GIL，所以用线程并发构造可以线性加速：
-实测（sophon 分支 16 路）顺序 15.5s → 并发 1.0s（约 15×）。
+实测（16 路）顺序 15.5s → 并发 1.0s（约 15×）。
 
 昇腾多路硬解建议给同一 device 上的每路分配互不相同的 channel_id（见
 ARCHITECTURE「多路硬解与 channel_id」）。VisionSDK VDEC 未指定时会从 0 起

@@ -30,10 +30,11 @@
   - 设备侧 JPEGE 输出为 limited-range YUV 编码，相比 FFmpeg swscale→MJPEG 路径存在全范围/有限范围差异（PSNR 约 19.6~24dB，抽帧目视一致）；追求逐像素一致或全范围输出时暂用默认 host JPEG 路径。
   - 310P3 0/1 两颗芯片位于同一张 Atlas 300I Duo 卡（Bus-Id `0000:81:00.0`），设备 2 位于另一张卡（`0000:84:00.0`）；0/1 共享回传链路。
   - 310P3 每芯片 256 个 `channel_id`（0..255，与 JPEGD 共用）；当前 dev1 存在少量 `SYS_NOT_READY` 残留通道（7/13/14/33/37/51），自动找空闲通道会跳过并继续查找。
-  - `decode_mode=1/2` 的 VDEC 侧参数固定为 IPB（与 VisionSDK/FFmpeg-Ascend 一致），稀疏降载在解复用层实现。
+  - `decode_mode=1/2` 的 VDEC 侧参数固定为 IPB（与 VisionSDK 参考实现一致），稀疏降载在解复用层实现。
   - 设备侧 JPEG 需要每个硬解实例额外占用一个 VENC channel；默认关闭，CLI 用 `--device-jpeg` 开启，初始化失败自动回退 host NV12 路径。
   - 多路硬解/软解共存时，`target_fps>0` 的低频选帧仅在硬解路径生效（软解仍由 worker pacing 限速）。
   - `build/`、`temp/`、`logs/`、`.cache/`、`.zed/` 已忽略；`temp/rtsp_url` 含凭据，不入库。
+  - 构建依赖系统 FFmpeg libav*（pkg-config）；硬解依赖预装的 CANN/VisionSDK（当前 8.3.RC1，libacl_dvpp_mpi + libascendcl）。
 
 ## 优化项
 
@@ -108,11 +109,11 @@
   `docs/TEST_REPORT.md` §5 多处重复；漏配时表现为全软解
   （`docs/TROUBLESHOOTING.md` 1.1）。
 - 问题与影响：环境配置重复且易漂移，是现场 “硬解数为 0” 的主要诱因。
-- 建议：新增 `scripts/env.sh`，按 `FFMPEG_ASCEND` / `ASCEND_TOOLKIT_HOME` 检测并导出
+- 建议：新增 `scripts/env.sh`，按 `ASCEND_TOOLKIT_HOME` 检测并导出
   `LD_LIBRARY_PATH`、`PYTHONPATH`；文档引用该脚本，保留一处完整命令。
 - 验收标准与验证命令：`source scripts/env.sh && ldd build/py_videodec.so | grep -c "not found"` 输出 0；
   `docs/` 与 README 中完整命令只保留一处（其余为链接）。
-- 完成结果：新增 `scripts/env.sh`（检测 `FFMPEG_ASCEND`/`ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` → `temp/ffmpeg/build/ffmpeg-ascend`，结合 `ASCEND_TOOLKIT_HOME` 导出 `LD_LIBRARY_PATH`/`PYTHONPATH`）；`source scripts/env.sh && ldd build/py_videodec.so | grep -c "not found"` 输出 0；USAGE 保留一处完整手工命令，TROUBLESHOOTING 与脚本 docstring 改为引用该脚本。
+- 完成结果：新增 `scripts/env.sh`（结合 `ASCEND_TOOLKIT_HOME` 导出 `LD_LIBRARY_PATH`/`PYTHONPATH`）；`source scripts/env.sh && ldd build/py_videodec.so | grep -c "not found"` 输出 0；USAGE 保留一处完整手工命令，TROUBLESHOOTING 与脚本 docstring 改为引用该脚本。
 - 风险与回滚：纯新增脚本，不影响构建/运行；可删除。
 - 涉及路径：`scripts/env.sh`（新增）、`docs/USAGE.md`、`docs/TROUBLESHOOTING.md`
 - 发现日期：2026-12-22
@@ -151,6 +152,20 @@
 - 风险与回滚：文档改动，低风险。
 - 涉及路径：`docs/USAGE.md`、`test/probe_hw_concurrency.py`、`test/probe_ascend_capacity.py`
 - 发现日期：2026-12-22
+
+### OPT-008 移除旧 FFmpeg-Ascend 定制前缀依赖，统一使用系统 FFmpeg
+
+- 状态：`done`
+- 优先级：P2
+- 类别：构建 / 依赖清理
+- 证据：旧 `ascend-ffmpeg` 阶段遗留的 `ASCEND_FFMPEG_PREFIX` / `FFMPEG_ASCEND` / `/app/ffmpeg-ascend` / `temp/ffmpeg/build/ffmpeg-ascend` 查找逻辑分布在 `build.sh`、`scripts/env.sh`、`test/bench_vision_sdk_throughput.py`、`test/probe_ascend_capacity.py` 与多份文档；当前实现仅使用标准 FFmpeg libav* API，未引用定制 `h264_ascend`/`h265_ascend`。
+- 问题与影响：新项目仍依赖旧 FFmpeg 定制构建/前缀，构建与部署易受本地 `temp/ffmpeg` 残留影响，增加维护成本。
+- 建议：删除旧前缀查找与文档/测试中的 `ffmpeg-ascend` 引用，统一使用系统 `pkg-config` FFmpeg；清理本地旧构建残留。
+- 验收标准与验证命令：清空 `PKG_CONFIG_PATH` 后 `bash build.sh all` 通过；`source scripts/env.sh && ldd build/py_videodec.so | grep -c "not found"` 输出 0；`build/` 与 `compile_commands.json` 无 `temp/ffmpeg` 引用。
+- 完成结果：移除 `build.sh` 的 `resolve_ffmpeg`、`scripts/env.sh` 的 `FFMPEG_ASCEND` 检测及测试脚本中的 `ffmpeg-ascend` 候选路径；同步 README/docs 与旧平台措辞；删除本地 `temp/ffmpeg`、`temp/upstream` 与旧构建缓存。
+- 风险与回滚：依赖系统 FFmpeg 开发库；若目标环境无系统 FFmpeg，需通过 `PKG_CONFIG_PATH` 指定。回滚可恢复旧 `resolve_ffmpeg` 逻辑。
+- 涉及路径：`build.sh`、`scripts/env.sh`、`test/`、`docs/`、`README.md`
+- 发现日期：2026-12-25
 
 ### OPT-112 使用 pinned host buffer + 单次连续 D2H（消除 pageable 回传瓶颈）
 
@@ -319,9 +334,8 @@
 - 状态：`done`
 - 优先级：P2
 - 类别：测试与验证
-- 证据：本次吞吐/通道数据来自临时 `/tmp` 基准程序与手工同步驱动；仓库现有
-  `test/bench_ffmpeg_throughput.py` 测的是 FFmpeg CLI（旧 h265_ascend 插件），未覆盖
-  `h265_visionsdk` 路径，也无固定命令复现 0/1 芯片的上限、D2H 带宽和通道探测数据。
+- 证据：本次吞吐/通道数据来自临时 `/tmp` 基准程序与手工同步驱动；仓库现有测试
+  未覆盖 `h265_visionsdk` 路径，也无固定命令复现 0/1 芯片的上限、D2H 带宽和通道探测数据。
 - 问题与影响：OPT-112/113/114/115 的收益无法在仓库内自动回归，容易再次出现口径不一致
   （例如 pageable/pinned、同步窗口/启动错峰、0/1 单卡共享带宽）。
 - 建议：新增仓库内基准脚本（如 `test/bench_vision_sdk_throughput.py` + 小型 C++ harness）：
@@ -385,6 +399,7 @@
 | OPT-004 运行环境脚本 | done | 新增 `scripts/env.sh`；`ldd` 无 `not found`；文档仅保留一处完整手工命令 | 2026-12-23 |
 | OPT-006 两个容量探针定位 | done | `docs/USAGE.md` 与两脚本 docstring 补充适用场景说明 | 2026-12-23 |
 | OPT-007 结构说明从 README 迁至 `docs/ARCHITECTURE.md` | done | README 精简为概览/快速开始/文档导航；项目结构见 `docs/ARCHITECTURE.md`，相关引用已同步 | 2026-12-22 |
+| OPT-008 移除旧 FFmpeg-Ascend 定制前缀依赖 | done | 系统 FFmpeg 4.2.7 构建通过；`ldd` 无 `not found`；旧 `temp/ffmpeg`/`temp/upstream` 已删 | 2026-12-25 |
 | OPT-101 出帧完整性（EOF flush / EAGAIN 不丢包 / 本地文件不设 NOBUFFER / 关键帧标记） | done | 50 帧样本 50/50；250 帧快速全解 250/250；见 `docs/TROUBLESHOOTING.md` 3.1 | 2026-12-15 |
 | OPT-102 解复用层稀疏解码（`decode_mode=2`） | done | 250 帧样本 tail0=5、tail5=30；单路负载约 1/8 | 2026-12-15 |
 | OPT-103 稀疏模式关闭 worker 限速 | done | 稀疏出帧 ~1 → 2.7–3.2fps（≥ target） | 2026-12-15 |
@@ -424,6 +439,7 @@
 | 2026-12-25 | 补充 VisionSDK 分支现状、0/1 双芯吞吐/D2H/通道实测，并登记后续 OPT-112~117（pinned D2H、VDEC/VPC resize、设备侧 JPEG/推理、D2H 前跳帧、吞吐基准、跨卡扩展） | 基于 2026-12-25 实测；`git diff --check` 通过 |
 | 2026-12-25 | 完成 OPT-112/113/115/116/117 与 OPT-114 CLI 设备侧 JPEG；新增 pinned 池/回退、VDEC resize、`--decode-fps`、`--device-jpeg`、吞吐/通道基准脚本；修复 dev1 SYS_NOT_READY 通道自动跳过 | `bash build.sh all` 通过；`test_decoder_smoke` 2 passed；skill pytest 2 passed；`py_compile`、`git diff --check` 通过；bench 基线/对比/跨卡数据见现状快照 |
 | 2026-12-25 | 修复 `need_display=HI_FALSE` 跳帧与 extradata 未归还 `pic_buf` 导致的设备内存泄漏；非显示帧不再分配输出图缓冲 | `--hw` 前 3 帧 MD5 与基线一致；`--decode-fps 2` 返回 60 帧；64 路 0/1 `display_fps=2` 单循环 3840 D2H 帧、0 错误 |
+| 2026-12-25 | 完成 OPT-008：移除旧 FFmpeg-Ascend 工程遗留（`FFMPEG_ASCEND`/`ASCEND_FFMPEG_PREFIX`/`temp/ffmpeg` 前缀查找与文档、测试、旧平台措辞引用），统一使用系统 pkg-config FFmpeg | `bash build.sh all` 通过（系统 FFmpeg 4.2.7）；`source scripts/env.sh` 后 `ldd` 无 `not found`；`bash -n`、`py_compile`、`git diff --check`；CLI 软件解码冒烟成功 |
 
 ## 附：开发与提交约定
 

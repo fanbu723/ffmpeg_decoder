@@ -48,12 +48,10 @@ g++ -std=c++14 -I include -L build your_app.cpp -o your_app \
 > 部署/运行时把 `libvideodec-c++.so` 与可执行文件（或 `py_videodec.so`）放同目录，
 > 或将其加入 `LD_LIBRARY_PATH`。
 
-### FFmpeg 前缀
+### FFmpeg 依赖
 
-解码核心仍依赖 FFmpeg 的共享库（解复用、软解回退、swscale、JPEG 编码），硬解由 VisionSDK DVPP VDEC 提供。
-`build.sh` 会按 `ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` → `temp/ffmpeg/build/ffmpeg-ascend`
-顺序查找独立的 FFmpeg 安装前缀（目录需含 `lib/pkgconfig`），未找到时使用系统 pkg-config FFmpeg；
-也可手动设置 `PKG_CONFIG_PATH`。py 模块需在昇腾容器中执行 `bash build.sh py`
+解码核心依赖标准 FFmpeg 开发库（解复用、软解回退、swscale、JPEG 编码），由系统 `pkg-config` 自动查找；
+硬解由 VisionSDK DVPP VDEC 提供。py 模块需在昇腾容器中执行 `bash build.sh py`
 （CANN 8.3.RC1 环境验证）。
 
 ## 运行环境
@@ -64,9 +62,8 @@ g++ -std=c++14 -I include -L build your_app.cpp -o your_app \
 source scripts/env.sh
 ```
 
-脚本按 `FFMPEG_ASCEND` / `ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` →
-`temp/ffmpeg/build/ffmpeg-ascend` 检测可选的独立 FFmpeg 前缀，并结合 `ASCEND_TOOLKIT_HOME`
-（默认 `/usr/local/Ascend/ascend-toolkit/latest`）导出 `LD_LIBRARY_PATH`、`PYTHONPATH`。
+脚本结合 `ASCEND_TOOLKIT_HOME`（默认 `/usr/local/Ascend/ascend-toolkit/latest`）导出
+`LD_LIBRARY_PATH`、`PYTHONPATH`。
 
 等价的完整手工命令（仅保留此处，其余文档引用本脚本）：
 
@@ -74,14 +71,12 @@ source scripts/env.sh
 export ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}
 source "$ASCEND_TOOLKIT_HOME/set_env.sh" 2>/dev/null || true            # 若 toolkit 提供
 source "$ASCEND_TOOLKIT_HOME/../set_env.sh" 2>/dev/null || true
-export FFMPEG_ASCEND="${FFMPEG_ASCEND:-$PWD/temp/ffmpeg/build/ffmpeg-ascend}"   # 可选：独立 FFmpeg 前缀
-export LD_LIBRARY_PATH="$FFMPEG_ASCEND/lib:$ASCEND_TOOLKIT_HOME/lib64:$ASCEND_TOOLKIT_HOME/runtime/lib64:$PWD/build:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$ASCEND_TOOLKIT_HOME/lib64:$ASCEND_TOOLKIT_HOME/runtime/lib64:$PWD/build:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="$PWD/build:$PWD:${PYTHONPATH:-}"
 ```
 
 - `LD_LIBRARY_PATH` 需含产物目录与昇腾运行库（`libascendcl`、`libacl_dvpp_mpi`），否则缺依赖
-  会导致 VisionSDK 硬解打不开、回退软解（见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 1.1）；
-  若使用独立 FFmpeg 前缀，还需包含其 `lib`。
+  会导致 VisionSDK 硬解打不开、回退软解（见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 1.1）。
 - `PYTHONPATH` 需含模块所在目录（如 `build/`）。
 - 解码器选择环境变量 `PY_VIDEODEC_DECODER`：`auto`（默认，硬解优先、失败回退软解）/
   `hw`（强制硬解）/ `sw`（强制软解）。
@@ -232,7 +227,7 @@ decoder.release()
 
 把 `py_videodec.so` 与 **`libvideodec-c++.so`（必须同目录）**
 一起拷贝到目标机 `PYTHONPATH` 目录（如 `/app/ascend/cpp-libs/`）覆盖线上 `py_videodec.so`，
-确认 `LD_LIBRARY_PATH` 包含昇腾运行库（若使用独立 FFmpeg 前缀还需含其 `lib`）后重启业务即可。`decoder.py` 无需改动。
+确认 `LD_LIBRARY_PATH` 包含昇腾运行库后重启业务即可。`decoder.py` 无需改动。
 
 实测 / 长期观察（60 路软解，`test/stress_decode.py`）：
 
@@ -255,7 +250,7 @@ decoder.release()
 | `PY_VIDEODEC_VDEC_RESIZE` | `0` 时禁用 VDEC 硬件 resize，仅用 swscale | 开启 |
 
 > 说明：环境变量名沿用旧 `PY_VIDEODEC_*`，保持不变。
-> 诊断日志环境变量 `ASCEND_DEC_LOG*` 见 [DIAGNOSTICS.md](DIAGNOSTICS.md)。现场启动可直接使用 [`scripts/start_nofar_with_decoder_log.sh`](../scripts/start_nofar_with_decoder_log.sh)。不要使用 `SOPHON_DEC_LOG*`，当前实现不会读取该名称。
+> 诊断日志环境变量 `ASCEND_DEC_LOG*` 见 [DIAGNOSTICS.md](DIAGNOSTICS.md)。现场启动可直接使用 [`scripts/start_nofar_with_decoder_log.sh`](../scripts/start_nofar_with_decoder_log.sh)。
 
 ### Nofar 打包产物启动（含解码诊断）
 

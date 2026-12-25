@@ -17,7 +17,7 @@
 | 症状 | 章节 |
 |---|---|
 | 全部软解 / 硬解数为 0 / `decoder` 不是 `*_visionsdk` | 1.1 |
-| 构建时找不到 FFmpeg 前缀或 CANN/VisionSDK DVPP 依赖 | 1.2 |
+| 构建时 FFmpeg 依赖缺失或找不到 CANN/VisionSDK DVPP 依赖 | 1.2 |
 | CMake 报找不到 `acl/acl.h` / `libacl_dvpp_mpi` | 1.3 |
 | 产物 `.so` 的运行依赖 | 1.4 |
 | `import py_videodec` 失败 / CMake 报错 | 1.5 |
@@ -60,21 +60,20 @@
   解码日志 `decoder` 字段为 `h264_visionsdk`/`h265_visionsdk`；加 `-v` 时可见
   `VisionSDK 硬解打开失败(...)` 的具体原因。
 
-### 1.2 构建时找不到 FFmpeg 前缀或 CANN/VisionSDK DVPP 依赖
+### 1.2 构建时 FFmpeg 依赖缺失或找不到 CANN/VisionSDK DVPP 依赖
 
-- **现象**：CMake 报找不到 CANN/VisionSDK DVPP 依赖，或链接到非预期的 FFmpeg。
-- **原因**：FFmpeg 前缀未命中而回退系统 pkg-config；或 CANN/VisionSDK 安装路径未在提示列表中。
-- **处理**：`build.sh` 按 `ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` →
-  `temp/ffmpeg/build/ffmpeg-ascend` 顺序查找独立 FFmpeg 前缀（未命中则使用系统 FFmpeg）；
-  CANN 按 `ASCEND_TOOLKIT_HOME` / `ASCEND_HOME_PATH` / `ASCEND_HOME` 提示查找，也可显式指定：
+- **现象**：CMake 报找不到 `libavcodec`/`libavformat`/`libavutil`/`libswscale`，或链接到非预期 FFmpeg。
+- **原因**：系统未安装 FFmpeg 开发库 / `pkg-config` 找不到；或 CANN/VisionSDK 安装路径未在提示列表中。
+- **处理**：安装系统 FFmpeg 开发库（`apt install -y libavcodec-dev libavformat-dev libavutil-dev libswscale-dev`），
+  或通过 `PKG_CONFIG_PATH` 指定其他 FFmpeg 安装位置；CANN 按 `ASCEND_TOOLKIT_HOME` /
+  `ASCEND_HOME_PATH` / `ASCEND_HOME` 提示查找，也可显式指定：
 
   ```bash
   export ASCEND_TOOLKIT_HOME=/usr/local/Ascend/ascend-toolkit/latest
-  ASCEND_FFMPEG_PREFIX=/path/to/ffmpeg bash build.sh py
   ```
 
-- **验证**：构建输出 `==> 使用 FFmpeg: ...` 或 `使用系统 pkg-config FFmpeg`；CMake 输出
-  `Ascend include:`/`Ascend libs:` 路径。
+- **验证**：`pkg-config --modversion libavcodec libavformat libavutil libswscale` 有输出；
+  CMake 输出 `Ascend include:`/`Ascend libs:` 路径，构建成功生成 `libvideodec-c++.so`。
 
 ### 1.3 CMake 报找不到 VisionSDK/CANN DVPP 依赖
 
@@ -90,7 +89,7 @@
   昇腾运行库 `libascendcl.so`、`libacl_dvpp_mpi.so`。
 - **处理**：`py_videodec.so` 与 `libvideodec-c++.so` 必须同目录；运行前执行
   `source scripts/env.sh`（`LD_LIBRARY_PATH` 会含产物目录、`$ASCEND_TOOLKIT_HOME/lib64`、
-  `$ASCEND_TOOLKIT_HOME/runtime/lib64`，若使用独立 FFmpeg 前缀还含其 `lib`）。
+  `$ASCEND_TOOLKIT_HOME/runtime/lib64`）。
 - **验证**：`ldd build/py_videodec.so` 无 `not found`；
   `PYTHONPATH=$PWD/build python3 -c 'import py_videodec'` 成功。
 
@@ -304,7 +303,7 @@
 ### 6.1 开了 `ASCEND_DEC_LOG` 但没输出
 
 - **排查**：
-  1. 变量名应为 `ASCEND_DEC_LOG`（不是 `SOPHON_DEC_LOG`）；
+  1. 变量名应为 `ASCEND_DEC_LOG`；
   2. `ASCEND_DEC_LOG_FILE` 的父目录必须已存在；`fopen` 失败会静默回退 stderr；
   3. 运行的 `.so` 须为本分支构建产物（旧 `.so` 不认识该变量）。
 - **处理 / 验证**：

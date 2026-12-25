@@ -39,7 +39,7 @@ ascend_decoder/
 │   ├── TEST_REPORT.md            # 测试报告（容量 / 实时性 / 限速验证）
 │   └── OPTIMIZATION.md           # 优化建议、已完成项与后续规划
 ├── scripts/
-│   └── env.sh                    # 运行环境初始化（检测可选 FFmpeg 前缀/toolkit 并导出 LD_LIBRARY_PATH/PYTHONPATH）
+│   └── env.sh                    # 运行环境初始化（检测 toolkit 并导出 LD_LIBRARY_PATH/PYTHONPATH）
 ├── skills/
 │   └── decoder-log-analysis/     # 诊断日志分析 skill（流程 + 字段口径 + 报告脚本 + 自测）
 ├── test/                         # 测试 / 压测脚本

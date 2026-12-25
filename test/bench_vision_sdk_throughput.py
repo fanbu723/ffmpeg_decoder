@@ -2,8 +2,7 @@
 # -*- coding: utf-8 -*-
 """VisionSDK VDEC（h264_visionsdk / h265_visionsdk）吞吐基准。
 
-与 test/bench_ffmpeg_throughput.py（旧 FFmpeg 插件）不同，本脚本直接链接共享解码
-核心 libvideodec-c++.so，测量「解复用 → VisionSDK VDEC → 完整 NV12 D2H」吞吐，
+本脚本直接链接共享解码核心 libvideodec-c++.so，测量「解复用 → VisionSDK VDEC → 完整 NV12 D2H」吞吐，
 并支持多设备、同步开跑、硬件 resize、D2H 前限频与 pinned 回退等 OPT-112/113/115/117
 验收场景。
 
@@ -39,35 +38,9 @@ HARNESS_DEPS = [HARNESS_SRC,
                 os.path.join(BUILD_DIR, "libvideodec-c++.so")]
 
 
-def _ffmpeg_prefix():
-    cands = [
-        os.environ.get("FFMPEG_ASCEND"),
-        os.environ.get("ASCEND_FFMPEG_PREFIX"),
-        "/app/ffmpeg-ascend",
-        os.path.join(REPO_ROOT, "temp", "ffmpeg", "build", "ffmpeg-ascend"),
-    ]
-    for cand in cands:
-        if cand and os.path.isdir(os.path.join(cand, "lib", "pkgconfig")):
-            return cand
-    return None
-
-
-def _pkg_config_env():
-    env = os.environ.copy()
-    prefix = _ffmpeg_prefix()
-    if prefix:
-        pc = os.path.join(prefix, "lib", "pkgconfig")
-        old = env.get("PKG_CONFIG_PATH", "")
-        env["PKG_CONFIG_PATH"] = pc + (":" + old if old else "")
-    return env
-
-
 def _run_libs_env():
     env = os.environ.copy()
     parts = [BUILD_DIR]
-    prefix = _ffmpeg_prefix()
-    if prefix:
-        parts.append(os.path.join(prefix, "lib"))
     toolkit = env.get("ASCEND_TOOLKIT_HOME", "/usr/local/Ascend/ascend-toolkit/latest")
     parts += [os.path.join(toolkit, "lib64"), os.path.join(toolkit, "runtime", "lib64")]
     old = env.get("LD_LIBRARY_PATH", "")
@@ -84,13 +57,12 @@ def ensure_harness(force=False):
             return HARNESS_BIN
     if not os.path.isfile(os.path.join(BUILD_DIR, "libvideodec-c++.so")):
         sys.exit("未找到 build/libvideodec-c++.so，请先执行 bash build.sh cli")
-    env = _pkg_config_env()
     modules = ["libavcodec", "libavformat", "libavutil", "libswscale"]
     try:
         cflags = subprocess.check_output(
-            ["pkg-config", "--cflags"] + modules, env=env, text=True).split()
+            ["pkg-config", "--cflags"] + modules, text=True).split()
         libs = subprocess.check_output(
-            ["pkg-config", "--libs"] + modules, env=env, text=True).split()
+            ["pkg-config", "--libs"] + modules, text=True).split()
     except Exception as exc:  # noqa: BLE001
         sys.exit("pkg-config 获取 FFmpeg 失败: %s" % exc)
     os.makedirs(BUILD_DIR, exist_ok=True)
@@ -99,7 +71,7 @@ def ensure_harness(force=False):
            + cflags + [HARNESS_SRC, "-L" + BUILD_DIR, "-lvideodec-c++"]
            + libs + ["-lpthread", "-ldl", "-Wl,-rpath," + BUILD_DIR,
                      "-o", HARNESS_BIN])
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         sys.exit("编译 bench_visionsdk 失败:\n$ %s\n%s" %
                  (" ".join(cmd), proc.stderr[-3000:]))

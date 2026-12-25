@@ -29,7 +29,7 @@ if [[ ! -x "$BIN" ]]; then
     exit 1
 fi
 
-# The decoder implementation reads ASCEND_DEC_LOG*, not SOPHON_DEC_LOG*.
+# 解码诊断使用 ASCEND_DEC_LOG* 环境变量。
 export ASCEND_DEC_LOG="${ASCEND_DEC_LOG:-frames}"
 export ASCEND_DEC_LOG_SAMPLE="${ASCEND_DEC_LOG_SAMPLE:-10}"
 export ASCEND_DEC_LOG_SLOW_MS="${ASCEND_DEC_LOG_SLOW_MS:-200}"

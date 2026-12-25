@@ -2,7 +2,7 @@
 
 - 报告日期：2026-12-22
 - 结论：**PASS**（范围内必测项全部通过，无未解决的范围内失败；skip 与未覆盖项见 §7/§9）
-- 被测版本：`ascend-ffmpeg` 分支；轮次 A 核心 `c2cfd30` / 稀疏限速 `8408e2f` / 脚本 `0d86cf9`，轮次 D `fceed6f`；轮次 B/C 为现场构建（具体提交未记录，见 §2）
+- 被测版本：历史 `ascend-ffmpeg` 分支（FFmpeg-Ascend 硬解阶段；当前 `visionsdk-ascend` 分支见 `docs/OPTIMIZATION.md`）；轮次 A 核心 `c2cfd30` / 稀疏限速 `8408e2f` / 脚本 `0d86cf9`，轮次 D `fceed6f`；轮次 B/C 为现场构建（具体提交未记录，见 §2）
 - 报告人 / 执行人：项目开发（本地与现场实跑）
 - 关联变更 / 任务：容量 / 实时性 / 出图间隔与 deadline pacing 验证
 - 关联文档：`docs/OPTIMIZATION.md`、`docs/TROUBLESHOOTING.md`、`README.md`
@@ -25,10 +25,10 @@
 
 | 轮次 | 日期 | 被测对象 | 版本 / 提交 | 范围 |
 |---|---|---|---|---|
-| A | 2026-12-15 | `py_videodec.RtspDecoder` + `test/capacity_modes.py` | 分支 `ascend-ffmpeg`；核心 `c2cfd30`；稀疏限速 `8408e2f`；测试脚本 `0d86cf9`；FFmpeg-Ascend n4.4.1 | `target_fps=2`，`decode_mode=0/1/2`，3 个 device（310P3×3），真实 RTSP，阶梯“开一路保一路”，统计硬解/软解/出帧/每 device 分布 |
+| A | 2026-12-15 | `py_videodec.RtspDecoder` + `test/capacity_modes.py` | 历史分支 `ascend-ffmpeg`；核心 `c2cfd30`；稀疏限速 `8408e2f`；测试脚本 `0d86cf9`；FFmpeg-Ascend n4.4.1 | `target_fps=2`，`decode_mode=0/1/2`，3 个 device（310P3×3），真实 RTSP，阶梯“开一路保一路”，统计硬解/软解/出帧/每 device 分布 |
 | B | 2026-12-18 | `py_videodec` + `test/probe_ascend_capacity.py capacity` | 现场构建（含诊断日志；具体提交未记录） | `target_fps=2`，`decode_mode=0`，devices 0/1，levels 8~64，`--warmup 5 --duration 30 --min-fps 1.8`，含积压判据 |
 | C | 2026-12-21 | 业务进程 46 路（`decoderFps=2`、`inferenceFps=1`） | 现场业务进程（解码器构建同 B；具体提交未记录） | 出图间隔、业务丢帧、推理链路时延分析 |
-| D | 2026-12-22 | `py_videodec` worker pacing | 分支 `ascend-ffmpeg`；`fceed6f` | 真实 RTSP 1080p25、`target_fps=2`，稳态出帧间隔 |
+| D | 2026-12-22 | `py_videodec` worker pacing | 历史分支 `ascend-ffmpeg`；`fceed6f` | 真实 RTSP 1080p25、`target_fps=2`，稳态出帧间隔 |
 
 - 命名说明：轮次 A 执行时模块名为 `py_ascend_decoder.so`，后统一更名为 `py_videodec.so`
   （C++ 库 `libvideodec-c++.so`），行为一致。
@@ -143,7 +143,7 @@ python3 test/probe_ascend_capacity.py capacity \
 
 ### 5.4 轮次 D：deadline pacing 验证
 
-前置：`bash build.sh py`；运行 `LD_LIBRARY_PATH` 含 `build/`、ffmpeg-ascend/lib 与昇腾运行库。
+前置：`bash build.sh py`；运行前 `source scripts/env.sh`（`LD_LIBRARY_PATH` 含 `build/` 与昇腾运行库）。
 测量方式：单路真实 RTSP（1920×1080@25fps），`RtspDecoder(url, 0, 5, target_fps=2, ...)`，
 连续调用 `decode_frame()` 40 次，记录相邻返回时刻差（剔除首帧后的稳态区间 n=38）。
 

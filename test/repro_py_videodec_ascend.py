@@ -61,7 +61,7 @@ for _p in (BUILD, BASE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import py_videodec  # noqa: E402  昇腾 FFmpeg 封装，与线上 decoder.py 相同
+import py_videodec  # noqa: E402  昇腾 VisionSDK VDEC 封装，与线上 decoder.py 相同
 
 
 def rewrite_url_to_proxy(url, proxy_port):
@@ -256,7 +256,7 @@ def main():
     if ok > 0 and fail == 0:
         print("结论: py_videodec 全部能打开出帧，未复现线上 500 —— 需再排查。")
     elif fail > 0:
-        print("结论: py_videodec 打开失败，已复现线上现象 → 是 py_videodec(昇腾FFmpeg) 与网关兼容问题。")
+        print("结论: py_videodec 打开失败，已复现线上现象 → 是 py_videodec(昇腾硬解) 与网关兼容问题。")
     print("=" * 64)
 
 
