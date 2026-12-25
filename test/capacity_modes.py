@@ -4,7 +4,7 @@
 多路容量测试：在固定 target_fps 下，比较 decode_mode 三档（全解 / I-P / 稀疏）
 同时可稳定硬解的路数，并给出**每个 device 的硬解/软解回退分布**。
 
-背景：昇腾插件忽略 skip_frame，decode_mode=0 与 1 在硬解上等价（都全量解 25fps），
+背景：VisionSDK VDEC 固定 IPB、忽略 skip_frame，decode_mode=0 与 1 在硬解上等价（都全量解），
 decode_mode=2 走解复用层稀疏（关键帧 + tail 个 P 帧），大幅降低 VDEC/D2H 负载。
 
 做法：阶梯“开一路保一路”（全程不释放），同一 device 各路分配递增 channel_id

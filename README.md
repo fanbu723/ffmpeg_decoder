@@ -1,7 +1,7 @@
 # ascend_decoder — 昇腾硬解码取帧工具
 
-基于 FFmpeg 的取帧工具：使用**昇腾硬件解码器**（`h264_ascend` / `h265_ascend`）解码本地视频或 RTSP 流，
-把画面保存为 JPEG 图片（按保存时刻命名），并提供 CLI、C++ 共享库、Python 模块三种产物。
+基于 **VisionSDK DVPP VDEC**（`h264_visionsdk` / `h265_visionsdk`）的昇腾硬解码取帧工具：
+解码本地视频或 RTSP 流，把画面保存为 JPEG 图片（按保存时刻命名），并提供 CLI、C++ 共享库、Python 模块三种产物。
 
 ## 快速开始
 
@@ -22,7 +22,7 @@ dec.release()
 PY
 ```
 
-运行前需设置 `LD_LIBRARY_PATH`（ffmpeg-ascend lib 与昇腾运行库），并确保
+运行前需设置 `LD_LIBRARY_PATH`（昇腾运行库及可选依赖前缀），并确保
 `libvideodec-c++.so` 与可执行文件/`py_videodec.so` 同目录或可被加载；详见
 [`docs/USAGE.md`](docs/USAGE.md)「运行环境」。
 
@@ -32,13 +32,13 @@ PY
 - 低延迟拉流、后台最新帧槽、`target_fps` 固定到期节拍限速
 - 解码帧型与解复用层稀疏解码（`decode_mode` / `sparse_tail`）
 - JSONL 诊断日志 `ASCEND_DEC_LOG` 与离线分析 skill
-- 图片按保存时刻命名；JPEG 输出使用 FFmpeg 内置 `mjpeg` 编码器
+- 图片按保存时刻命名（JPEG 输出）
 
 ## 文档导航
 
 | 文档 | 内容 |
 |---|---|
-| [`docs/USAGE.md`](docs/USAGE.md) | 依赖与构建、FFmpeg-Ascend 编译、CLI 参数、C++ / Python API、部署、环境变量、测试与探针脚本 |
+| [`docs/USAGE.md`](docs/USAGE.md) | 依赖与构建、CLI 参数、C++ / Python API、部署、环境变量、测试与探针脚本 |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 工作原理、项目结构、多路并发与重连、稀疏解码、出帧完整性 |
 | [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) | `ASCEND_DEC_LOG` 开关、字段口径、判读速查与离线分析 |
 | [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | 故障排查（症状 → 原因 → 处理 → 验证） |
@@ -49,9 +49,8 @@ PY
 
 - `include/`、`src/`：共享解码核心、CLI 与 pybind11 模块（产物输出到 `build/`）
 - `test/`：多路压测、容量/延迟探针与现场复现脚本
-- `scripts/env.sh`：运行环境初始化（检测昇腾 FFmpeg / toolkit，导出 `LD_LIBRARY_PATH`、`PYTHONPATH`）
+- `scripts/env.sh`：运行环境初始化（检测可选依赖前缀 / toolkit，导出 `LD_LIBRARY_PATH`、`PYTHONPATH`）
 - `skills/decoder-log-analysis/`：诊断日志分析 skill
-- `ffmpeg/ffmpeg_build.ascend.sh`：昇腾官方 FFmpeg 编译脚本
 - `docs/`：详细文档（见「文档导航」）
 
 依赖与完整构建方式见 [`docs/USAGE.md`](docs/USAGE.md)；完整目录结构见

@@ -5,21 +5,34 @@
 
 ## 现状快照
 
-- 最后更新：2026-12-23
-- 分析范围：`ascend-ffmpeg` 分支全量（`src/`、`include/`、`test/`、`skills/`、`docs/`、`scripts/`、`build.sh`、`CMakeLists.txt`）
+- 最后更新：2026-12-25
+- 分析范围：`visionsdk-ascend` 分支全量（`src/`、`include/`、`test/`、`skills/`、`docs/`、`scripts/`、`build.sh`、`CMakeLists.txt`）
 - 结构说明：`docs/ARCHITECTURE.md`「项目结构」（README 只保留概览、快速开始与文档导航）
 - 基线命令与结果：
-  - `bash build.sh cli`：通过（exit 0；产物 `build/ascend_decoder`、`build/libvideodec-c++.so`）
-  - `bash build.sh py`：通过（exit 0；产物 `build/py_videodec.so`）
-  - `SAMPLE_MP4=/tmp/sample_smoke.mp4 python3 -m pytest test/test_decoder_smoke.py -q`：2 passed；未设 `SAMPLE_MP4` 时 2 skipped
+  - `bash build.sh all`：通过（CLI / `libvideodec-c++.so` / `py_videodec.so`；硬解为 `h264_visionsdk`/`h265_visionsdk`）
+  - `SAMPLE_MP4=temp/test_1080p25_30s.mp4 python3 -m pytest test/test_decoder_smoke.py -q`：2 passed（auto 硬解 + `--sw` 软解均 750 帧）
   - `python3 -m pytest skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py -q`：2 passed
   - `source scripts/env.sh && ldd build/py_videodec.so | grep -c "not found"`：0
-  - `python3 -m py_compile test/probe_ascend_capacity.py test/probe_hw_concurrency.py test/decoder_utils.py test/capacity_modes.py test/test_decoder_smoke.py`：通过
+  - 吞吐基线（VisionSDK `h265_visionsdk`，0/1 双芯，64 路同步 5s 窗口，pinned D2H）：1080p **6587.7 fps / 20.49 GB/s**；16 路同口径 **6330.4 fps / 19.69 GB/s**
+  - 优化后对比：同一 64 路 0/1 场景，`--no-pinned` pageable 为 **995.3 fps / 3.10 GB/s**，pinned 为 **6587.7 fps / 20.49 GB/s**（6.6×，基线 1034 fps 的 6.4×）
+  - resize 基准（16 路 0/1，3s 窗口）：1080p 原生 **6330.4 fps / 19.69 GB/s**；1280x720 **7927.7 fps / 10.96 GB/s**（1.38MB/帧）；640x360 **8196.0 fps / 2.83 GB/s**（0.35MB/帧）
+  - 设备侧 JPEG（16 路 0/1，3s 窗口，`--device-jpeg --jpeg-quality 90`）：**3320.4 fps / 0.42 GB/s**，平均 **126134 B/帧**（相对 3.11MB 约 **24.7×** 回传下降）
+  - 跨卡基准（64 路 1080p，5s 窗口）：0/1 同卡 **6587.7 fps / 20.49 GB/s**；0/2 跨卡 **9247.9 fps / 28.76 GB/s**（约 1.40×）
+  - 通道创建探测：`test/probe_vdec_channels.py --devices 0,1 --channels 256` 结果 dev0 **256/256**，dev1 **250/256**（`SYS_NOT_READY` 残留通道 7/13/14/33/37/51，非芯片上限）
+  - `python3 -m pytest skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py -q`：2 passed
+  - `python3 -m py_compile test/bench_vision_sdk_throughput.py test/probe_vdec_channels.py test/probe_ascend_capacity.py test/probe_hw_concurrency.py test/decoder_utils.py test/capacity_modes.py test/test_decoder_smoke.py`：通过
   - `git diff --check`：通过
 - 已知约束与风险：
   - 无 CI；`test/test_decoder_smoke.py` 为可选本地样本（`SAMPLE_MP4`）冒烟用例，其余 `test/` 为手动 CLI 脚本。
-  - 运行需 `LD_LIBRARY_PATH` 同时包含 ffmpeg-ascend 与昇腾运行库（可用 `source scripts/env.sh` 初始化），否则会误退系统 FFmpeg 软解。
+  - 运行需 `LD_LIBRARY_PATH` 包含昇腾运行库（`libascendcl`、`libacl_dvpp_mpi`；可用 `source scripts/env.sh` 初始化），否则硬解初始化失败回退软解。
   - 容量上限受源端 RTSP 会话数影响（见 `docs/TEST_REPORT.md`）。
+  - Host 回传瓶颈已通过 pinned host buffer + 单次连续 D2H 缓解；1080p 64 路有效回传约 20.5 GB/s，仍受 0/1 同卡共享链路上限约束（跨卡 0/2 可再提升约 1.4×）。
+  - 设备侧 JPEGE 输出为 limited-range YUV 编码，相比 FFmpeg swscale→MJPEG 路径存在全范围/有限范围差异（PSNR 约 19.6~24dB，抽帧目视一致）；追求逐像素一致或全范围输出时暂用默认 host JPEG 路径。
+  - 310P3 0/1 两颗芯片位于同一张 Atlas 300I Duo 卡（Bus-Id `0000:81:00.0`），设备 2 位于另一张卡（`0000:84:00.0`）；0/1 共享回传链路。
+  - 310P3 每芯片 256 个 `channel_id`（0..255，与 JPEGD 共用）；当前 dev1 存在少量 `SYS_NOT_READY` 残留通道（7/13/14/33/37/51），自动找空闲通道会跳过并继续查找。
+  - `decode_mode=1/2` 的 VDEC 侧参数固定为 IPB（与 VisionSDK/FFmpeg-Ascend 一致），稀疏降载在解复用层实现。
+  - 设备侧 JPEG 需要每个硬解实例额外占用一个 VENC channel；默认关闭，CLI 用 `--device-jpeg` 开启，初始化失败自动回退 host NV12 路径。
+  - 多路硬解/软解共存时，`target_fps>0` 的低频选帧仅在硬解路径生效（软解仍由 worker pacing 限速）。
   - `build/`、`temp/`、`logs/`、`.cache/`、`.zed/` 已忽略；`temp/rtsp_url` 含凭据，不入库。
 
 ## 优化项
@@ -109,7 +122,7 @@
 - 状态：`proposed`
 - 优先级：P2
 - 类别：性能（可靠性）
-- 证据：`docs/TROUBLESHOOTING.md` 5.3：同进程多实例都用默认 `channel_id=0` 时，
+- 证据：`docs/TROUBLESHOOTING.md` 5.3：同进程多实例复用同一 `channel_id` 时，
   `release()` 偶发等 `eos_sema` 超时并打印 `Decode sem_timewait = -1`；
   `src/decoder.cpp` 中无对应 drain/超时处理。
 - 问题与影响：多路默认 channel 场景下释放可能卡顿；目前仅靠“每路唯一 `channel_id`”规避。
@@ -139,6 +152,226 @@
 - 涉及路径：`docs/USAGE.md`、`test/probe_hw_concurrency.py`、`test/probe_ascend_capacity.py`
 - 发现日期：2026-12-22
 
+### OPT-112 使用 pinned host buffer + 单次连续 D2H（消除 pageable 回传瓶颈）
+
+- 状态：`done`
+- 优先级：P0
+- 类别：性能（Host 回传 / 内存）
+- 证据：`src/vision_sdk_vdec.cpp` 的 worker 当前在每帧取帧后用
+  `av_frame_get_buffer()` 分配 pageable host `AVFrame`，并对 Y/UV 平面执行两次
+  `aclrtMemcpy(..., ACL_MEMCPY_DEVICE_TO_HOST)`；1080p 每帧约 3.11MB。
+  裸拷贝实测：pageable `malloc` → 1.36 GB/s，`aclrtMallocHost` pinned → 17.92 GB/s（约 13×）；
+  解码路径 1080p 64 路同步 5s 约 1034 fps / 3.22 GB/s，720p 2467 fps / 1.38MB ≈ 3.41 GB/s，
+  同时 VDEC 利用率仅 9%/7%、CPU 约 3.7%，说明当前瓶颈是 pageable host 回传路径而非物理 VDEC 算力。
+- 问题与影响：每帧完整 NV12 D2H 是当前吞吐主瓶颈；pageable 内存还会引入驱动 staging copy，
+  导致多路/双芯无法按硬件能力扩展，且低帧率场景也会为每帧付出回传成本。
+- 建议：
+  1. worker 取帧时改用 `aclrtMallocHost` 分配 pinned host buffer，通过 `av_buffer_create` +
+     自定义释放回调 `aclrtFreeHost` 挂到 `AVFrame::buf[0]`，手动设置 `data/linesize`；
+  2. 设备侧帧为连续 NV12 时，用**一次 `aclrtMemcpy`** 拷完整 `width_stride * height_stride * 3 / 2`，
+     替代当前 Y/UV 两次拷贝；
+  3. 增加 pinned buffer pool/ring 复用，避免每帧 `aclrtMallocHost`/`aclrtFreeHost` 开销；
+  4. 可选用 `aclrtMemcpyAsync` + stream 双缓冲 overlap，同时保留环境变量/配置回退到 pageable 路径。
+  保持 `include/decoder.h` 公共接口、CLI、Python API 不变。
+- 验收标准与验证命令：`bash build.sh all` 通过；
+  `SAMPLE_MP4=temp/test_1080p25_30s.mp4 python3 -m pytest test/test_decoder_smoke.py -q` 2 passed；
+  同口径 64 路 1080p 同步 5s 聚合 fps 相对基线（约 1034 fps）≥ 2×，并记录实际 D2H 带宽与
+  VDEC/CPU 利用率；前 10 帧 JPEG 与基线 MD5 一致；无通道泄漏/关闭异常；
+  `aclrtMallocHost` 失败时可回退 pageable 且不崩溃。
+- 完成结果：
+  1. `worker_loop()` 改为 pinned host buffer + 单次连续 NV12 D2H，通过 `av_buffer_create` + 自定义回调归还缓冲池；
+  2. 新增进程级 pinned buffer pool（按 device 复用，默认上限 64MB，`PY_VIDEODEC_PINNED_POOL_MB` 可调，`0`=不复用）；
+     `PY_VIDEODEC_D2H_PINNED=0` 回退原 pageable `av_frame_get_buffer` 路径；
+  3. `close()` 先 `clear_queue()` 再销毁 VDEC/VENC 通道与 ACL context；实测 context 销毁后
+     `aclrtFreeHost` 也返回 0，但正常路径会在 context 有效时释放；
+  4. 64 路 0/1 1080p 同步 5s：pinned **6587.7 fps / 20.49 GB/s**，同口径 `--no-pinned` pageable
+     **995.3 fps / 3.10 GB/s**（6.6×）；相对 1034 fps 基线约 6.4×；`time -f` 实测 CPU ~690%（16 路 ~340%）；
+     `npu-smi` 的 AICore 指标不反映 VDEC 利用率（见 USAGE 探针说明）；
+  5. 前 10 帧 JPEG 与 `--sw` 基线 MD5 一致（`7ffa733a...`）；Python 连续创建/释放 10~20 次正常、
+     RSS ~880MB 稳定（无持续增长）；
+  6. 验证命令：`python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4
+     --devices 0,1 --parallel 64 --window 5`（加 `--no-pinned` 对比）；
+     `SAMPLE_MP4=temp/test_1080p25_30s.mp4 python3 -m pytest test/test_decoder_smoke.py -q` 2 passed。
+  未做项：`aclrtMemcpyAsync` + stream 双缓冲 overlap 保留为后续可选优化（当前已不再是主瓶颈）。
+- 风险与回滚：pinned 内存释放涉及线程/ACL context 与帧生命周期，需确认 `aclrtFreeHost` 调用时机；
+  通过回退开关保留原 pageable 实现，按需回滚。
+- 涉及路径：`src/vision_sdk_vdec.cpp`、`src/vision_sdk_vdec.h`、`test/`、`docs/`
+- 发现日期：2026-12-25
+
+### OPT-113 VDEC/VPC 预缩放或裁剪，减少每帧 D2H 字节数
+
+- 状态：`done`
+- 优先级：P1
+- 类别：性能（带宽 / 分辨率）
+- 证据：当前 `VisionSdkVdec::send_packet()` 传给 `hi_mpi_vdec_send_stream` 的
+  `hi_vdec_pic_info.width/height` 为 0（不缩放）；1080p → 720p 的 D2H 字节从 3.11MB 降到 1.38MB，
+  实测 720p 吞吐 2467 fps 约为 1080p 1034 fps 的 2.4 倍；360p（0.35MB）达到约 4775 fps，
+  此时有效带宽降到 1.65 GB/s，说明回传量下降后开始撞到每帧/通道/进程上限。
+- 问题与影响：很多下游只需要 720p/360p、局部 ROI 或固定输入尺寸，却回传完整 1080p NV12；
+  单纯增加路数无法突破回传瓶颈。
+- 建议：在保持默认输出尺寸不变的前提下，增加可选的解码输出尺寸/ROI 配置
+  （VDEC `resize` 或设备侧 VPC crop/resize），按 VDEC 对齐要求（宽 16 / 高 2，范围 128..4096）
+  输出缩小后的帧再 D2H；CLI/Python 可选择输出尺寸，默认仍为输入原分辨率。
+- 验收标准与验证命令：1080p 输入配置 720p/360p 输出时，`src_width/src_height`、
+  `AVFrame` 宽高与输出帧数正确；D2H 字节数按目标帧大小下降，吞吐提升；
+  默认配置下 `test_decoder_smoke.py` 输出与当前一致；非法/非对齐尺寸有明确报错。
+- 完成结果：
+  1. `VisionSdkVdec::open()` 新增 `out_width/out_height`，在 `send_packet` 中设置
+     `hi_vdec_pic_info.width/height` 并按其对齐 stride 分配 picture buffer；校验宽 16/高 2 对齐、128..4096；
+  2. `VideoDecoder::set_output_size(w,h)` 接入：满足对齐时硬解走 VDEC resize，否则保留原分辨率 +
+     swscale（兼容旧调用方）；`PY_VIDEODEC_VDEC_RESIZE=0` 可禁用硬 resize；
+  3. Python `output_width/output_height` 自动走硬 resize；CLI 新增 `--resize WxH`（非法/非对齐明确报错）；
+     worker 区分显示宽高（`AVFrame.width/height`）与 stride（`linesize`/D2H 字节数）；
+  4. 实测 16 路 0/1 3s 窗口：1080p 原生 **6330.4 fps / 19.69 GB/s**；1280x720 **7927.7 fps / 10.96 GB/s**
+     （1.38MB/帧）；640x360 **8196.0 fps / 2.83 GB/s**（0.35MB/帧）；输出 `AVFrame`/JPEG 尺寸分别
+     校验为 1280x720 / 640x360；
+  5. 验证命令：`python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4
+     --devices 0,1 --parallel 16 --window 3 --resize 1280x720`；默认配置 smoke 2 passed。
+- 风险与回滚：缩放会改变输出分辨率，需确保调用方明确选择；默认关闭即可回滚，
+  并注意 VDEC resize 与编码 profile/参考帧链的兼容性。
+- 涉及路径：`src/vision_sdk_vdec.cpp`、`src/decoder.cpp`、`include/decoder.h`、CLI/Python 绑定、`test/`
+- 发现日期：2026-12-25
+
+### OPT-114 设备侧 JPEG 编码 / 推理零拷贝路径
+
+- 状态：`partial`
+- 优先级：P1
+- 类别：架构 / 性能（避免整帧 D2H）
+- 证据：CLI 的 `save_frame()` 目前先由解码核心回传完整 host NV12，再用 `swscale` 转码、
+  FFmpeg 内置 MJPEG 编码后写盘；Python 路径也要回传 host NV12 再转 BGR。
+  1080p 每帧 3.11MB，1k fps 已消耗约 3.2GB/s 回传；设备侧能力（VPC 色彩转换/缩放、JPEGE、
+  NPU 推理）尚未利用。
+- 问题与影响：即使最终只需要一张 JPEG 或一个检测结果，也要搬运整帧原始 NV12；
+  回传字节数比压缩结果高 1~2 个数量级，带宽利用率低。
+- 建议：
+  1. CLI 存图路径增加设备侧 VPC → JPEGE 选项，D2H 只回传压缩 JPEG 字节；
+  2. AI/推理场景增加设备侧帧回调/句柄接口（沿用 `AV_PIX_FMT_ASCEND`/设备地址或新适配层），
+     让 ACL/MindSpore/VisionSDK 直接在设备侧消费解码帧，回传检测结果；
+  3. 保持现有 host `AVFrame` 路径为默认/回退，不破坏 `include/decoder.h` 现有调用方。
+- 验收标准与验证命令：JPEG 路径单帧 D2H 字节数相对 NV12 明显下降（目标 ≥5×，以实测压缩比记录），
+  输出图片与当前路径可比（尺寸/PSNR/抽帧人工检查）；零拷贝推理路径不产生整帧 D2H；
+  `bash build.sh all`、`test/test_decoder_smoke.py` 通过，默认 host 路径行为不变。
+- 完成结果（CLI 设备侧 JPEG 已落地；推理零拷贝仍待下游接入）：
+  1. `VisionSdkVdec` 新增可选设备侧 JPEGE 通道：VDEC 帧直接送 `hi_mpi_venc_send_frame`，
+     仅 D2H 压缩 JPEG 字节（`AVFrame::data[0]`，`format=AV_PIX_FMT_NONE`，`pkt_size`=字节数）；
+     VENC `buf_size` 需按 16 对齐尺寸估算（1080 按 1088 行），`set_jpeg_param` 需先 `get_jpeg_param`；
+  2. `VideoDecoder::set_device_jpeg(bool, quality)` + `output_is_jpeg()`；CLI 新增
+     `--device-jpeg --jpeg-quality <1-99>`（需硬解，失败/软解自动回退 host NV12 + FFmpeg MJPEG）；
+     默认关闭，`include/decoder.h` 既有调用方与 Python API 不变；
+  3. 实测（16 路 0/1 3s 窗口，q=90）：**3320.4 fps / 0.42 GB/s**，平均 **126134 B/帧**（相对 3.11MB
+     约 **24.7×** 回传下降）；输出 JPEG 为 1920x1080/1280x720 合法图片，抽帧目视与 host 路径一致；
+     已知差异：JPEGE 输出为 limited-range YUV，相比 swscale→MJPEG 有 ~14 级色阶偏移（PSNR ~19.6~24dB），
+     需要逐像素一致时用默认 host 路径；
+  4. 验证命令：`bash build.sh cli`；`./build/ascend_decoder -i temp/test_1080p25_30s.mp4 -o /tmp/dj
+     -f 0 -n 10 --device-jpeg`；`python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4
+     --devices 0,1 --parallel 16 --window 3 --device-jpeg --json`；
+  5. 未完成：AI/推理零拷贝路径需要设备侧帧句柄/回调接口及下游消费方（ACL/MindSpore/VisionSDK），
+     当前无推理消费者与接口约束，保留为后续项（OPT-114b）：需提供 device frame handle 并验证不产生整帧 D2H。
+- 风险与回滚：设备侧编码/推理涉及额外通道与资源竞争（JPEGE 与 VDEC 通道/内存），
+  需要做通道释放与多路回归；以可选开关接入，失败回退原 host 路径。
+- 涉及路径：`src/ascend_decoder.cpp`、`include/decoder.h`、`src/decoder.cpp`、`src/vision_sdk_vdec.cpp/.h`、
+  `src/py_ascend_decoder_bind.cpp`、`test/`
+- 发现日期：2026-12-25
+
+### OPT-115 低频取帧在 D2H 前跳过不需要的输出帧
+
+- 状态：`done`
+- 优先级：P2
+- 类别：性能（回传 / 低频场景）
+- 证据：`src/py_ascend_decoder_bind.cpp` 的后台线程全速调用 `decoder_->read_frame()`，
+  `worker_max_fps_`（`target_fps`）只限制转换/发布到最新帧槽；而 `VisionSdkVdec::worker_loop()`
+  在每次 `hi_mpi_vdec_get_frame` 后都立即执行完整 NV12 D2H。
+  因此 `target_fps=2` 等低频取帧场景仍为 25fps 帧率付出全部 D2H；`stream.need_display`/
+  VDEC `skipInterval` 目前未被利用。
+- 问题与影响：低频业务（2fps、关键帧）回传浪费与全速一样，成倍挤占共享回传带宽，
+  46/60 路场景上层只取低频帧但底层仍搬运全部帧。
+- 建议：在解码核心中增加按 `target_fps`/时间戳的输出帧选择：
+  - 送包时将不需要输出的帧标为 `stream.need_display = HI_FALSE`（或使用 VDEC skipInterval），
+    worker 对 `need_display == HI_FALSE` 的帧不执行 D2H，仅释放设备帧；
+  - 保留参考帧链与关键帧；解复用层稀疏仍用于从源头减少解码负载；
+  - 默认行为保持全帧输出，可配置开关与 `target_fps` 联动。
+- 验收标准与验证命令：`target_fps=2` 单路 25fps 样本时，D2H 帧数/字节降到约 2fps 对应量级
+  （目标 ≤ 1/10 全帧回传量），`decode_frame()` 输出节奏仍约 500ms，无丢关键帧/花屏；
+  全量 `decode_mode=0` 输出帧数不变，`test_decoder_smoke.py` 通过。
+- 完成结果：
+  1. `VisionSdkVdec::send_packet(pkt, display)` 按 `display` 设 `need_display`；`VideoDecoder::set_display_fps(fps)`
+     按包 PTS/time_base 计算显示间隔，在 `read_frame()` 送包前决定 `display`；worker 对
+     `need_display=HI_FALSE` 帧释放设备帧、不做 D2H；
+  2. Python 构造参数 `target_fps>0` 且硬解（且非 `only_key_frame`、非 `decode_mode=2`）时自动启用；
+     worker 在其生效期间关闭双重 pacing，避免两套节拍叠加把输出砍半；软解仍走 worker pacing；
+     CLI 新增 `--decode-fps <fps>`；默认 `0` 全帧输出不变；
+  3. 实测 30s/750 帧 1080p 样本：默认返回 750 帧；`--display-fps 2` 返回 **60 帧**
+     （D2H 帧数/字节降至 1/12.5，接近 2fps×30s 预期），`--decode-fps 2` CLI 同结果；
+  4. 验证命令：`./build/ascend_decoder -i temp/test_1080p25_30s.mp4 -o /tmp/f2 -f 0 --decode-fps 2`
+     应保存 ~60 张；`python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4
+     --devices 0 --parallel 1 --window 0 --loops 1 --display-fps 2 --json` 应 `frames≈60`；
+     默认 smoke 2 passed。
+- 风险与回滚：跳过显示帧不能破坏 H.264/H.265 参考链，需覆盖 B 帧/GOP 场景；
+  通过开关默认关闭，逐项回退。
+- 涉及路径：`src/vision_sdk_vdec.cpp/.h`、`src/decoder.cpp`、`src/py_ascend_decoder_bind.cpp`、`test/`
+- 发现日期：2026-12-25
+
+### OPT-116 固化 VisionSDK 吞吐/通道基准脚本与回归数据
+
+- 状态：`done`
+- 优先级：P2
+- 类别：测试与验证
+- 证据：本次吞吐/通道数据来自临时 `/tmp` 基准程序与手工同步驱动；仓库现有
+  `test/bench_ffmpeg_throughput.py` 测的是 FFmpeg CLI（旧 h265_ascend 插件），未覆盖
+  `h265_visionsdk` 路径，也无固定命令复现 0/1 芯片的上限、D2H 带宽和通道探测数据。
+- 问题与影响：OPT-112/113/114/115 的收益无法在仓库内自动回归，容易再次出现口径不一致
+  （例如 pageable/pinned、同步窗口/启动错峰、0/1 单卡共享带宽）。
+- 建议：新增仓库内基准脚本（如 `test/bench_vision_sdk_throughput.py` + 小型 C++ harness）：
+  支持 `--devices 0,1`、并行路数、同步 barrier、固定窗口/全文件、分辨率/输出尺寸、
+  pinned 开关、`--json`；输出总/每芯片 fps、有效 D2H GB/s、worker 错误和各通道创建统计；
+  并补一个轻量通道上限探针记录每芯片成功通道数/泄漏通道提示。
+- 验收标准与验证命令：仓库内一条命令可复现 1080p/720p/360p 与 0/1 单/双芯结果；
+  `--json` 字段包含 `fps/total_frames/elapsed/by_device/d2h_bytes_per_s/errors`；
+  无残留进程/通道，结果记录到 `docs/TEST_REPORT.md` 或本文件变更记录。
+- 完成结果：
+  1. 新增 `test/bench_visionsdk.cpp`（单 worker 同步门 + 固定 window/loops + `--output`/`--display-fps`/
+     `--device-jpeg`/`--json`）与 `test/bench_vision_sdk_throughput.py`（按设备轮询启 worker、ready/go
+     同步、自动编译 harness、JSON 汇总 `fps/total_frames/elapsed/by_device/d2h_bytes_per_s/errors`）；
+  2. 新增 `test/probe_vdec_channels.cpp/.py` 轻量通道上限/泄漏探针：dev0 256/256，dev1 250/256，
+     定位 dev1 残留/异常通道 7/13/14/33/37/51（`HI_ERR_VDEC_SYS_NOT_READY`）；同时修复
+     `VisionSdkVdec::create_channel` 遇到该错误提前 break 的问题（现跳过继续找空闲通道）；
+  3. 回归数据：1080p/720p/360p、0/1 单/双芯、pinned/pageable、跨卡 0/2 均可一条命令复现，
+     具体数值见本文件「现状快照」与 OPT-112/113/114/117 完成结果；
+  4. 验证命令：
+     `python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4 --devices 0,1 --parallel 64 --window 5`；
+     `python3 test/probe_vdec_channels.py --devices 0,1 --channels 256 --json`；
+     `python3 -m py_compile test/bench_vision_sdk_throughput.py test/probe_vdec_channels.py` 通过。
+     注意：harness 依赖 `include/decoder.h` 与 `build/libvideodec-c++.so` 的 mtime，头文件/库变更会自动重编。
+- 风险与回滚：仅新增测试/基准脚本，不影响运行时；删除脚本即可回滚。
+- 涉及路径：`test/`、`docs/TEST_REPORT.md`、`docs/OPTIMIZATION.md`
+- 发现日期：2026-12-25
+
+### OPT-117 验证跨卡/跨 PCIe 链路扩展（0+2）
+
+- 状态：`done`
+- 优先级：P3
+- 类别：部署 / 容量扩展
+- 证据：0/1 两颗 310P3 位于同一张 Atlas 300I Duo（同 Bus-Id `0000:81:00.0`），
+  64 路单芯约 1011 fps、128 路双芯约 988 fps，回传带宽均约 3.1GB/s；
+  本机还有设备 2（另一张卡，Bus-Id `0000:84:00.0`）。
+- 问题与影响：当前 0/1 路数扩展已被共享回传链路限制；仅在同一张卡上加流不能提升总吞吐。
+- 建议：在 OPT-112/113 降低单帧回传量后，用同一基准验证 `devices 0,2`（跨卡）与 `0,1`
+  （同卡）的聚合差异，确认跨卡是否能按卡线性扩展；部署按卡/PCIe 拓扑分配流。
+- 验收标准与验证命令：同一同步窗口下输出 `0,1` 与 `0,2` 的总 fps、每卡 fps、D2H GB/s；
+  记录拓扑/带宽约束；不改变现有设备 0/1 默认行为。
+- 完成结果：
+  1. 64 路 1080p 同步 5s 窗口：0/1 同卡（Bus-Id `0000:81:00.0`）**6587.7 fps / 20.49 GB/s**
+     （dev0 3779.2 / dev1 2882.6 fps）；0/2 跨卡（dev2 `0000:84:00.0`）**9247.9 fps / 28.76 GB/s**
+     （dev0 5330.0 / dev2 3932.8 fps），约 **1.40×**；
+  2. 跨卡提升明显但未到 2×：单卡当前约 12~17 GB/s 级，跨卡仍需 32+ 路/卡才能接近上限，
+     且 0/2 中 dev2 通道/资源较 dev0 少；部署按卡/PCIe 拓扑分配流（不要把全部流堆在同卡两颗芯片）；
+  3. 验证命令：`python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4
+     --devices 0,2 --parallel 64 --window 5`（与 `--devices 0,1` 同口径对比）；
+  4. 拓扑记录：`npu-smi info` 显示 0/1 位于 NPU 32768（同 Bus-Id），2 位于 NPU 32896（另一 Bus-Id）。
+- 风险与回滚：仅验证与部署建议，不改默认设备选择；无运行时回滚风险。
+- 涉及路径：`test/`、`docs/OPTIMIZATION.md`
+- 发现日期：2026-12-25
+
 ## 已完成 / 已否决
 
 | 编号 | 结果 | 证据或原因 | 日期 |
@@ -158,12 +391,24 @@
 | OPT-107 容量/延迟探针与批量开流工具 | done | `probe_ascend_capacity.py`、`decoder_utils.py`、`--url` 文件模式可用 | 2026-12-22 |
 | OPT-108 worker deadline pacing | done | 真实 RTSP 1080p25、`target_fps=2` 稳态均值 522.5 → 500.7ms（>600ms=0） | 2026-12-22 |
 | OPT-109 `optimization-roadmap.md` 合并入本文件并删除 | done | 历史对比、已完成项与有证据的后续项已收敛到本文件与 `docs/TROUBLESHOOTING.md`；无证据的未来设想不保留（避免空泛建议）；同时避免维护两份优化文档 | 2026-12-22 |
-| OPT-110 包级丢 B 帧降载方案 | rejected | 盒子插件对 `skip_frame` 的行为与宿主源码不同，且解复用层稀疏已覆盖降载需求（见 `docs/TROUBLESHOOTING.md` 3.2） | 2026-12-15 |
+| OPT-110 包级丢 B 帧降载方案 | rejected | VisionSDK VDEC 固定 IPB、对 `skip_frame` 的行为与软解不同，且解复用层稀疏已覆盖降载需求（见 `docs/TROUBLESHOOTING.md` 3.2） | 2026-12-15 |
 | OPT-111 测试报告与证据合并为 `docs/TEST_REPORT.md` | done | 原 `test-report-fps2-capacity.md` 与 `test-evidence/capacity-fps2-results.txt` 内容已并入；原文件删除 | 2026-12-22 |
+| OPT-112 pinned host buffer + 单次连续 D2H + 池化 | done | 64 路 0/1 1080p：pinned 6587.7 fps / 20.49 GB/s vs pageable 995.3 fps / 3.10 GB/s（6.6×）；MD5 与基线一致；`PY_VIDEODEC_D2H_PINNED=0` 可回退 | 2026-12-25 |
+| OPT-113 VDEC 硬件 resize | done | 16 路 0/1：1080p 6330.4 fps / 19.69 GB/s；720p 7927.7 fps / 10.96 GB/s；360p 8196.0 fps / 2.83 GB/s；输出尺寸正确，`--resize` 非对齐报错 | 2026-12-25 |
+| OPT-114 设备侧 JPEGE / 推理零拷贝 | partial | CLI `--device-jpeg` 已落地：16 路 0/1 3320.4 fps / 0.42 GB/s，平均 126134 B/帧（约 24.7× 回传下降），图像合法；推理零拷贝（OPT-114b）待设备帧句柄/下游接入 | 2026-12-25 |
+| OPT-115 D2H 前按 target_fps 选帧 | done | 30s/750 帧样本 `display_fps=2` 返回 60 帧（1/12.5 回传）；CLI `--decode-fps` 与 Python `target_fps` 接入；默认 0 全帧不变 | 2026-12-25 |
+| OPT-116 VisionSDK 吞吐/通道基准脚本 | done | 新增 `test/bench_vision_sdk_throughput.py` + `test/bench_visionsdk.cpp`、`test/probe_vdec_channels.py/.cpp`；JSON 字段齐全；修复 dev1 SYS_NOT_READY 通道跳过 | 2026-12-25 |
+| OPT-117 跨卡 0/2 扩展验证 | done | 64 路 1080p：0/1 同卡 6587.7 fps / 20.49 GB/s；0/2 跨卡 9247.9 fps / 28.76 GB/s（约 1.40×），拓扑已记录 | 2026-12-25 |
 
 ## 待确认问题
 
 - `Decode sem_timewait = -1`（OPT-005）是否安排实机验证与修复排期。
+- OPT-114b：设备侧推理零拷贝需要设备帧句柄/回调接口及下游（ACL/MindSpore/VisionSDK）消费方，
+  待明确目标模型/框架接口后排期。
+- 设备侧 JPEGE 输出为 limited-range YUV，与 swscale 全范围路径存在色阶差（PSNR ~19.6~24dB）；
+  是否需要 VPC range 转换以达到逐像素一致待确认。
+- dev1 仍存在 6 个 `SYS_NOT_READY` 残留通道（7/13/14/33/37/51）；是否需要维护窗口重启/重置驱动清理，
+  或统一改用高位 `channel_id`（自动找空闲通道已能跳过）。
 
 ## 变更记录
 
@@ -173,6 +418,8 @@
 | 2026-12-22 | 测试报告与证据合并为 `docs/TEST_REPORT.md`，删除旧报告与 `test-evidence/` | `docs/` 文档合并完成 |
 | 2026-12-22 | README 精简；详细内容拆到 `docs/USAGE.md`、`docs/ARCHITECTURE.md`、`docs/DIAGNOSTICS.md` | `git diff --check`、文档链接检查、skill pytest、py_compile、`bash build.sh cli/py` 通过 |
 | 2026-12-23 | 完成 OPT-001/002/003/004/006；新增冒烟测试与 `scripts/env.sh`，同步探针文档与定位 | `bash build.sh cli/py`、`test_decoder_smoke` 2 passed（未设样本 2 skipped）、skill pytest 2 passed、`source scripts/env.sh` 后 `ldd` 无 `not found`、`py_compile`、`git diff --check` 均通过 |
+| 2026-12-25 | 补充 VisionSDK 分支现状、0/1 双芯吞吐/D2H/通道实测，并登记后续 OPT-112~117（pinned D2H、VDEC/VPC resize、设备侧 JPEG/推理、D2H 前跳帧、吞吐基准、跨卡扩展） | 基于 2026-12-25 实测；`git diff --check` 通过 |
+| 2026-12-25 | 完成 OPT-112/113/115/116/117 与 OPT-114 CLI 设备侧 JPEG；新增 pinned 池/回退、VDEC resize、`--decode-fps`、`--device-jpeg`、吞吐/通道基准脚本；修复 dev1 SYS_NOT_READY 通道自动跳过 | `bash build.sh all` 通过；`test_decoder_smoke` 2 passed；skill pytest 2 passed；`py_compile`、`git diff --check` 通过；bench 基线/对比/跨卡数据见现状快照 |
 
 ## 附：开发与提交约定
 

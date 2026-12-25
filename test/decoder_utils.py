@@ -9,9 +9,10 @@ open_many(): 并行创建多路 RtspDecoder。
 RtspDecoder 构造期已释放 GIL，所以用线程并发构造可以线性加速：
 实测（sophon 分支 16 路）顺序 15.5s → 并发 1.0s（约 15×）。
 
-昇腾多路硬解必须给同一 device 上的每路分配互不相同的 channel_id（见 README
-「多路硬解必须设 channel_id」）。因此本函数默认 channel_id="auto"：按
-device 分组从 0 起递增分配；也可显式传整数、列表或 -1（交插件默认，多路会冲突）。
+昇腾多路硬解建议给同一 device 上的每路分配互不相同的 channel_id（见
+ARCHITECTURE「多路硬解与 channel_id」）。VisionSDK VDEC 未指定时会从 0 起
+自动寻找空闲通道。本函数默认 channel_id="auto"：按 device 分组从 0 起递增分配；
+也可显式传整数、列表或 -1（交 VDEC 自动分配）。
 
 生产接入建议：启动阶段用本函数（或等价的线程/协程）批量开流，
 不要在主线程里一路一路顺序构造。
@@ -37,8 +38,7 @@ def open_many(urls, max_workers=None, *, device_id=0, channel_id="auto", **kwarg
         max_workers: 并发线程数，默认等于 urls 数量。
         device_id: 单个设备号，或设备号列表（列表时按顺序轮询分配）。
         channel_id: "auto"（默认，按 device 分组 0..N-1 递增）/ 整数（所有路共用，
-                    仅单路场景）/ 列表（逐路指定）/ -1（不设置，交插件默认；同
-                    device 多路会因通道冲突只有第 1 路成功）。
+                    仅单路场景）/ 列表（逐路指定）/ -1（不设置，交 VDEC 自动寻找空闲通道）。
         **kwargs: 透传给 py_videodec.RtspDecoder 的其余命名参数。
 
     Returns:

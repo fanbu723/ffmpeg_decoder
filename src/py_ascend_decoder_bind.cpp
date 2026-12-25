@@ -10,7 +10,7 @@
 // 关键：打开 RTSP 时【不设置 allowed_media_types】（默认建全部轨），
 // 解决海康 openUrl 网关"单轨 PLAY 500"问题（见 docs/rtsp_play500/README.md）。
 //
-// 构建：见 build.sh py（容器内，链接 /app/ffmpeg-ascend）。
+// 构建：见 build.sh py（容器内，需 CANN/VisionSDK）。
 // =============================================================
 #include "py_ascend_decoder_bind.hpp"
 
@@ -88,10 +88,13 @@ RtspDecoder::RtspDecoder(const std::string& url,
     else
         decoder_->set_decoder_choice(DecoderChoice::Auto);
     decoder_->set_device_id(device_id_);
-    decoder_->set_channel_id(channel_id_);   // <0 时不设（插件默认）；多路需给每路不同值
+    decoder_->set_channel_id(channel_id_);   // <0 时不设（自动分配空闲通道）；多路可给每路不同值
     decoder_->set_decode_mode(decode_mode_); // 0=全解 1=仅I/P 2=仅关键帧；<0=环境/默认
-    // decode_mode=2 时开启解复用层稀疏解码。昇腾插件忽略 skip_frame，纯靠
-    // skip_frame 对硬解无效；稀疏解码真正降低 VDEC 负载。sparse_tail<0=自动。
+    // 可选输出尺寸：满足 VDEC 对齐时由硬件 resize 直接输出，减少 D2H 字节；
+    // 不满足对齐时自动退回原分辨率 + swscale（与旧行为一致）。
+    decoder_->set_output_size(output_width_, output_height_);
+    // decode_mode=2 时开启解复用层稀疏解码。VisionSDK VDEC 固定 IPB、忽略 skip_frame，
+    // 纯靠 skip_frame 对硬解无效；稀疏解码真正降低 VDEC 负载。sparse_tail<0=自动。
     if (decode_mode_ == 2) {
         decoder_->set_target_fps(target_fps_);
         decoder_->set_keyframe_only(true, sparse_tail_);
@@ -100,6 +103,11 @@ RtspDecoder::RtspDecoder(const std::string& url,
         // GOP≈1s 时低于 target_fps，仅 ~1fps）。故稀疏模式关闭 worker 限速，
         // 由稀疏自然帧率（≈ceil(target_fps×GOP)+1 每 GOP）输出。
         worker_max_fps_ = 0.0;
+    } else if (target_fps_ > 0.0 && !only_key_frame_) {
+        // OPT-115：硬解路径在 D2H 前按 target_fps 选帧（need_display=false 不
+        // 回传），避免低频业务仍搬运全部帧；软解路径继续由 worker 限速。
+        decoder_->set_display_fps(target_fps_);
+        core_display_fps_ = true;
     }
     decoder_->set_verbose(verbose_);
     decoder_->set_log_prefix("[py_videodec] ");
@@ -161,10 +169,9 @@ void RtspDecoder::worker_loop() {
     // 转 BGR/送槽限速（worker_max_fps_>0 时生效；<=0 则每帧都转=旧行为）：
     // 用固定到期时刻（deadline）节拍。到期时刻按固定 1/fps 步进，不再从
     // “上次转换开始”累加，避免转换耗时/取帧量化逐帧把输出间隔推长。
-    const bool pacing_enabled = worker_max_fps_ > 0.0;
     const auto pace_interval =
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(pacing_enabled ? 1.0 / worker_max_fps_ : 0.0));
+            std::chrono::duration<double>(worker_max_fps_ > 0.0 ? 1.0 / worker_max_fps_ : 0.0));
     auto next_due = std::chrono::steady_clock::now();
     bool first_paced_frame = true;   // 首个发布帧对齐到期时刻，避免首帧后紧跟补发
     const bool tracing = decoder_->trace_enabled();
@@ -191,7 +198,7 @@ void RtspDecoder::worker_loop() {
         const int r = decoder_->read_frame();   // 全速消费，socket 不积压
         if (r != 1) continue;                   // 断流：下轮重连
         const AVFrame* f = decoder_->frame();
-        // 昇腾插件不设置 AVFrame.key_frame，改用解码核心维护的“关键包后的第一帧”标志。
+        // VisionSDK VDEC 路径不设置 AVFrame.key_frame，改用解码核心维护的“关键包后的第一帧”标志。
         const bool frame_is_key = decoder_->last_packet_key();
         bool should = (!only_key_frame_ || frame_is_key);
         bool pacing_skip = false;
@@ -201,6 +208,10 @@ void RtspDecoder::worker_loop() {
         // 限速：只按需转码/送槽，避免多路全速 1080p 转 BGR 打满 CPU 使
         // “最新帧”落后实时越来越远（延迟爬升）。decode_frame 取到的始终是
         // 最近一次转好的帧，落后有界（≤1/worker_max_fps_）。
+        // 硬解路径若已由解码核心在 D2H 前按 target_fps 选帧，则不再双重限速，
+        // 否则两套节拍叠加会在 jitter 下把帧砍成 ~target/2。
+        const bool core_handles_fps = core_display_fps_ && decoder_->used_hw();
+        const bool pacing_enabled = worker_max_fps_ > 0.0 && !core_handles_fps;
         if (should && pacing_enabled) {
             const auto now = std::chrono::steady_clock::now();
             if (!first_paced_frame && now < next_due) {
@@ -370,7 +381,7 @@ PYBIND11_MODULE(py_videodec, m) {
              "解码下一帧，返回 BGR uint8 numpy (H,W,3)；空帧返回 None")
         .def("release", &RtspDecoder::release, "释放解码资源")
         .def("used_hw", &RtspDecoder::used_hw,
-             "当前是否昇腾硬解（h264_ascend/h265_ascend）")
+             "当前是否昇腾硬解（h264_visionsdk/h265_visionsdk）")
         .def("decoder_name", &RtspDecoder::decoder_name,
-             "当前解码器名（如 h265_ascend / hevc）");
+             "当前解码器名（如 h265_visionsdk / hevc）");
 }

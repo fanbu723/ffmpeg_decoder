@@ -3,7 +3,7 @@
 """
 probe_ascend_capacity.py — 昇腾平台 RTSP 硬解容量 / 延迟 / 内存探针
 =====================================================================
-基于 py_videodec（昇腾 VDEC h264_ascend/h265_ascend 硬解）对真实 RTSP 流做：
+基于 py_videodec（VisionSDK VDEC h264_visionsdk/h265_visionsdk 硬解）对真实 RTSP 流做：
 
   1) info      — 逐路码流信息：编码/分辨率/帧率/像素格式/GOP（关键帧间隔）/码率
   2) latency   — 端到端延迟：保存带 OSD 时间水印的帧，OCR 水印时间与保存墙钟比对；

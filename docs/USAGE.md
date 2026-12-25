@@ -5,11 +5,11 @@
 
 ## 依赖
 
-- FFmpeg 开发库：`libavcodec` / `libavformat` / `libavutil` / `libswscale`
+- FFmpeg 开发库：`libavcodec` / `libavformat` / `libavutil` / `libswscale`（解复用、软解回退、swscale 与 JPEG 编码）
+- CANN / VisionSDK DVPP：`acl/acl.h`、`libacl_dvpp_mpi`、`libascendcl`（VisionSDK VDEC 硬解）
 - CMake >= 3.10，GCC（C++14）
-- 昇腾硬解需 FFmpeg 已编译昇腾支持（含 `h264_ascend` / `h265_ascend` 解码器）
 
-Ubuntu 安装 FFmpeg 开发库（仅系统 FFmpeg/软解构建；硬解需下方 FFmpeg-Ascend）：
+Ubuntu 安装 FFmpeg 开发库：
 
 ```bash
 apt install -y libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
@@ -48,26 +48,12 @@ g++ -std=c++14 -I include -L build your_app.cpp -o your_app \
 > 部署/运行时把 `libvideodec-c++.so` 与可执行文件（或 `py_videodec.so`）放同目录，
 > 或将其加入 `LD_LIBRARY_PATH`。
 
-### 昇腾 FFmpeg（FFmpeg-Ascend）编译
+### FFmpeg 前缀
 
-硬解需 FFmpeg 带 `h264_ascend` / `h265_ascend`。可用仓库脚本从官方来源（Ascend/VisionSDK）编译：
-
-```bash
-bash ffmpeg/ffmpeg_build.ascend.sh                           # 产物：temp/ffmpeg/build/ffmpeg-ascend/
-bash ffmpeg/ffmpeg_build.ascend.sh --sample /tmp/test.h264  # 可选：硬解冒烟
-```
-
-`build.sh` 会自动按顺序查找 FFmpeg：`ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` →
-`temp/ffmpeg/build/ffmpeg-ascend`；都找不到时 `cli/lib` 回退系统 FFmpeg、`py` 报错。
-也可手动指定：
-
-```bash
-export PKG_CONFIG_PATH="$PWD/temp/ffmpeg/build/ffmpeg-ascend/lib/pkgconfig"
-bash build.sh cli
-ASCEND_FFMPEG_PREFIX="$PWD/temp/ffmpeg/build/ffmpeg-ascend" bash build.sh py
-```
-
-容器内若已有 `/app/ffmpeg-ascend`，无需重编。py 模块需在昇腾容器中执行 `bash build.sh py`
+解码核心仍依赖 FFmpeg 的共享库（解复用、软解回退、swscale、JPEG 编码），硬解由 VisionSDK DVPP VDEC 提供。
+`build.sh` 会按 `ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` → `temp/ffmpeg/build/ffmpeg-ascend`
+顺序查找独立的 FFmpeg 安装前缀（目录需含 `lib/pkgconfig`），未找到时使用系统 pkg-config FFmpeg；
+也可手动设置 `PKG_CONFIG_PATH`。py 模块需在昇腾容器中执行 `bash build.sh py`
 （CANN 8.3.RC1 环境验证）。
 
 ## 运行环境
@@ -79,7 +65,7 @@ source scripts/env.sh
 ```
 
 脚本按 `FFMPEG_ASCEND` / `ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` →
-`temp/ffmpeg/build/ffmpeg-ascend` 检测昇腾 FFmpeg，并结合 `ASCEND_TOOLKIT_HOME`
+`temp/ffmpeg/build/ffmpeg-ascend` 检测可选的独立 FFmpeg 前缀，并结合 `ASCEND_TOOLKIT_HOME`
 （默认 `/usr/local/Ascend/ascend-toolkit/latest`）导出 `LD_LIBRARY_PATH`、`PYTHONPATH`。
 
 等价的完整手工命令（仅保留此处，其余文档引用本脚本）：
@@ -88,13 +74,14 @@ source scripts/env.sh
 export ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}
 source "$ASCEND_TOOLKIT_HOME/set_env.sh" 2>/dev/null || true            # 若 toolkit 提供
 source "$ASCEND_TOOLKIT_HOME/../set_env.sh" 2>/dev/null || true
-export FFMPEG_ASCEND="$PWD/temp/ffmpeg/build/ffmpeg-ascend"
+export FFMPEG_ASCEND="${FFMPEG_ASCEND:-$PWD/temp/ffmpeg/build/ffmpeg-ascend}"   # 可选：独立 FFmpeg 前缀
 export LD_LIBRARY_PATH="$FFMPEG_ASCEND/lib:$ASCEND_TOOLKIT_HOME/lib64:$ASCEND_TOOLKIT_HOME/runtime/lib64:$PWD/build:${LD_LIBRARY_PATH:-}"
 export PYTHONPATH="$PWD/build:$PWD:${PYTHONPATH:-}"
 ```
 
-- `LD_LIBRARY_PATH` 需含产物目录、ffmpeg-ascend 的 lib 与昇腾运行库，否则可能加载系统
-  FFmpeg（硬解回退软解，见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 1.1）。
+- `LD_LIBRARY_PATH` 需含产物目录与昇腾运行库（`libascendcl`、`libacl_dvpp_mpi`），否则缺依赖
+  会导致 VisionSDK 硬解打不开、回退软解（见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 1.1）；
+  若使用独立 FFmpeg 前缀，还需包含其 `lib`。
 - `PYTHONPATH` 需含模块所在目录（如 `build/`）。
 - 解码器选择环境变量 `PY_VIDEODEC_DECODER`：`auto`（默认，硬解优先、失败回退软解）/
   `hw`（强制硬解）/ `sw`（强制软解）。
@@ -130,6 +117,15 @@ export PYTHONPATH="$PWD/build:$PWD:${PYTHONPATH:-}"
 
 # 手动指定 JPEG 质量（1-31，越小越清晰）与 UDP 传输
 ./build/ascend_decoder -i rtsp://ip:8554/live -q 3 -t udp
+
+# 硬解 VDEC 直接缩放到 720p（宽 16/高 2 对齐，范围 128..4096）
+./build/ascend_decoder -i video.mp4 --hw --resize 1280x720 -f 0 -n 10
+
+# 低频取帧：硬解在 D2H 前只保留约 2fps 帧（其余仍参与解码/参考链）
+./build/ascend_decoder -i video.mp4 --hw --decode-fps 2 -f 0
+
+# 设备侧 JPEGE：只回传压缩 JPEG 字节（默认仍走 host NV12 + FFmpeg MJPEG）
+./build/ascend_decoder -i video.mp4 --hw --device-jpeg --jpeg-quality 90 -f 0 -n 10
 ```
 
 ### 命令行参数
@@ -145,6 +141,10 @@ export PYTHONPATH="$PWD/build:$PWD:${PYTHONPATH:-}"
 | `--hw` | 强制昇腾硬解（找不到则报错退出） | 关闭 |
 | `--sw` | 强制软件解码 | 关闭 |
 | `--device-id <id>` | 昇腾解码设备号（多卡时选 0/1/...，解码器所在设备） | `0` |
+| `--resize <WxH>` | 可选输出尺寸（宽 16/高 2 对齐，128..4096）；硬解由 VDEC resize，软解由 swscale | 原尺寸 |
+| `--decode-fps <fps>` | 硬解在 D2H 前只保留约 fps 帧（`<=0`=全部）；低频取帧降回传 | `0` |
+| `--device-jpeg` | 设备侧 JPEGE 直接编码 JPEG，只回传压缩字节（需硬解；失败回退） | 关闭 |
+| `--jpeg-quality <1-99>` | 设备侧 JPEG 质量，越大越清晰（仅 `--device-jpeg`） | `90` |
 | `--decode-mode <0\|1\|2>` | 解码帧型：`0` 全解 / `1` 仅 I/P（软解生效）/ `2` 稀疏（关键帧+tail） | `-1`（全解） |
 | `--sparse-tail <n>` | `decode-mode=2` 时每关键帧后额外解 n 个 P 帧（`-1`=按 target 自动） | `-1` |
 | `--keyframe-only` | 只解关键帧（等价 `--decode-mode 2 --sparse-tail 0`） | 关闭 |
@@ -212,7 +212,7 @@ import py_videodec
 decoder = py_videodec.RtspDecoder(
     url, decoder_type=0, timeout_reconnect=50, target_fps=1.0,
     only_key_frame=0, device_id=0, output_width=0, output_height=0,
-    channel_id=-1,          # -1=插件默认；同一 device 多路硬解需各给 0..N-1
+    channel_id=-1,          # -1=自动分配空闲 VDEC 通道；同一 device 多路也可显式给 0..N-1
     decode_mode=-1,         # -1=全解；2=稀疏（关键帧+tail，降低 VDEC 负载）
     sparse_tail=-1)         # decode_mode=2 时每关键帧后额外解 P 帧数（-1=按 target 自动）
 frame = decoder.decode_frame()   # 返回“最新帧”BGR numpy (H,W,3)；空帧返回 None
@@ -222,13 +222,17 @@ decoder.release()
 - 确保 `PYTHONPATH` 含 `build/`（`py_videodec.so` 所在目录），且 `libvideodec-c++.so` 与它同目录
   或可被 `LD_LIBRARY_PATH` 找到。
 - 环境变量 `PY_VIDEODEC_DECODER=auto|hw|sw` 选择软硬解（默认 `auto`）。
+- `target_fps>0` 且走硬解时，解码核心在 D2H 前按 `target_fps` 选帧
+  （`need_display=HI_FALSE` 不搬运），软解仍由后台 worker 限速；`target_fps=0` 输出全部帧。
+- `output_width/output_height` 满足 VDEC 对齐（宽 16/高 2、128..4096）时由 VDEC 硬件 resize
+  直接输出目标尺寸，否则退回原分辨率 + swscale，输出 BGR 尺寸不变。
 - 多路硬解 `channel_id`、稀疏解码、重连语义详见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ### 部署
 
 把 `py_videodec.so` 与 **`libvideodec-c++.so`（必须同目录）**
 一起拷贝到目标机 `PYTHONPATH` 目录（如 `/app/ascend/cpp-libs/`）覆盖线上 `py_videodec.so`，
-确认 `LD_LIBRARY_PATH` 包含 ffmpeg-ascend 与昇腾运行库后重启业务即可。`decoder.py` 无需改动。
+确认 `LD_LIBRARY_PATH` 包含昇腾运行库（若使用独立 FFmpeg 前缀还需含其 `lib`）后重启业务即可。`decoder.py` 无需改动。
 
 实测 / 长期观察（60 路软解，`test/stress_decode.py`）：
 
@@ -246,6 +250,9 @@ decoder.release()
 | `PY_VIDEODEC_VERBOSE` | `1` 或 `true` 时打印解码器信息（stderr） | 关闭 |
 | `PY_VIDEODEC_DECODE_MODE` | 解码帧型 `all`/`ip`/`i`（或 `0`/`1`/`2`），等价 `decode_mode` | 未设（全解） |
 | `PY_VIDEODEC_WORKER_FPS` | 后台转 BGR/送槽限速（`target_fps=0` 时生效） | 未设 |
+| `PY_VIDEODEC_D2H_PINNED` | `0`/`false`/`off` 时关闭 pinned host buffer，回退 pageable D2H（对比/排障） | 开启 |
+| `PY_VIDEODEC_PINNED_POOL_MB` | pinned host buffer 池上限（MB，`0`=不复用）；默认 64MB 限制多路常驻内存 | `64` |
+| `PY_VIDEODEC_VDEC_RESIZE` | `0` 时禁用 VDEC 硬件 resize，仅用 swscale | 开启 |
 
 > 说明：环境变量名沿用旧 `PY_VIDEODEC_*`，保持不变。
 > 诊断日志环境变量 `ASCEND_DEC_LOG*` 见 [DIAGNOSTICS.md](DIAGNOSTICS.md)。现场启动可直接使用 [`scripts/start_nofar_with_decoder_log.sh`](../scripts/start_nofar_with_decoder_log.sh)。不要使用 `SOPHON_DEC_LOG*`，当前实现不会读取该名称。
@@ -310,8 +317,8 @@ python3 test/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
 # 创建即释放模式看瞬时吞吐：--streams 40 --devices 0,1（可用 --stagger-ms 错峰启动）
 ```
 
-> 实测结论（310P3）：同 device 多路硬解必须用不同 channel_id，否则只有第 1 路成功；
-> 显式分配后 48 路（24/device）同时常驻硬解、0 回退、每路 ~21-27fps 实时（未探到上限）。
+> 实测结论（310P3）：同一 device 每路显式分配递增 `channel_id` 后，48 路（24/device）
+> 同时常驻硬解、0 回退、每路 ~21-27fps 实时（未探到上限）。
 
 **`test/probe_ascend_capacity.py` — 容量 / 延迟 / 内存 / 码流信息探针**：
 
@@ -357,4 +364,31 @@ python3 test/probe_ascend_capacity.py latency-frames --dir /tmp/latency_shots
 
 ```bash
 SAMPLE_MP4=/path/sample.mp4 python3 -m pytest test/test_decoder_smoke.py -q
+```
+
+**`test/bench_vision_sdk_throughput.py` — VisionSDK VDEC 吞吐基准**（多设备同步窗口、D2H 带宽、
+resize、pinned 对比、D2H 前限频/设备 JPEG）：
+
+```bash
+source scripts/env.sh
+# 64 路、0/1 双芯、1080p、5s 同步窗口
+python3 test/bench_vision_sdk_throughput.py \
+    --input temp/test_1080p25_30s.mp4 --devices 0,1 --parallel 64 --window 5
+# 硬件 resize 到 720p；页面回退对比；JSON 汇总
+python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4 \
+    --devices 0,1 --parallel 16 --window 3 --resize 1280x720 --json
+python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4 \
+    --devices 0,1 --parallel 64 --window 5 --no-pinned
+# 低频取帧（全解样本返回 ~60 帧/750 帧）；设备侧 JPEG
+python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4 \
+    --devices 0 --parallel 1 --window 0 --loops 1 --display-fps 2 --json
+python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4 \
+    --devices 0,1 --parallel 16 --window 3 --device-jpeg --jpeg-quality 90 --json
+```
+
+**`test/probe_vdec_channels.py` — 轻量 VDEC 通道上限/泄漏探针**（不建流，统计每芯片成功创建
+通道数与 EXIST/SYS_NOT_READY 残留通道）：
+
+```bash
+python3 test/probe_vdec_channels.py --devices 0,1 --channels 256 --json
 ```

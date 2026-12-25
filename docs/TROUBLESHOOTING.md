@@ -1,6 +1,6 @@
 # 故障排查（Troubleshooting）
 
-本文件按「症状 → 原因 → 处理 → 验证」记录 `ascend-ffmpeg` 在构建、运行、容量压测与日志
+本文件按「症状 → 原因 → 处理 → 验证」记录 `visionsdk-ascend` 在构建、运行、容量压测与日志
 分析中会遇到的问题。
 
 - 项目概览与快速开始：`README.md`
@@ -16,10 +16,10 @@
 
 | 症状 | 章节 |
 |---|---|
-| 全部软解 / 硬解数为 0 / `decoder` 不是 `*_ascend` | 1.1 |
-| 构建时找不到昇腾 FFmpeg，或链到系统 FFmpeg | 1.2 |
-| `ffmpeg_build.ascend.sh` 编译失败或 `acl_dump.h` 报错 | 1.3 |
-| 产物 `.so` 需要 FFmpeg 的 `.so` 还是 `.a` | 1.4 |
+| 全部软解 / 硬解数为 0 / `decoder` 不是 `*_visionsdk` | 1.1 |
+| 构建时找不到 FFmpeg 前缀或 CANN/VisionSDK DVPP 依赖 | 1.2 |
+| CMake 报找不到 `acl/acl.h` / `libacl_dvpp_mpi` | 1.3 |
+| 产物 `.so` 的运行依赖 | 1.4 |
 | `import py_videodec` 失败 / CMake 报错 | 1.5 |
 | 海康 openUrl `PLAY 500` 初始化失败 | 2.1 |
 | 刷 `PPS id out of range` / `0x0` 硬解失败 | 2.2 |
@@ -48,50 +48,49 @@
 
 ### 1.1 运行时报大量软解、硬解数为 0
 
-- **现象**：`decoder` 为 `h264`/`hevc` 而非 `h264_ascend`/`h265_ascend`；探针显示硬解 0；
+- **现象**：`decoder` 为 `h264`/`hevc` 而非 `h264_visionsdk`/`h265_visionsdk`；探针显示硬解 0；
   `npu-smi` 的 `DVPP VDEC Usage Rate(%)` 为 0。
-- **原因**：运行时加载了系统 FFmpeg（soname 相同，如 `libavcodec.so.58`）。两个产物
-  （`py_videodec.so`、`libvideodec-c++.so`）没有指向 ffmpeg-ascend 的 RPATH，
-  由 `LD_LIBRARY_PATH` 决定。
-- **处理**：在仓库根目录执行 `source scripts/env.sh`（自动检测 ffmpeg-ascend 与昇腾运行库并
-  导出 `LD_LIBRARY_PATH` / `PYTHONPATH`）；手工配置见 [USAGE.md](USAGE.md)「运行环境」。
+- **原因**：VisionSDK VDEC 打开失败（编码非 H264/H265、分辨率无效、设备/通道不可用、CANN 库未加载）
+  后回退软解；或 `LD_LIBRARY_PATH` 缺少昇腾运行库（`libascendcl`、`libacl_dvpp_mpi`）导致硬解初始化失败。
+  两个产物（`py_videodec.so`、`libvideodec-c++.so`）无昇腾运行库 RPATH，由 `LD_LIBRARY_PATH` 决定。
+- **处理**：在仓库根目录执行 `source scripts/env.sh`（导出昇腾运行库与产物目录到 `LD_LIBRARY_PATH`
+  / `PYTHONPATH`）；确认 `ASCEND_TOOLKIT_HOME` 指向 CANN/VisionSDK；手工配置见 [USAGE.md](USAGE.md)「运行环境」。
 
-- **验证**：`$FFMPEG_ASCEND/bin/ffmpeg -hide_banner -decoders | grep -E 'h264_ascend|h265_ascend|mjpeg_ascend'`
-  与 `-hwaccels | grep ascend` 均命中；解码日志 `decoder` 字段为 `h264_ascend`/`h265_ascend`。
+- **验证**：`ldd build/py_videodec.so | grep -E 'ascendcl|acl_dvpp_mpi'` 无 `not found`；
+  解码日志 `decoder` 字段为 `h264_visionsdk`/`h265_visionsdk`；加 `-v` 时可见
+  `VisionSDK 硬解打开失败(...)` 的具体原因。
 
-### 1.2 构建时找不到昇腾 FFmpeg
+### 1.2 构建时找不到 FFmpeg 前缀或 CANN/VisionSDK DVPP 依赖
 
-- **现象**：编译出的模块运行时与昇腾库不匹配，或无硬解。
-- **原因**：FFmpeg 前缀未命中，回退系统 pkg-config。
+- **现象**：CMake 报找不到 CANN/VisionSDK DVPP 依赖，或链接到非预期的 FFmpeg。
+- **原因**：FFmpeg 前缀未命中而回退系统 pkg-config；或 CANN/VisionSDK 安装路径未在提示列表中。
 - **处理**：`build.sh` 按 `ASCEND_FFMPEG_PREFIX` → `/app/ffmpeg-ascend` →
-  `temp/ffmpeg/build/ffmpeg-ascend` 顺序查找；py 模块未命中会直接报错，
-  cli/lib 可回退但会打印提示。可显式设置：
+  `temp/ffmpeg/build/ffmpeg-ascend` 顺序查找独立 FFmpeg 前缀（未命中则使用系统 FFmpeg）；
+  CANN 按 `ASCEND_TOOLKIT_HOME` / `ASCEND_HOME_PATH` / `ASCEND_HOME` 提示查找，也可显式指定：
 
   ```bash
-  ASCEND_FFMPEG_PREFIX=$PWD/temp/ffmpeg/build/ffmpeg-ascend bash build.sh py
+  export ASCEND_TOOLKIT_HOME=/usr/local/Ascend/ascend-toolkit/latest
+  ASCEND_FFMPEG_PREFIX=/path/to/ffmpeg bash build.sh py
   ```
 
-- **验证**：构建输出首行为 `==> 使用 FFmpeg: .../ffmpeg-ascend`。
+- **验证**：构建输出 `==> 使用 FFmpeg: ...` 或 `使用系统 pkg-config FFmpeg`；CMake 输出
+  `Ascend include:`/`Ascend libs:` 路径。
 
-### 1.3 编译 FFmpeg-Ascend 失败或头文件 enum 报错
+### 1.3 CMake 报找不到 VisionSDK/CANN DVPP 依赖
 
-- **现象**：打补丁后编译报 `acl_dump.h` 的 `acldumpGetPath(acldumpType ...)` 相关 C++ enum 错误；
-  或官方补丁 SHA256 校验失败、下载失败。
-- **原因**：官方补丁基于 FFmpeg n4.4.1，并要求把该参数声明修正为 `enum acldumpType`；
-  脚本不修改系统头，而是生成 include overlay。补丁固定到官方 commit + SHA256。
-- **处理**：默认重跑脚本（幂等）；补丁更新时用 `--patch <file>` 或更新脚本中的
-  `OFFICIAL_PATCH_COMMIT`/`OFFICIAL_PATCH_SHA256`；已有源码用 `--src`；只编译不冒烟用
-  `--skip-test`；硬解冒烟用 `--sample <file>`；并发用 `JOBS=8`。
-- **验证**：产物 `-decoders` 含 `h264_ascend/h265_ascend/mjpeg_ascend`，`-hwaccels` 含
-  `ascend`，带样本时冒烟 `rc=0`。
+- **现象**：CMake 报 `未找到 CANN/VisionSDK DVPP 依赖（acl/acl.h、libacl_dvpp_mpi、libascendcl）`。
+- **原因**：未安装 CANN/VisionSDK，或安装路径不在默认候选目录且未设置环境变量。
+- **处理**：安装或加载 CANN toolkit，设置 `ASCEND_TOOLKIT_HOME`（或 `ASCEND_HOME_PATH` / `ASCEND_HOME`）
+  后重新执行 `build.sh`。
+- **验证**：CMake 配置输出含 `Ascend include:` 与 `Ascend libs:`，构建成功生成 `libvideodec-c++.so`。
 
 ### 1.4 两个产物 .so 的运行依赖
 
-- **结论**：需要 ffmpeg-ascend 的**共享库 `.so`**（脚本为 `--enable-shared --disable-static`，
-  不产出 `.a`），外加昇腾运行库 `libascendcl.so`、`libacl_dvpp_mpi.so`。
+- **结论**：除 FFmpeg 共享库（`libavcodec` / `libavformat` / `libavutil` / `libswscale`）外，还依赖
+  昇腾运行库 `libascendcl.so`、`libacl_dvpp_mpi.so`。
 - **处理**：`py_videodec.so` 与 `libvideodec-c++.so` 必须同目录；运行前执行
-  `source scripts/env.sh`（`LD_LIBRARY_PATH` 会含产物目录、`<ffmpeg-ascend>/lib`、
-  `$ASCEND_TOOLKIT_HOME/lib64`、`$ASCEND_TOOLKIT_HOME/runtime/lib64`）。
+  `source scripts/env.sh`（`LD_LIBRARY_PATH` 会含产物目录、`$ASCEND_TOOLKIT_HOME/lib64`、
+  `$ASCEND_TOOLKIT_HOME/runtime/lib64`，若使用独立 FFmpeg 前缀还含其 `lib`）。
 - **验证**：`ldd build/py_videodec.so` 无 `not found`；
   `PYTHONPATH=$PWD/build python3 -c 'import py_videodec'` 成功。
 
@@ -121,23 +120,23 @@
 - **现象**：`avformat_find_stream_info` 阶段刷 `PPS id out of range: 0` / `cabac decode` /
   `error while decoding MB`；或跳过探测后硬解因宽高 `0x0`（`Invalid argument`）打开失败。
 - **原因**：探测会用软解解开若干包推断流信息，起始包参数集不全时刷错；
-  但海康 SDP 可能不带 width/height，跳过探测后插件 0x0 打不开。
+  但海康 SDP 可能不带 width/height，跳过探测后 VisionSDK VDEC 因宽高 0x0 打不开。
 - **处理**（条件跳过）：
   - RTSP 且 SDP 已解析出宽高 → 跳过 `find_stream_info`；
   - RTSP 但宽高为 0 → 仍执行 `find_stream_info`；
   - 本地文件 / 其他输入 → 始终探测。
-- **注意**：`PPS id out of range: 0` 也可能来自源端码流；若 `decoder=h265_ascend` 且正常
+- **注意**：`PPS id out of range: 0` 也可能来自源端码流；若 `decoder=h265_visionsdk` 且正常
   出帧，不必当成本端故障。
 
 ### 2.3 同 device 多路硬解失败与 `channel_id`
 
-- **现象**：同 device 第 2 路起硬解失败（`HiMpi create vdec channel failed, ret=-1610252284`），
-  大量回退软解；或表现为“每 device 只能 1 路硬解”。
+- **现象**：同 device 第 2 路起硬解创建失败（`vdec create_chn failed`），或日志提示
+  `Vdec channel N 被占用，自动使用空闲通道 M`；表现为“每 device 少量路硬解”。
 - **原因**：
-  1. 未设 `channel_id` 时实例共用默认 channel 0；
+  1. 显式指定的 `channel_id` 已被占用（VisionSDK 实现会自动向后寻找空闲通道，全部占用才失败）；
   2. 高并发初始化时 VDEC 通道瞬时不足，旧逻辑一次失败即回退；
   3. 被强杀的进程会泄漏低位 channel（0/1/2），导致恒定少几路硬解。
-- **处理**：同 device 每路分配唯一 `channel_id`（0..N-1）；测试用 `--channel-base 100`
+- **处理**：同 device 每路显式分配唯一 `channel_id`（0..N-1）或交由自动分配；测试用 `--channel-base 100`
   避开泄漏低位；创建失败带退避重试后再回退；必要时重启驱动清理泄漏。
 - **验证**：探针输出每 device `hw/sw` 分布；`--channel-base 100` 后 0 回退。
 
@@ -154,20 +153,20 @@
 
 ### 3.1 出帧不完整（尾帧丢失 / 丢包 / mp4 包序）
 
-- **现象**：EOF 时插件出 49 帧、应用解出 0 帧；快速读文件每几十帧丢 1 帧；
+- **现象**：EOF 时 VDEC 出 49 帧、应用解出 0 帧；快速读文件每几十帧丢 1 帧；
   本地 mp4（带 B 帧）50 帧只出 20 帧；`only_key_frame=1` 取不到帧。
 - **原因与处理**：
   - EOF 尾帧滞留：EOF 置 `draining` + `send_packet(nullptr)`，逐帧排空到 `AVERROR_EOF`，
     `EAGAIN` 用 `flush_pending_` 重试；
   - 送包 `EAGAIN` 丢包：保留 `pkt_pending_`，先 `receive` 腾空再重试同一包；
   - 本地文件错序：`AVFMT_FLAG_NOBUFFER` 只对 RTSP 设置，本地文件不设；
-  - 关键帧恒空：插件不设 `AVFrame.key_frame`，用核心维护的 `last_packet_key()`。
+  - 关键帧恒空：VisionSDK VDEC 路径不设 `AVFrame.key_frame`，用核心维护的 `last_packet_key()`。
 - **验证**：50 帧样本 50/50；250 帧快速全解 250/250；稀疏 `tail0=5`、`tail5=30`。
 
-### 3.2 插件忽略 `skip_frame`（`decode_mode` 对硬解无效）
+### 3.2 硬解忽略 `skip_frame`（`decode_mode` 对硬解无效）
 
 - **现象**：`decode_mode=1`（I/P）或单靠 `skip_frame` 负载不变，与 `decode_mode=0` 等价。
-- **原因**：插件把每个包直接送 `hi_mpi_vdec_send_stream`，不读 `avctx->skip_frame`。
+- **原因**：VisionSDK VDEC 固定 IPB 模式，不读取 `avctx->skip_frame`，也不区分 `decode_mode`。
 - **处理**：`decode_mode=2` / `--keyframe-only` 走**解复用层稀疏解码**：只放行
   “关键帧 + 其后 `sparse_tail` 个 P 帧”，`sparse_tail<0` 按
   `N=ceil(target_fps×GOP)+1` 自动估算。`decode_mode=1` 与 `0` 在硬解等价。
@@ -295,8 +294,8 @@
 
 ### 5.3 `Decode sem_timewait = -1`（释放超时）
 
-- **现象**：同进程多实例都用默认 `channel_id=0` 时，`release()` 偶发等 `eos_sema` 超时。
-- **处理**：多路显式分配互不相同的 `channel_id`；唯一 channel 时正常。
+- **现象**：同进程多实例复用同一 `channel_id` 时，`release()` 偶发等 `eos_sema` 超时。
+- **处理**：多路显式分配互不相同的 `channel_id` 或交由自动分配；优雅 `release()` 而非 `kill -9`。
 
 ---
 

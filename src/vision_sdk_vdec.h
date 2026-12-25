@@ -34,14 +34,21 @@ public:
     VisionSdkVdec& operator=(const VisionSdkVdec&) = delete;
 
     // 打开 VDEC 通道并启动取帧线程。par 提供编码/宽高/extradata。
+    // out_width/out_height > 0 时启用 VDEC 硬件缩放（需 16/2 对齐且 128..4096）。
+    // device_jpeg=true 时在设备侧用 JPEGE 编码为 JPEG，只 D2H 压缩字节
+    // （AVFrame::data[0] 为 JPEG，format=AV_PIX_FMT_NONE，pkt_size=字节数）。
     bool open(const AVCodecParameters* par, int width, int height,
               int device_id, int channel_id, int decode_mode,
+              int out_width = 0, int out_height = 0,
+              bool device_jpeg = false, int jpeg_quality = 90,
               std::string* err = nullptr);
     void close();
 
     // 送一个解复用后的视频包（内部经 mp4toannexb 转换后送 VDEC）。
-    // 返回 0 成功，负值失败。
-    int send_packet(const AVPacket* pkt, std::string* err = nullptr);
+    // display=false 时标记 need_display=HI_FALSE：VDEC 仍解码/维护参考链，
+    // 但取帧线程跳过该帧 D2H。返回 0 成功，负值失败。
+    int send_packet(const AVPacket* pkt, bool display = true,
+                    std::string* err = nullptr);
 
     // 发送 EOS 让 VDEC 排空尾帧。
     int flush(std::string* err = nullptr);
@@ -52,6 +59,7 @@ public:
 
     int channel_id() const { return channel_; }
     bool opened() const { return opened_; }
+    bool device_jpeg_enabled() const { return device_jpeg_ && venc_chn_ >= 0; }
 
 private:
     struct FrameEntry {
@@ -62,6 +70,10 @@ private:
     bool open_channel(const AVCodecParameters* par, int width, int height,
                       int channel_id, int decode_mode, std::string* err);
     int create_channel(const hi_vdec_chn_attr& attr, int channel_id, std::string* err);
+    bool open_jpeg_encoder(std::string* err);
+    void close_jpeg_encoder();
+    AVFrame* encode_jpeg_frame(const hi_video_frame_info& src, uint32_t ws,
+                               uint32_t hs, uint32_t out_w, uint32_t out_h);
     void worker_loop();
     void push_eos();
     void clear_queue();
@@ -73,12 +85,18 @@ private:
     int channel_ = -1;
     int width_ = 0;
     int height_ = 0;
-    int width_stride_ = 0;
+    int out_width_ = 0;        // 0 = 不缩放，按输入分辨率输出
+    int out_height_ = 0;
+    int width_stride_ = 0;     // 输出帧行 stride（按输出尺寸对齐）
     int height_stride_ = 0;
     bool sys_inited_ = false;
     bool recv_started_ = false;
     bool opened_ = false;
     bool first_packet_ = true;
+    bool device_jpeg_ = false;
+    int jpeg_quality_ = 90;
+    int venc_chn_ = -1;
+    bool venc_started_ = false;
     hi_payload_type payload_ = HI_PT_H264;
     hi_vdec_stream stream_info_{};
     std::vector<uint8_t> extradata_;

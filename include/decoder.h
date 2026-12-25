@@ -1,11 +1,11 @@
 // =============================================================
 // decoder.h — 共享解码核心 VideoDecoder
 //
-// 基于 FFmpeg 的视频解码器，被两个程序共用：
+// 基于 FFmpeg 解复用 + VisionSDK VDEC 硬解（失败回退软解）的解码器，被两个程序共用：
 //   - ascend_decoder    （CLI：本地文件 / RTSP → JPEG 取帧）
 //   - py_ascend_decoder_bind  （pybind11：RTSP → BGR numpy）
 //
-// 职责：打开输入、选择昇腾硬解（h264_ascend / h265_ascend）、
+// 职责：打开输入、选择昇腾硬解（h264_visionsdk / h265_visionsdk）、
 // 读取解码帧、按需像素格式 / 分辨率转换、RTSP 断流重连。
 // =============================================================
 #pragma once
@@ -45,13 +45,24 @@ public:
     void set_transport(const std::string& t);   // RTSP 传输协议 tcp/udp，默认 tcp
     void set_decoder_choice(DecoderChoice c);   // 默认 Auto
     void set_device_id(int id);                 // 昇腾 device_id，默认 0
-    void set_channel_id(int id);                // vdec channel_id（<0=不设置交插件默认；多路需各给不同值）
+    void set_channel_id(int id);                // vdec channel_id（<0=自动分配空闲通道；多路可显式给不同值）
     void set_decode_mode(int mode);             // 解码帧型：0=全解 1=仅I/P(丢B) 2=仅关键帧I；<0=用环境/默认
     // 解复用层稀疏解码：只放行关键帧及其后 tail 个 P 帧，其余包直接丢弃。
-    // 用于硬解忽略 skip_frame 的场景（如昇腾插件），真正降低 VDEC 负载。
+    // 用于硬解忽略 skip_frame 的场景（如 VisionSDK VDEC），真正降低 VDEC 负载。
     // tail<0 = 自动（按 target_fps×GOP 计算每 GOP 保留帧数）。
     void set_keyframe_only(bool on, int tail = 0);
     void set_target_fps(double fps);            // 稀疏 tail 自动估算用
+    // 可选解码输出尺寸（<=0 表示原尺寸）：满足 VDEC 对齐（宽16/高2，128..4096）时
+    // 由 VDEC 硬件 resize 直接输出目标尺寸，减少 D2H 字节；否则由调用方 swscale。
+    void set_output_size(int w, int h);
+    // 低频取帧：>0 时在 D2H 前按时间戳只保留约 fps 帧（VDEC need_display=false），
+    // 其余帧仍参与解码/参考链但不回传主机；<=0 表示全部输出（默认）。
+    void set_display_fps(double fps);
+    // 可选设备侧 JPEG 编码（VDEC → JPEGE）：开启后硬解帧在设备侧编码为 JPEG，
+    // 只回传压缩字节（frame()->data[0]/buf[0]->size，format=AV_PIX_FMT_NONE）。
+    // 软解或 JPEGE 初始化失败时自动回退原 host 路径（output_is_jpeg() 为 false）。
+    void set_device_jpeg(bool on, int quality = 90);
+    bool output_is_jpeg() const { return device_jpeg_active_; }
     bool keyframe_only() const { return keyframe_only_; }
     void set_verbose(bool v);                   // 打印解码器信息到 stderr
     void set_log_prefix(const char* p);         // stderr 日志前缀（默认空）
@@ -69,7 +80,7 @@ public:
     // 返回 -1 表示致命错误。
     int read_frame();
     AVFrame* frame() { return frame_; }
-    // 上一次 read_frame() 返回的帧是否来自关键包。昇腾插件不设置
+    // 上一次 read_frame() 返回的帧是否来自关键包。VisionSDK VDEC 路径不设置
     // AVFrame.key_frame/pict_type，只能用“关键包后的第一帧”近似判定。
     bool last_packet_key() const { return last_pkt_key_; }
 
@@ -112,6 +123,7 @@ private:
     std::string av_err(int err);   // av_strerror 包装
     int open_stream();             // 实际打开（open/reconnect 复用）
     int open_decoder();            // 选择并打开解码器
+    bool should_display_packet(const AVPacket* pkt);   // D2H 前按 display_fps 选帧
     void close_stream();           // 释放解码资源（保留网络引用）
     void free_sws();
     void trace_sync_context();
@@ -121,7 +133,7 @@ private:
     std::string transport_ = "tcp";
     DecoderChoice choice_ = DecoderChoice::Auto;
     int device_id_ = 0;
-    int channel_id_ = -1;          // <0 表示不设置（插件默认）
+    int channel_id_ = -1;          // <0 表示自动分配空闲通道
     int decode_mode_ = -1;         // <0 表示用环境 PY_VIDEODEC_DECODE_MODE / 默认全解
     bool verbose_ = false;
     std::unique_ptr<DecodeTrace> trace_;
@@ -133,6 +145,14 @@ private:
     int tail_left_ = 0;            // 当前关键帧后剩余可解 P 帧数
     int64_t prev_key_pts_ = AV_NOPTS_VALUE;   // 上一个关键包 PTS（测 GOP）
     double target_fps_ = 0.0;      // 目标取帧帧率（自动 tail 用）
+    int out_w_ = 0;                // 可选解码输出尺寸（0=原尺寸）
+    int out_h_ = 0;
+    bool device_jpeg_ = false;     // 请求设备侧 JPEG 编码
+    int jpeg_quality_ = 90;
+    bool device_jpeg_active_ = false;   // 硬解实际启用了设备侧 JPEG
+    double display_fps_ = 0.0;     // 低频取帧 D2H 前限频（<=0=全部输出）
+    int64_t next_display_pts_ = AV_NOPTS_VALUE;   // 下一个应输出帧目标 PTS
+    int64_t display_interval_pts_ = 0;            // 输出间隔（stream time_base 单位）
     std::string prefix_;           // stderr 日志前缀
     int max_reconnect_ = 3;
     int reconnect_left_ = 3;

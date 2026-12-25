@@ -16,7 +16,7 @@
   python3 test/probe_hw_concurrency.py --indexes 0001,0002,... --streams 16 --device-id 1
 
   # 方式 C（最贴近生产 24h 常驻）：阶梯保持测试 -- 开一条保一条（不释放）逐路加到上限。
-  # 同一 device 各路自动分配递增 channel_id（0,1,2,...），避开插件默认共用 channel 0 冲突。
+  # 同一 device 各路自动分配递增 channel_id（0,1,2,...），避免通道冲突。
   python3 test/probe_hw_concurrency.py --index-file url.txt --devices 0,1 \
       --ladder --batch 1 --rounds 24 --batch-gap 3
 
@@ -39,12 +39,11 @@
   - 方式 C：硬解实例全程保持打开、持续解码（不释放），打印每路分辨率，结束时对保持中的
     硬解实例采 2s 实际解码帧率（fps≈源帧率=能实时）-> 区分"VDEC 吞吐不够"vs"常驻通道数上限"
   - ★关键实测结论（310P3，双 device 0/1，1920x1080 H.264/H.265）：
-    * 若【不指定 channel_id】：ffmpeg-ascend 插件所有实例默认共用同一 channel_id（=0）
-      -> 同一 device 上第 2 路硬解 create 失败(-1610252284)，表现为"每 device 仅 1 路活跃"。
-      之前"创建即释放"测出的 11/device 是串行复用 channel 0 的假象，非稳态容量。
-    * 显式给同一 device 每路分配【递增 channel_id（0,1,2,...）】：阶梯保持逐路加到 24/device
-      全硬解、0 回退、全程保持、每路仍 ~21-27fps 实时（48 路同时常驻，未探到上限）。
-    * 结论：310P3 多路硬解本身没问题，只要同一 device 各路 channel_id 不同即可
+    * VisionSDK VDEC 创建通道时会从指定 channel_id 起查找空闲通道；显式分配递增
+      channel_id（0,1,2,...）可避免占用波动并便于定位问题。
+    * 阶梯保持逐路加到 24/device 全硬解、0 回退、全程保持、每路仍 ~21-27fps 实时
+      （48 路同时常驻，未探到上限）。
+    * 结论：310P3 多路硬解本身没问题，显式分配不同 channel_id 或交给自动分配均可
       （RtspDecoder(url,...,device_id, channel_id=N)，不同 device 各自从 0 起）。
 """
 import argparse
@@ -240,7 +239,7 @@ def main_ladder(args, devices):
     chn_next = {d: 0 for d in devices}  # 每 device 下一个要用的 vdec channel_id（从 0 递增）
     print(f"阶梯保持测试：每 device 每轮新增 {batch} 路，批次间隔 {gap}s，最多 {rounds} 轮。\n"
           f"硬解实例将全程保持打开并持续解码（不释放），用于测稳态常驻上限。\n"
-          f"每 device 各路显式分配递增 vdec channel_id（0,1,2,...），规避插件默认共用 channel 0 的冲突。")
+          f"每 device 各路显式分配递增 vdec channel_id（0,1,2,...），便于稳定复现与定位。")
     t0 = time.time()
     zero_rounds = {d: 0 for d in devices}  # 连续无新增硬解的轮数
     for rnd in range(1, rounds + 1):

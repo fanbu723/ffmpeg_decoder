@@ -28,7 +28,7 @@ def make_summary(ts_ms, inst, channel, host, *, dt=1.0, inflight=1, e2e=(40.0, 8
     return {
         "kind": "summary", "pid": 100, "inst": inst, "ts_ms": ts_ms, "dt_s": dt,
         "src": "rtsp://***@%s/Streaming/Channels/%s" % (host, channel),
-        "prefix": "[test] ", "decoder": "h265_ascend", "hw": True, "channel_id": -1,
+        "prefix": "[test] ", "decoder": "h265_visionsdk", "hw": True, "channel_id": -1,
         "decode_mode": 0, "target_fps": 0.0, "sparse_tail": 0, "live": True,
         "pkt_fps": dec_fps, "decoded_fps": dec_fps, "published_fps": pub_fps, "saved_fps": 0.0,
         "decoded_media_rate": 1.0, "pkt_drift_ms": -800.0, "dec_drift_ms": -500.0,

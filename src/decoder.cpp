@@ -122,6 +122,19 @@ void VideoDecoder::set_keyframe_only(bool on, int tail) {
 void VideoDecoder::set_target_fps(double fps) {
     target_fps_ = (fps > 0.0) ? fps : 0.0;
 }
+void VideoDecoder::set_output_size(int w, int h) {
+    out_w_ = (w > 0) ? w : 0;
+    out_h_ = (h > 0) ? h : 0;
+}
+void VideoDecoder::set_display_fps(double fps) {
+    display_fps_ = (fps > 0.0) ? fps : 0.0;
+    next_display_pts_ = AV_NOPTS_VALUE;
+    display_interval_pts_ = 0;
+}
+void VideoDecoder::set_device_jpeg(bool on, int quality) {
+    device_jpeg_ = on;
+    jpeg_quality_ = quality;
+}
 void VideoDecoder::set_verbose(bool v) { verbose_ = v; }
 void VideoDecoder::set_log_prefix(const char* p) { prefix_ = p ? p : ""; }
 void VideoDecoder::set_max_reconnect(int n) {
@@ -172,6 +185,7 @@ void VideoDecoder::close_stream() {
     if (pkt_) { av_packet_free(&pkt_); pkt_ = nullptr; }
     video_idx_ = -1;
     used_hw_ = false;
+    device_jpeg_active_ = false;
     decoder_name_ = "none";
     draining_ = false;
     flush_pending_ = false;
@@ -181,6 +195,9 @@ void VideoDecoder::close_stream() {
     // 稀疏解码运行态复位（配置 keyframe_only_/sparse_tail_/target_fps_ 保留）。
     tail_left_ = 0;
     prev_key_pts_ = AV_NOPTS_VALUE;
+    // D2H 前限频运行态复位（display_fps_ 配置保留）。
+    next_display_pts_ = AV_NOPTS_VALUE;
+    display_interval_pts_ = 0;
     if (trace_) trace_->on_stream_reset();
 }
 
@@ -202,12 +219,11 @@ int VideoDecoder::open_decoder() {
     used_hw_ = false;
 
     // 解码帧型模式：0=全解(I/P/B) 1=仅I/P(丢B) 2=仅关键帧I。
-    // 目的：降低 VDEC 实际解码帧数，46 路贴卡持续上限(~565fps/卡)时不漂移。
+    // 目的：降低 VDEC 实际解码帧数，高并发贴卡上限时不漂移。
     // 优先级：程序 set_decode_mode() > 环境 PY_VIDEODEC_DECODE_MODE(all|ip|i / 0|1|2)
     //        > 旧开关 PY_VIDEODEC_SKIP_B=1(=ip) > 默认全解。
-    // 实现：仅设解码器 skip_frame（软解路径确定生效；盒子上 h264_ascend/h265_ascend
-    // 实测也生效——3989221 46 路硬解延迟稳定 ~1s）。曾经尝试“送解码器前丢 B 包”的
-    // 包级过滤，实测反而更差（延迟又爬升），故回退为纯 skip_frame。
+    // 实现：skip_frame 仅对软解生效；VisionSDK VDEC 固定 IPB 全量解码，
+    // decode_mode=2 的降载由解复用层稀疏解码完成（见 set_keyframe_only）。
     int mode = decode_mode_;
     if (mode < 0) {
         if (const char* s = getenv("PY_VIDEODEC_DECODE_MODE")) {
@@ -234,6 +250,20 @@ int VideoDecoder::open_decoder() {
     else if (mode == 2)
         fprintf(stderr, "%s[decode_mode] i：仅解关键帧(I)\n", prefix_.c_str());
 
+    // 可选 VDEC 硬件缩放：仅当目标尺寸满足 VDEC 对齐与范围要求时启用；
+    // 不满足时保持原分辨率 D2H，由调用方 swscale 输出目标尺寸（兼容旧行为）。
+    int vdec_out_w = 0, vdec_out_h = 0;
+    const bool vdec_resize_ok =
+        out_w_ > 0 && out_h_ > 0 &&
+        out_w_ % 16 == 0 && out_h_ % 2 == 0 &&
+        out_w_ >= 128 && out_h_ >= 128 && out_w_ <= 4096 && out_h_ <= 4096 &&
+        !(getenv("PY_VIDEODEC_VDEC_RESIZE") &&
+          std::string(getenv("PY_VIDEODEC_VDEC_RESIZE")) == "0");
+    if (vdec_resize_ok) {
+        vdec_out_w = out_w_;
+        vdec_out_h = out_h_;
+    }
+
     // 尝试使用 VisionSDK DVPP/HiMpi VDEC 硬解（H264/H265，auto/hw 且非强制软解）
     const bool vdec_supported =
         (par->codec_id == AV_CODEC_ID_H264 || par->codec_id == AV_CODEC_ID_HEVC);
@@ -246,12 +276,14 @@ int VideoDecoder::open_decoder() {
             auto vd = std::unique_ptr<VisionSdkVdec>(new VisionSdkVdec());
             std::string verr;
             if (vd->open(par, par->width, par->height, device_id_, channel_id_,
-                         decode_mode_active_, &verr)) {
+                         decode_mode_active_, vdec_out_w, vdec_out_h,
+                         device_jpeg_, jpeg_quality_, &verr)) {
                 used_hw_ = true;
+                device_jpeg_active_ = vd->device_jpeg_enabled();
                 decoder_name_ = (par->codec_id == AV_CODEC_ID_H264)
                                     ? "h264_visionsdk" : "h265_visionsdk";
-                src_w_ = par->width;
-                src_h_ = par->height;
+                src_w_ = vdec_out_w > 0 ? vdec_out_w : par->width;
+                src_h_ = vdec_out_h > 0 ? vdec_out_h : par->height;
                 src_pix_fmt_ = AV_PIX_FMT_NV12;
                 vdec_set(this, std::move(vd));
                 return 0;
@@ -331,7 +363,7 @@ int VideoDecoder::open_stream() {
     // 解析进 codecpar），可直接按 codecpar 打开解码器、无需 find_stream_info 的
     // “软解探测”（该探测用软解解码开头若干包，海康起始包非关键帧会刷屏 PPS/
     // cabac 报错）；但海康 openUrl 的 SDP 常【不带分辨率】（codecpar 宽高为 0），
-    // 此时必须探测以拿到首帧 SPS 的宽高，否则 h264_ascend/h265_ascend 会因
+    // 此时必须探测以拿到首帧 SPS 的宽高，否则 VisionSDK VDEC 会因
     // 分辨率 0x0（Invalid argument）打不开而误回退软解。
     bool need_probe = !is_rtsp_;
     if (!need_probe) {
@@ -373,6 +405,32 @@ int VideoDecoder::open_stream() {
     return 0;
 }
 
+bool VideoDecoder::should_display_packet(const AVPacket* pkt) {
+    if (display_fps_ <= 0.0 || keyframe_only_ || !pkt) return true;
+    const int64_t pts = pkt->pts;
+    if (pts == AV_NOPTS_VALUE) return true;
+    if (display_interval_pts_ <= 0) {
+        const AVRational tb = ifmt_->streams[video_idx_]->time_base;
+        const double sec_per_tick = av_q2d(tb);
+        if (sec_per_tick <= 0.0) return true;
+        double ticks = 1.0 / (display_fps_ * sec_per_tick);
+        if (ticks < 1.0) ticks = 1.0;
+        display_interval_pts_ = static_cast<int64_t>(std::llround(ticks));
+        if (display_interval_pts_ < 1) display_interval_pts_ = 1;
+    }
+    if (next_display_pts_ == AV_NOPTS_VALUE) {
+        next_display_pts_ = pts + display_interval_pts_;
+        return true;
+    }
+    if (pts >= next_display_pts_) {
+        // 保持平均节拍：下一个目标至少比当前晚一个间隔（避免按当前 pts 累加漂移）。
+        next_display_pts_ += display_interval_pts_;
+        while (next_display_pts_ <= pts) next_display_pts_ += display_interval_pts_;
+        return true;
+    }
+    return false;
+}
+
 int VideoDecoder::read_frame() {
     VisionSdkVdec* vd = vdec_for(this);
     if (!ifmt_ || (!dec_ctx_ && !vd)) return 0;   // 未打开 / 已断开
@@ -409,7 +467,7 @@ int VideoDecoder::read_frame() {
         } else {
             int r = avcodec_receive_frame(dec_ctx_, frame_);
             if (r == 0) {
-                // 插件不填 key_frame，用“关键包之后取到的第一帧”近似标记。
+                // VisionSDK VDEC 路径不填 key_frame，用“关键包之后取到的第一帧”近似标记。
                 last_pkt_key_ = (pending_key_frame_ > 0);
                 if (pending_key_frame_ > 0) pending_key_frame_ = 0;
                 if (trace_)
@@ -499,7 +557,7 @@ int VideoDecoder::read_frame() {
                 trace_demux_acc = 0.0;
             }
 
-            // 解复用层稀疏解码：昇腾插件不实现 skip_frame，VDEC 会全量解码。
+            // 解复用层稀疏解码：VisionSDK VDEC 固定 IPB、不实现 skip_frame，会全量解码。
             // 低帧率取帧场景下只放行关键帧及其后 tail 个 P 帧，其余包直接
             // 丢弃，显著降低 VDEC 负载；每段都从关键帧起解，参考链完整。
             if (keyframe_only_) {
@@ -542,7 +600,8 @@ int VideoDecoder::read_frame() {
             if (vd) {
                 int64_t trace_send_pts = trace_ ? pkt_->pts : AV_NOPTS_VALUE;
                 std::string serr;
-                if (vd->send_packet(pkt_, &serr) != 0) {
+                const bool display = should_display_packet(pkt_);
+                if (vd->send_packet(pkt_, display, &serr) != 0) {
                     if (verbose_)
                         fprintf(stderr, "%s送包失败: %s\n", prefix_.c_str(),
                                 serr.c_str());
@@ -575,7 +634,7 @@ int VideoDecoder::read_frame() {
             continue;
         }
         if (trace_) trace_->on_packet_sent(trace_send_pts);
-        // 关键帧标记只能由关键包置位，不被后续非关键包清零：插件送完关键包后
+        // 关键帧标记只能由关键包置位，不被后续非关键包清零：VDEC 送完关键包后
         // 往往还取不到帧（异步），此时若清零会把该关键帧误标成非关键帧。
         if (pkt_->flags & AV_PKT_FLAG_KEY) pending_key_frame_ = 1;
         pkt_pending_ = false;

@@ -8,7 +8,7 @@
 - 低延迟拉流：RTSP 解复用开启 `AVFMT_FLAG_NOBUFFER`，解码器开启 `AV_CODEC_FLAG_LOW_DELAY`。
 
 1. 打开输入并探测流信息，找到视频流
-2. 按编码类型选择解码器：优先 `h264_ascend` / `h265_ascend`，否则回退软解（`--hw` 可强制）
+2. 按编码类型选择解码器：优先 VisionSDK DVPP VDEC 硬解（`h264_visionsdk` / `h265_visionsdk`），否则回退软解（`--hw` 可强制）
 3. 创建 FFmpeg 内置 MJPEG 编码器，配置 `swscale` 完成 解码格式 → JPEG 格式 转换
 4. 主循环：读帧（内部读包 → 昇腾硬解）→ 按保存间隔截帧 → 转码 JPEG → 按保存时间命名写文件
 5. RTSP 断线自动重连（默认最多 3 次）
@@ -24,6 +24,8 @@ ascend_decoder/
 │   └── py_ascend_decoder_bind.hpp # pybind11 模块 RtspDecoder 类声明（内部）
 ├── src/
 │   ├── decoder.cpp                # 共享解码核心实现
+│   ├── vision_sdk_vdec.cpp        # VisionSDK DVPP VDEC 硬解通道（建通道/送包/取帧）
+│   ├── vision_sdk_vdec.h          # VisionSDK DVPP VDEC 通道声明
 │   ├── log.cpp                    # 诊断日志实现（JSONL 汇总/逐帧/CPU 采样）
 │   ├── ascend_decoder.cpp         # CLI 主程序（参数解析 + JPEG 存图）
 │   └── py_ascend_decoder_bind.cpp # pybind11 模块实现 + 模块注册
@@ -36,10 +38,8 @@ ascend_decoder/
 │   ├── TROUBLESHOOTING.md        # 故障排查（症状 / 原因 / 处理 / 验证）
 │   ├── TEST_REPORT.md            # 测试报告（容量 / 实时性 / 限速验证）
 │   └── OPTIMIZATION.md           # 优化建议、已完成项与后续规划
-├── ffmpeg/
-│   └── ffmpeg_build.ascend.sh    # 昇腾官方 FFmpeg 编译脚本（n4.4.1 + 官方补丁）
 ├── scripts/
-│   └── env.sh                    # 运行环境初始化（检测 FFmpeg/toolkit 并导出 LD_LIBRARY_PATH/PYTHONPATH）
+│   └── env.sh                    # 运行环境初始化（检测可选 FFmpeg 前缀/toolkit 并导出 LD_LIBRARY_PATH/PYTHONPATH）
 ├── skills/
 │   └── decoder-log-analysis/     # 诊断日志分析 skill（流程 + 字段口径 + 报告脚本 + 自测）
 ├── test/                         # 测试 / 压测脚本
@@ -68,10 +68,10 @@ openUrl 网关在 PLAY 阶段返回 500（网关要求 SDP 里所有轨都 SETUP
 
 ## 多路硬解与 channel_id
 
-`h264_ascend` / `h265_ascend` 插件若不设 `channel_id`，所有实例默认共用 channel 0 →
-同一 device 上第 2 路硬解 `create` 失败（`-1610252284`），表现为“每 device 只能 1 路硬解”。
-同一 device 并发多路硬解时，务必给每路分配**互不相同**的 `channel_id`
-（0..N-1；不同 device 各自从 0 起；同一摄像头断流重连/重建时沿用同一编号）。
+VisionSDK VDEC 创建通道时会从指定 `channel_id` 起查找空闲通道（`channel_id<0` 时从 0 起）；
+显式传入被占用时会打印提示并自动使用空闲通道。同一 device 并发多路硬解时，建议给每路分配
+**互不相同**的 `channel_id`（0..N-1；不同 device 各自从 0 起；同一摄像头断流重连/重建时沿用同一编号），
+以便稳定复现与排查；也可交由自动分配。
 
 实测（310P3 双 device、1080p H.264/H.265，全程保持解码）：**48 路同时常驻硬解、
 每路 ~21-27fps 实时、0 回退、未到上限**（阶梯保持测试见
@@ -107,15 +107,15 @@ openUrl 网关在 PLAY 阶段返回 500（网关要求 SDP 里所有轨都 SETUP
 
 ## 解码帧型与稀疏解码（decode_mode / sparse）
 
-昇腾插件 `ascend_dec.c` **不实现 `skip_frame`**，因此单靠 `skip_frame`（`decode_mode=1/2`
+VisionSDK VDEC 固定使用 IPB 模式，**不实现 `skip_frame`**，因此单靠 `skip_frame`（`decode_mode=1/2`
 原来只设它）对硬解**无效**，VDEC 仍全量解码。为此在**解复用层**新增稀疏解码：
 
 - `decode_mode=2`（或 `--keyframe-only` / py `decode_mode=2`）只放行**关键帧及其后
   `sparse_tail` 个 P 帧**，其余包直接丢弃，真正降低 VDEC 负载（每段仍从关键帧起解，
   参考链完整，不花屏）。`sparse_tail` 显式值即保留帧数；`<0` 时按
   `N=ceil(target_fps×GOP)+1` 自动估算（首个 GOP 先只解关键帧）。
-- `decode_mode=1`（仅 I/P，丢 B）仍只设 `skip_frame`，对**软解**生效；硬解插件无法在
-  解复用层区分 P/B，故对硬解无效果（保留兼容）。
+- `decode_mode=1`（仅 I/P，丢 B）仍只设 `skip_frame`，对**软解**生效；VisionSDK VDEC 固定
+  IPB，无法在解复用层区分 P/B，故对硬解无效果（保留兼容）。
 
 实测（10s/250 帧、GOP=50 的样本）：全解 250 帧；`sparse_tail=0` 解 5 帧；
 `sparse_tail=5` 解 30 帧。
@@ -127,11 +127,11 @@ openUrl 网关在 PLAY 阶段返回 500（网关要求 SDP 里所有轨都 SETUP
 ## 出帧完整性修复
 
 - **EOF flush**：昇腾 VDEC 异步出帧，旧实现在 `av_read_frame` 见 EOF 时直接关流，
-  管线里未产出的尾帧全部丢失（曾出现插件“出 49 帧”而应用“解码 0 帧”）。现在 EOF 时
+  管线里未产出的尾帧全部丢失（曾出现 VDEC“出 49 帧”而应用“解码 0 帧”）。现在 EOF 时
   送 `flush(NULL)` 并逐帧排空到 `AVERROR_EOF`（含 `EAGAIN` 重试）。
 - **送包不丢包**：`avcodec_send_packet` 在“已有一帧待取”时会返回 `EAGAIN`，旧实现
   直接丢包（快速读文件时每几十帧丢 1 帧）。现在保留该包，先 `receive` 腾空再重试。
 - **本地文件不再设 `AVFMT_FLAG_NOBUFFER`**：该标志会让 mp4 带 B 帧码流按 PTS 而非 DTS
   顺序出包，硬解参考帧错乱大量丢帧（实测 50 帧只出 20 帧）。仅 RTSP 保留（低延迟）。
-- **关键帧标记**：插件不设置 `AVFrame.key_frame`，改用解码核心维护的“关键包后的第一帧”
-  （`last_packet_key()`），`only_key_frame=1` 才真正可用。
+- **关键帧标记**：VisionSDK VDEC 路径不设置 `AVFrame.key_frame`，改用解码核心维护的
+  “关键包后的第一帧”（`last_packet_key()`），`only_key_frame=1` 才真正可用。

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-用 py_videodec（昇腾 FFmpeg）直接复现线上 PLAY 500
-=====================================================
+用 py_videodec（VisionSDK VDEC）直接复现线上 PLAY 500
+====================================================
 
 目的
 ----
 线上 36 路失败报错是 `method PLAY failed: 500`，而标准 RTSP 客户端（TCP）
-48 路全成功。要确认是不是 py_videodec（昇腾定制 FFmpeg）与海康 openUrl
+48 路全成功。要确认是不是 py_videodec 与海康 openUrl
 网关的兼容问题，就必须用 py_videodec 本身来打开流 —— 外部 ffmpeg 二进制
 行为不同，测不了。
 

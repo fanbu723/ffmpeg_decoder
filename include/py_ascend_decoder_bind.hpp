@@ -50,8 +50,8 @@ public:
     py::object decode_frame();
 
     // ---- 诊断 / 软硬解判断（重连后可能变化）----
-    bool used_hw();                    // 当前是否昇腾硬解（h264_ascend/h265_ascend）
-    std::string decoder_name();        // 当前解码器名（如 h265_ascend / hevc）
+    bool used_hw();                    // 当前是否昇腾硬解（h264_visionsdk/h265_visionsdk）
+    std::string decoder_name();        // 当前解码器名（如 h265_visionsdk / hevc）
 
 private:
     void worker_loop();   // 后台消费线程：read_frame → convert → 更新最新帧槽
@@ -66,6 +66,8 @@ private:
     int channel_id_ = -1;
     int decode_mode_ = -1;  // 0=全解 1=仅I/P 2=仅关键帧；<0=环境/默认
     int sparse_tail_ = -1;  // decode_mode=2 时每关键帧后额外解 P 帧数（<0=自动）
+    bool core_display_fps_ = false;  // true=由解码核心在 D2H 前按 target_fps 选帧
+    // 此时硬解路径 worker 不再叠加限速，避免双重限频丢帧
     int output_width_ = 0;
     int output_height_ = 0;
     std::string decoder_choice_ = "auto";  // auto|hw|sw

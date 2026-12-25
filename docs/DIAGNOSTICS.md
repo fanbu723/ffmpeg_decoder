@@ -39,7 +39,7 @@ ASCEND_DEC_LOG=frames ASCEND_DEC_LOG_SAMPLE=10 ASCEND_DEC_LOG_SLOW_MS=200 \
   重新对齐到期时刻）、`key_filtered`、各类 `*_fps`、`in`/`drop` 计数。
 - **消费端**：`consumer_calls`、`consumer_missed_frames`、`consumer_seq_gap_max`、
   `slot_age_ms`、`consumer_wait_ms`。
-- **上下文**：`src`（已脱敏 `***@`）、`decoder`（如 `h264_ascend`/`h265_ascend`/`h264`）、
+- **上下文**：`src`（已脱敏 `***@`）、`decoder`（如 `h264_visionsdk`/`h265_visionsdk`/`h264`）、
   `hw`、`channel_id`（VDEC 通道号，多路排查用）、`decode_mode`、`target_fps`、
   `sparse_tail`、`cpu_pct`（进程级）、`gop_ms`、`reconnect`。
 

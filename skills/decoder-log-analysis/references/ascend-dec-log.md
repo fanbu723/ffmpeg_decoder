@@ -45,7 +45,7 @@ ASCEND_DEC_LOG=frames ASCEND_DEC_LOG_SAMPLE=10 ASCEND_DEC_LOG_SLOW_MS=200 \
 |---|---|---|
 | 身份 | `kind`、`pid`、`inst` | 记录类型、进程号、实例号；分组键为 `(pid, inst)` |
 | 时间 | `ts_ms`、`dt_s` | 墙钟时间；本汇总窗口时长（秒） |
-| 上下文 | `src`、`prefix`、`decoder`、`hw`、`channel_id`、`decode_mode`、`target_fps`、`sparse_tail`、`live` | 源（账号已脱敏）、日志前缀、解码器名（如 `h264_ascend`）、是否硬件解码、VDEC `channel_id`、解码模式、目标帧率、稀疏尾帧、是否直播 |
+| 上下文 | `src`、`prefix`、`decoder`、`hw`、`channel_id`、`decode_mode`、`target_fps`、`sparse_tail`、`live` | 源（账号已脱敏）、日志前缀、解码器名（如 `h264_visionsdk`）、是否硬件解码、VDEC `channel_id`、解码模式、目标帧率、稀疏尾帧、是否直播 |
 | 吞吐 | `pkt_fps`、`decoded_fps`、`published_fps`、`saved_fps` | 窗口内每秒包数/解码帧数/发布帧数/保存帧数 |
 | 播放进度 | `decoded_media_rate`、`pkt_drift_ms`、`dec_drift_ms` | 直播流媒体速率（1.0=跟上实时）；包漂移、解码漂移（看趋势与速率，绝对偏移无意义；绝对值为 `-1` 表示不适用） |
 | 解复用 | `demux_wait_ms`、`pkt_iat_ms`、`pkt_delta_ms`、`pkt_jitter_ms`、`pkt_gap` | 解复用等待、包到达间隔、媒体时间间隔、抖动（统计对象）；`pkt_gap` 为间隔超过 `max(2×帧间隔, 100ms)` 的计数 |

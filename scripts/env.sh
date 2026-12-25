@@ -6,9 +6,9 @@
 #   source scripts/env.sh
 #
 # 检测并导出：
-#   FFMPEG_ASCEND     FFMPEG_ASCEND / ASCEND_FFMPEG_PREFIX → /app/ffmpeg-ascend
-#                     → temp/ffmpeg/build/ffmpeg-ascend
-#   LD_LIBRARY_PATH   产物目录 build/ + ffmpeg-ascend/lib + 昇腾运行库
+#   FFMPEG_ASCEND     可选的独立 FFmpeg 前缀（FFMPEG_ASCEND / ASCEND_FFMPEG_PREFIX
+#                     → /app/ffmpeg-ascend → temp/ffmpeg/build/ffmpeg-ascend）
+#   LD_LIBRARY_PATH   产物目录 build/ + 可选 FFmpeg lib + 昇腾运行库
 #   PYTHONPATH        build/ + 仓库根
 #
 # 说明：ASCEND_TOOLKIT_HOME 默认 /usr/local/Ascend/ascend-toolkit/latest；
@@ -60,11 +60,11 @@ done
 if [ -n "${_env_ffmpeg}" ]; then
     export FFMPEG_ASCEND="${_env_ffmpeg}"
 else
-    echo "[env.sh] 警告：未找到昇腾 FFmpeg（FFMPEG_ASCEND / ASCEND_FFMPEG_PREFIX /" \
+    echo "[env.sh] 未找到独立 FFmpeg 前缀（FFMPEG_ASCEND / ASCEND_FFMPEG_PREFIX /" \
          "/app/ffmpeg-ascend / temp/ffmpeg/build/ffmpeg-ascend），将使用系统 FFmpeg" >&2
 fi
 
-# 顺序：产物目录与 ffmpeg-ascend 放在系统库之前，避免误加载系统 FFmpeg
+# 顺序：产物目录与可选独立 FFmpeg 前缀放在系统库之前，保持与构建时一致
 _env_prepend LD_LIBRARY_PATH "${ASCEND_TOOLKIT_HOME}/lib64"
 _env_prepend LD_LIBRARY_PATH "${ASCEND_TOOLKIT_HOME}/runtime/lib64"
 _env_prepend LD_LIBRARY_PATH "${_env_repo}/build"

@@ -1,7 +1,7 @@
 // =============================================================
-// ascend_decoder — 基于 FFmpeg 的昇腾硬解码取帧工具
+// ascend_decoder — 基于 FFmpeg 解复用 + VisionSDK VDEC 硬解的取帧工具
 //
-// 使用昇腾硬件解码器（h264_ascend / h265_ascend）解码本地视频或 RTSP 流，
+// 使用 VisionSDK DVPP VDEC 硬解（h264_visionsdk / h265_visionsdk）解码本地视频或 RTSP 流，
 // 按“保存时刻”命名，把画面保存为 JPEG 图片到本地目录。
 //
 // 解码核心（打开/硬解/重连/转换）见 decoder.h / decoder.cpp，
@@ -33,7 +33,7 @@ void signal_handler(int sig) {
 static void print_help(const char* prog) {
     printf(
         "用法: %s -i <输入> [选项]\n"
-        "基于 FFmpeg 的昇腾硬解码取帧工具：解码后按保存时间命名保存 JPEG 图片。\n"
+        "昇腾硬解码取帧工具（VisionSDK DVPP VDEC）：解码后按保存时间命名保存 JPEG 图片。\n"
         "\n"
         "必填:\n"
         "  -i <input>      输入：本地视频文件 或 rtsp:// 地址\n"
@@ -46,6 +46,11 @@ static void print_help(const char* prog) {
         "  --hw            强制使用昇腾硬件解码器（找不到则报错退出）\n"
         "  --sw            强制软件解码\n"
         "  --device-id <id> 昇腾解码设备号（默认 0，多卡时指定用哪块 NPU）\n"
+        "  --resize <WxH> 输出尺寸（宽 16/高 2 对齐，范围 128..4096；硬解由 VDEC resize，\n"
+        "                 软解由 swscale；默认原尺寸）\n"
+        "  --decode-fps <fps> 低频取帧：硬解在 D2H 前只保留约 fps 帧（<=0=全部，默认 0）\n"
+        "  --device-jpeg    设备侧 JPEGE 直接编码 JPEG，只回传压缩字节（需硬解；失败回退）\n"
+        "  --jpeg-quality <1-99> 设备侧 JPEG 质量，越大越清晰（默认 90）\n"
         "  --decode-mode <0|1|2> 解码帧型：0=全解 1=仅I/P(软解) 2=稀疏(关键帧+tail)\n"
         "  --sparse-tail <n> decode-mode=2 时每关键帧后额外解 n 个 P 帧（-1=按 target 自动）\n"
         "  --keyframe-only  只解关键帧（等价 decode-mode=2 --sparse-tail 0）\n"
@@ -103,13 +108,13 @@ static void free_jpeg() {
     g_jfmt = AV_PIX_FMT_NONE;
 }
 
-// 按当前解码分辨率初始化 JPEG 编码器与输出帧
-static int init_jpeg(VideoDecoder* dec, int quality) {
+// 按当前解码分辨率（或指定的输出尺寸）初始化 JPEG 编码器与输出帧
+static int init_jpeg(VideoDecoder* dec, int quality, int req_w, int req_h) {
     free_jpeg();
     const AVCodec* jenc = avcodec_find_encoder(AV_CODEC_ID_MJPEG);
     if (!jenc) { fprintf(stderr, "找不到 MJPEG 编码器\n"); return -1; }
-    g_jw = dec->src_width() & ~1;      // JPEG 需要偶数宽高
-    g_jh = dec->src_height() & ~1;
+    g_jw = (req_w > 0 ? req_w : dec->src_width()) & ~1;   // JPEG 需要偶数宽高
+    g_jh = (req_h > 0 ? req_h : dec->src_height()) & ~1;
     if (g_jw <= 0) g_jw = 2;
     if (g_jh <= 0) g_jh = 2;
     g_jctx = avcodec_alloc_context3(jenc);
@@ -146,11 +151,44 @@ static double ms_since(std::chrono::steady_clock::time_point t0) {
         .count();
 }
 
-// 把一帧转码成 JPEG 并写入文件
+// 把一帧转码成 JPEG（或直接写出设备侧 JPEG）并写入文件
 static int save_frame(VideoDecoder* dec, const AVFrame* frame,
                       const std::string& outdir, int seq, AVPacket* jpkt,
-                      SaveTiming* timing = nullptr) {
+                      bool device_jpeg, SaveTiming* timing = nullptr) {
     const auto t_save0 = std::chrono::steady_clock::now();
+    if (device_jpeg) {
+        const uint8_t* jdata = frame->data[0];
+        const size_t jsize = (frame->buf[0] && frame->buf[0]->size > 0)
+                                 ? frame->buf[0]->size
+                                 : (frame->pkt_size > 0 ? (size_t)frame->pkt_size : 0);
+        if (!jdata || jsize == 0) {
+            if (timing) timing->save_ms = ms_since(t_save0);
+            return -1;
+        }
+        const auto t_write0 = std::chrono::steady_clock::now();
+        char name[512];
+        make_timestamp_name(name, sizeof(name), outdir.c_str(), seq);
+        FILE* f = fopen(name, "wb");
+        int wrote = 0;
+        if (f) {
+            if (fwrite(jdata, 1, jsize, f) == jsize) wrote = 1;
+            fclose(f);
+        }
+        const double write_ms = ms_since(t_write0);
+        if (wrote) {
+            char tb[32];
+            format_time(tb, sizeof(tb));
+            fprintf(stderr, "\n[保存] %s → %s (device jpeg %zu bytes)\n",
+                    tb, name, jsize);
+        }
+        if (timing) {
+            timing->conv_ms = 0.0;
+            timing->encode_ms = 0.0;
+            timing->write_ms = write_ms;
+            timing->save_ms = ms_since(t_save0);
+        }
+        return wrote ? 0 : -1;
+    }
     const uint8_t* data = nullptr;
     int linesize = 0, ow = 0, oh = 0;
     const auto t_conv0 = std::chrono::steady_clock::now();
@@ -213,6 +251,10 @@ int main(int argc, char* argv[]) {
     int device_id = 0;                     // 昇腾解码设备号（默认 0）
     int decode_mode = -1;                  // 解码帧型：0/1/2；-1=默认
     int sparse_tail = -1;                  // 稀疏解码每关键帧后额外解 P 帧数
+    int resize_w = 0, resize_h = 0;        // 可选输出尺寸（0=原尺寸）
+    double decode_fps = 0.0;               // 硬解 D2H 前限频（<=0=全部）
+    bool device_jpeg = false;              // 设备侧 JPEGE 输出
+    int jpeg_quality = 90;                 // 设备侧 JPEG 质量
     bool force_hw = false, force_sw = false, keyframe_only = false;
     bool verbose = false;
 
@@ -231,6 +273,29 @@ int main(int argc, char* argv[]) {
         else if (a == "--hw") force_hw = true;
         else if (a == "--sw") force_sw = true;
         else if (a == "--device-id") device_id = atoi(next("--device-id").c_str());
+        else if (a == "--resize") {
+            std::string spec = next("--resize");
+            int w = 0, h = 0;
+            char extra = 0;
+            if (sscanf(spec.c_str(), "%dx%d%c", &w, &h, &extra) != 2 ||
+                w < 128 || h < 128 || w > 4096 || h > 4096 ||
+                (w % 16) != 0 || (h % 2) != 0) {
+                fprintf(stderr, "--resize 参数非法: %s（需 WxH，宽 16 对齐、高 2 对齐，范围 128..4096）\n",
+                        spec.c_str());
+                return 1;
+            }
+            resize_w = w;
+            resize_h = h;
+        }
+        else if (a == "--decode-fps") decode_fps = atof(next("--decode-fps").c_str());
+        else if (a == "--device-jpeg") device_jpeg = true;
+        else if (a == "--jpeg-quality") {
+            jpeg_quality = atoi(next("--jpeg-quality").c_str());
+            if (jpeg_quality < 1 || jpeg_quality > 99) {
+                fprintf(stderr, "--jpeg-quality 需在 1..99\n");
+                return 1;
+            }
+        }
         else if (a == "--decode-mode") decode_mode = atoi(next("--decode-mode").c_str());
         else if (a == "--sparse-tail") sparse_tail = atoi(next("--sparse-tail").c_str());
         else if (a == "--keyframe-only") keyframe_only = true;
@@ -243,6 +308,10 @@ int main(int argc, char* argv[]) {
         print_help(argv[0]);
         return 1;
     }
+    if (device_jpeg && force_sw) {
+        fprintf(stderr, "--device-jpeg 需要硬解，不能与 --sw 同时使用\n");
+        return 1;
+    }
 
     // ---------- 解码器：共享核心 VideoDecoder ----------
     VideoDecoder decoder;
@@ -251,6 +320,9 @@ int main(int argc, char* argv[]) {
                                : force_sw ? DecoderChoice::Sw
                                           : DecoderChoice::Auto);
     decoder.set_device_id(device_id);
+    decoder.set_output_size(resize_w, resize_h);
+    decoder.set_display_fps(decode_fps);
+    decoder.set_device_jpeg(device_jpeg, jpeg_quality);
     decoder.set_decode_mode(decode_mode);
     // decode-mode=2 / --keyframe-only：开启解复用层稀疏解码（硬解忽略 skip_frame）。
     if (keyframe_only || decode_mode == 2)
@@ -267,9 +339,14 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "%s\n", open_err.empty() ? "打开输入失败" : open_err.c_str());
         return 1;
     }
-    fprintf(stderr, "分辨率: %dx%d | 输出格式: JPEG\n",
-            decoder.src_width(), decoder.src_height());
-    if (init_jpeg(&decoder, quality) < 0) return 1;
+    fprintf(stderr, "分辨率: %dx%d | 输出格式: JPEG%s\n",
+            decoder.src_width(), decoder.src_height(),
+            decoder.output_is_jpeg() ? "(device JPEGE)" : "");
+    if (device_jpeg && !decoder.output_is_jpeg()) {
+        fprintf(stderr, "[warn] 设备侧 JPEGE 未启用，回退 FFmpeg MJPEG 编码\n");
+    }
+    if (!decoder.output_is_jpeg() &&
+        init_jpeg(&decoder, quality, resize_w, resize_h) < 0) return 1;
 
     AVPacket* jpkt = av_packet_alloc();
     int64_t start = 0, last_save = 0, last_progress = 0;
@@ -297,7 +374,8 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, "\n[重连] 第 %d 次重连...\n",
                     reconnect_n - decoder.reconnect_left() + 1);
             if (decoder.reconnect()) {
-                if (init_jpeg(&decoder, quality) < 0) break;
+                if (!decoder.output_is_jpeg() &&
+                    init_jpeg(&decoder, quality, resize_w, resize_h) < 0) break;
                 fprintf(stderr, "重连成功\n");
                 continue;
             }
@@ -325,7 +403,10 @@ int main(int argc, char* argv[]) {
                          (now - last_save >= (int64_t)interval_s * 1000000);
         if (need_save && (max_saves == 0 || saved < (int64_t)max_saves)) {
             last_save = now;
-            if (save_frame(&decoder, frame, outdir, seq, jpkt, &st) == 0) {
+            const bool dev_jpeg = decoder.output_is_jpeg();
+            if (!dev_jpeg && !g_jctx &&
+                init_jpeg(&decoder, quality, resize_w, resize_h) < 0) break;
+            if (save_frame(&decoder, frame, outdir, seq, jpkt, dev_jpeg, &st) == 0) {
                 saved_this = true;
                 saved++;
                 seq++;
