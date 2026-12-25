@@ -583,23 +583,31 @@ int VisionSdkVdec::send_packet(const AVPacket* pkt, bool display, std::string* e
             stream.addr = stream_buf;
             stream.len = static_cast<hi_u32>(size);
 
-            uint32_t pic_size = static_cast<uint32_t>(width_stride_ * height_stride_) *
-                                kYuvSizeNum / kYuvSizeDen;
-            r = hi_mpi_dvpp_malloc(static_cast<hi_u32>(device_id_), &pic_buf,
-                                   static_cast<hi_u64>(pic_size));
-            if (r != 0) {
-                hi_mpi_dvpp_free(stream_buf);
-                if (err) *err = "hi_mpi_dvpp_malloc picture failed";
-                return -1;
-            }
             // VDEC 硬件 resize：0 表示不缩放；非 0 时输出 out_width_ x out_height_。
             pic.width = out_width_ > 0 ? static_cast<hi_u32>(out_width_) : 0;
             pic.height = out_height_ > 0 ? static_cast<hi_u32>(out_height_) : 0;
             pic.width_stride = static_cast<hi_u32>(width_stride_);
             pic.height_stride = static_cast<hi_u32>(height_stride_);
-            pic.buffer_size = pic_size;
             pic.pixel_format = HI_PIXEL_FORMAT_YUV_SEMIPLANAR_420;
-            pic.vir_addr = reinterpret_cast<hi_u64>(pic_buf);
+            if (display) {
+                uint32_t pic_size =
+                    static_cast<uint32_t>(width_stride_ * height_stride_) *
+                    kYuvSizeNum / kYuvSizeDen;
+                r = hi_mpi_dvpp_malloc(static_cast<hi_u32>(device_id_), &pic_buf,
+                                       static_cast<hi_u64>(pic_size));
+                if (r != 0) {
+                    hi_mpi_dvpp_free(stream_buf);
+                    if (err) *err = "hi_mpi_dvpp_malloc picture failed";
+                    return -1;
+                }
+                pic.buffer_size = pic_size;
+                pic.vir_addr = reinterpret_cast<hi_u64>(pic_buf);
+            } else {
+                // 非显示帧/参数集包：不分配输出图缓冲（避免 VDEC 不返回该帧时泄漏）；
+                // 参考帧链仍由 VDEC 内部缓冲区维护。
+                pic.buffer_size = 0;
+                pic.vir_addr = 0;
+            }
         } else if (!eos) {
             stream.addr = nullptr;
             stream.len = 0;
@@ -699,11 +707,13 @@ void VisionSdkVdec::worker_loop() {
         }
         if (stream.addr) hi_mpi_dvpp_free(stream.addr);
         const uint32_t dec_result = frame.v_frame.frame_flag;
-        if (dec_result != 0 && frame.v_frame.virt_addr[0]) {
-            hi_mpi_dvpp_free(frame.v_frame.virt_addr[0]);
-        }
         if (dec_result != 0 || frame.v_frame.virt_addr[0] == nullptr ||
             stream.need_display == HI_FALSE) {
+            // 错误帧或 need_display=false 跳过的帧也必须归还输出图缓冲，
+            // 否则每次跳帧泄漏一个 pic_buf（多路/长跑会耗尽设备内存）。
+            if (frame.v_frame.virt_addr[0]) {
+                hi_mpi_dvpp_free(frame.v_frame.virt_addr[0]);
+            }
             hi_mpi_vdec_release_frame(channel_, &frame);
             continue;
         }

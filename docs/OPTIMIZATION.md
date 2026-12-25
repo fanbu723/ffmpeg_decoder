@@ -302,6 +302,9 @@
      CLI 新增 `--decode-fps <fps>`；默认 `0` 全帧输出不变；
   3. 实测 30s/750 帧 1080p 样本：默认返回 750 帧；`--display-fps 2` 返回 **60 帧**
      （D2H 帧数/字节降至 1/12.5，接近 2fps×30s 预期），`--decode-fps 2` CLI 同结果；
+     修复非显示帧/extradata 的 `pic_buf` 未归还泄漏（多路跳帧会耗尽设备内存）；
+     64 路 0/1 全样本单循环 `display_fps=2`：解码吞吐约 **12434.7 源 fps**、仅 **3840 帧 D2H**
+     （~994.8 fps 返回），0 错误；
   4. 验证命令：`./build/ascend_decoder -i temp/test_1080p25_30s.mp4 -o /tmp/f2 -f 0 --decode-fps 2`
      应保存 ~60 张；`python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4
      --devices 0 --parallel 1 --window 0 --loops 1 --display-fps 2 --json` 应 `frames≈60`；
@@ -420,6 +423,7 @@
 | 2026-12-23 | 完成 OPT-001/002/003/004/006；新增冒烟测试与 `scripts/env.sh`，同步探针文档与定位 | `bash build.sh cli/py`、`test_decoder_smoke` 2 passed（未设样本 2 skipped）、skill pytest 2 passed、`source scripts/env.sh` 后 `ldd` 无 `not found`、`py_compile`、`git diff --check` 均通过 |
 | 2026-12-25 | 补充 VisionSDK 分支现状、0/1 双芯吞吐/D2H/通道实测，并登记后续 OPT-112~117（pinned D2H、VDEC/VPC resize、设备侧 JPEG/推理、D2H 前跳帧、吞吐基准、跨卡扩展） | 基于 2026-12-25 实测；`git diff --check` 通过 |
 | 2026-12-25 | 完成 OPT-112/113/115/116/117 与 OPT-114 CLI 设备侧 JPEG；新增 pinned 池/回退、VDEC resize、`--decode-fps`、`--device-jpeg`、吞吐/通道基准脚本；修复 dev1 SYS_NOT_READY 通道自动跳过 | `bash build.sh all` 通过；`test_decoder_smoke` 2 passed；skill pytest 2 passed；`py_compile`、`git diff --check` 通过；bench 基线/对比/跨卡数据见现状快照 |
+| 2026-12-25 | 修复 `need_display=HI_FALSE` 跳帧与 extradata 未归还 `pic_buf` 导致的设备内存泄漏；非显示帧不再分配输出图缓冲 | `--hw` 前 3 帧 MD5 与基线一致；`--decode-fps 2` 返回 60 帧；64 路 0/1 `display_fps=2` 单循环 3840 D2H 帧、0 错误 |
 
 ## 附：开发与提交约定
 
