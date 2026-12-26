@@ -59,7 +59,7 @@ ASCEND_DEC_LOG=frames ASCEND_DEC_LOG_SAMPLE=10 ASCEND_DEC_LOG_SLOW_MS=200 \
 | 重连/编码 | `reconnect`、`reconnect_total`、`gop_ms` | 窗口/累计重连次数；最近 GOP 时长（ms） |
 | 硬解阶段 | `vdec_frame_ms`、`vdec_get_wait_ms`、`d2h_ms`、`device_jpeg_ms`、`worker_iter_ms`、`queue_wait_ms`、`d2h_bytes_per_s`、`d2h_gbps` | 硬解各阶段耗时分布与回传带宽；软解时为 `null`/0；`vdec_frame_ms`=送包→worker 产出（含解码+D2H/JPEG+worker），`queue_wait_ms`=worker 产出→`receive_frame` 取走；`d2h_gbps` 为十进制 GB/s（低带宽看 `d2h_bytes_per_s`） |
 | 硬解计数 | `send_buf_full_retry`、`send_buf_full_wait_ms`、`send_error`、`get_error`、`get_empty`、`display_skip` | 送包缓冲满重试次数/等待、送包/取帧错误、取帧空等（每次约 100ms）、`need_display=false` 跳帧数 |
-| 上下文 | `width`、`height`、`pix_fmt`、`out_width`、`out_height`、`device_id`、`transport`、`device_jpeg`、`jpeg_quality` | 源分辨率/像素格式、VDEC 输出尺寸、设备号、传输协议、设备侧 JPEG 配置 |
+| 上下文 | `width`、`height`、`pix_fmt`、`out_width`、`out_height`、`device_id`、`transport`、`device_jpeg`、`device_callback`、`jpeg_quality` | 源分辨率/像素格式、VDEC 输出尺寸、设备号、传输协议、设备侧 JPEG/帧回调配置（回调模式 `d2h_bytes=0`） |
 | 漂移统计 | `pkt_drift_stats_ms`、`dec_drift_stats_ms` | 窗口内漂移统计对象；同时保留标量 `pkt_drift_ms`/`dec_drift_ms` |
 | 错误 | `error_count`、`error_total`、`last_error`、`last_error_age_ms` | 窗口/累计错误数、最近错误文本与距现在时间 |
 | 资源 | `cpu_pct`、`decode_thread_cpu_pct`、`consumer_thread_cpu_pct`、`rss_mb`、`hwm_mb`、`threads`、`fds` | 进程级/解码循环线程/消费线程 CPU%、RSS/HWM、线程数、fd 数；线程级 -1 表示未采样；设备侧利用率用 `npu-smi` 另看 |

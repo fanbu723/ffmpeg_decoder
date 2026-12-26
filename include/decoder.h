@@ -22,7 +22,9 @@ extern "C" {
 
 #include "log.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -32,6 +34,28 @@ enum class DecoderChoice {
     Hw,    // 强制昇腾硬解，找不到则失败
     Sw,    // 强制软解
 };
+
+// 设备侧解码帧视图：仅在 set_device_frame_callback() 的回调执行期间有效，
+// 回调返回后设备帧缓冲区即被释放/归还，不可保存指针。
+// 内存为设备侧 NV12：y_plane 指向 Y 平面，uv_plane 指向半平面 UV；
+// 两者大小分别为 width_stride*height_stride 与 y_bytes/2。
+// 下游可在回调内直接用 ACL/MindSpore/VisionSDK 消费该设备地址。
+struct DeviceFrameView {
+    int device_id = 0;
+    int channel_id = -1;
+    int width = 0;              // 显示宽（含 VDEC resize 输出尺寸）
+    int height = 0;
+    int width_stride = 0;       // 设备行 stride
+    int height_stride = 0;
+    int64_t pts = 0;
+    int pict_type = 0;          // AV_PICTURE_TYPE_*
+    bool key = false;
+    void* y_plane = nullptr;    // 设备地址：Y 平面起点
+    void* uv_plane = nullptr;   // 设备地址：UV 半平面起点
+    size_t y_bytes = 0;
+    size_t uv_bytes = 0;
+};
+using DeviceFrameCallback = std::function<void(const DeviceFrameView&)>;
 
 class VideoDecoder {
 public:
@@ -63,6 +87,14 @@ public:
     // 软解或 JPEGE 初始化失败时自动回退原 host 路径（output_is_jpeg() 为 false）。
     void set_device_jpeg(bool on, int quality = 90);
     bool output_is_jpeg() const { return device_jpeg_active_; }
+    // 设备侧帧回调（可选，须在 open() 之前设置）：硬解路径在 VDEC 取帧后直接
+    // 以设备帧 NV12 地址调用回调，不执行整帧 D2H；read_frame() 仍返回元数据帧
+    // （format=AV_PIX_FMT_NONE、data[0]=nullptr、width/height/pts/pict_type 有效）
+    // 用于驱动解码循环。回调在 VDEC worker 线程执行（ACL context 已设置），
+    // 不得阻塞或保存 DeviceFrameView 指针；回调抛异常会记一次 get_error 并丢弃该帧。
+    // 软解回退或未走硬解时回调不生效，行为保持原 host 路径（device_frame_callback_active() 为 false）。
+    void set_device_frame_callback(DeviceFrameCallback cb);
+    bool device_frame_callback_active() const { return device_frame_cb_active_; }
     bool keyframe_only() const { return keyframe_only_; }
     void set_verbose(bool v);                   // 打印解码器信息到 stderr
     void set_log_prefix(const char* p);         // stderr 日志前缀（默认空）
@@ -150,6 +182,8 @@ private:
     bool device_jpeg_ = false;     // 请求设备侧 JPEG 编码
     int jpeg_quality_ = 90;
     bool device_jpeg_active_ = false;   // 硬解实际启用了设备侧 JPEG
+    DeviceFrameCallback device_frame_cb_;
+    bool device_frame_cb_active_ = false;   // 硬解实际启用了设备侧帧回调
     double display_fps_ = 0.0;     // 低频取帧 D2H 前限频（<=0=全部输出）
     int64_t next_display_pts_ = AV_NOPTS_VALUE;   // 下一个应输出帧目标 PTS
     int64_t display_interval_pts_ = 0;            // 输出间隔（stream time_base 单位）

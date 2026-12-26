@@ -66,6 +66,7 @@ struct DecodeLogContext {
     int out_h = 0;
     int pix_fmt = -1;               // AVPixelFormat 整型
     bool device_jpeg = false;       // 硬解实际启用设备侧 JPEG
+    bool device_callback = false;   // 硬解实际启用设备侧帧回调（无整帧 D2H）
     int jpeg_quality = 0;
     std::string transport;          // tcp / udp
 };

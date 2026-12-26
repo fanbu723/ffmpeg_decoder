@@ -169,11 +169,14 @@
   本地 mp4（带 B 帧）50 帧只出 20 帧；`only_key_frame=1` 取不到帧。
 - **原因与处理**：
   - EOF 尾帧滞留：EOF 置 `draining` + `send_packet(nullptr)`，逐帧排空到 `AVERROR_EOF`，
-    `EAGAIN` 用 `flush_pending_` 重试；
+    `EAGAIN` 用 `flush_pending_` 重试；硬解 EOS 后 `get_frame` 可能先短暂返回
+    `HI_ERR_VDEC_BUF_EMPTY` 再吐出尾部缓冲帧，worker 需等待连续 200ms 无新帧才判定排空结束
+    （否则 75/250 帧样本会稳定丢最后 3 帧）；
   - 送包 `EAGAIN` 丢包：保留 `pkt_pending_`，先 `receive` 腾空再重试同一包；
   - 本地文件错序：`AVFMT_FLAG_NOBUFFER` 只对 RTSP 设置，本地文件不设；
   - 关键帧恒空：VisionSDK VDEC 路径不设 `AVFrame.key_frame`，用核心维护的 `last_packet_key()`。
-- **验证**：50 帧样本 50/50；250 帧快速全解 250/250；稀疏 `tail0=5`、`tail5=30`。
+- **验证**：50 帧样本 50/50；250 帧快速全解 250/250（连续 5 次）；75 帧样本 smoke 连续 3 次 2 passed；
+  稀疏 `tail0=5`、`tail5=30`。
 
 ### 3.2 硬解忽略 `skip_frame`（`decode_mode` 对硬解无效）
 

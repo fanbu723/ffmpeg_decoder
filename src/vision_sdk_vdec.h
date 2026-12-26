@@ -16,6 +16,8 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 }
 
+#include "decoder.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -23,6 +25,7 @@ extern "C" {
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // 单帧阶段耗时 + 累计计数（供诊断日志使用）。未硬解或不可用时为 -1/0。
@@ -50,6 +53,9 @@ public:
 
     VisionSdkVdec(const VisionSdkVdec&) = delete;
     VisionSdkVdec& operator=(const VisionSdkVdec&) = delete;
+
+    // 设备侧帧回调（须在 open() 前设置；回调在 worker 线程执行）。
+    void set_device_frame_callback(DeviceFrameCallback cb);
 
     // 打开 VDEC 通道并启动取帧线程。par 提供编码/宽高/extradata。
     // out_width/out_height > 0 时启用 VDEC 硬件缩放（需 16/2 对齐且 128..4096）。
@@ -116,6 +122,7 @@ private:
     bool first_packet_ = true;
     bool device_jpeg_ = false;
     int jpeg_quality_ = 90;
+    DeviceFrameCallback device_frame_cb_;
     int venc_chn_ = -1;
     bool venc_started_ = false;
     hi_payload_type payload_ = HI_PT_H264;

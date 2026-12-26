@@ -196,6 +196,30 @@ g++ -std=c++14 -I include main.cpp -o app -L build -l:libvideodec-c++.so \
 主要接口：`open()` / `read_frame()` / `frame()` / `convert()` / `reconnect()` / `close()`，
 详见 `include/decoder.h`。
 
+### 设备侧帧回调（零拷贝推理接口）
+
+硬解路径可通过 `set_device_frame_callback()` 在 VDEC worker 线程直接拿到设备侧 NV12 地址，
+跳过整帧 D2H；`read_frame()` 仍返回元数据帧用于驱动解码循环：
+
+```cpp
+VideoDecoder dec;
+dec.set_device_frame_callback([](const DeviceFrameView& v) {
+    // v.y_plane / v.uv_plane 为设备地址，仅在回调期间有效；
+    // 可在此调用 ACL / MindSpore / VisionSDK 消费设备帧。
+});
+if (!dec.open("rtsp://...")) return 1;
+while (dec.read_frame() == 1) {
+    const AVFrame* f = dec.frame();   // format=AV_PIX_FMT_NONE、data[0]=nullptr，仅元数据
+    av_frame_unref(dec.frame());
+}
+```
+
+- 回调须在 `open()` 前设置；在 worker 线程执行（ACL context 已设置），不得阻塞或保存
+  `DeviceFrameView` 指针；回调抛异常会记一次 `get_error` 并丢弃该帧。
+- 软解回退时不生效（`device_frame_callback_active()==false`），行为为原 host NV12 路径；
+  与 `set_device_jpeg()` 同时设置时回调优先。
+- 回调模式下日志 summary `device_callback=true`、`d2h_bytes=0`（无整帧 D2H）。
+
 ## Python 模块
 
 `src/py_ascend_decoder_bind.cpp` 用 pybind11 把同一套昇腾硬解逻辑封装成 `py_videodec` 模块，
@@ -366,6 +390,14 @@ SAMPLE_MP4=/path/sample.mp4 python3 -m pytest test/test_decoder_smoke.py -q
 
 ```bash
 SAMPLE_MP4=/path/sample.mp4 python3 -m pytest test/test_channel_release.py -q
+```
+
+**`test/test_device_callback.py` — 设备侧帧回调 / 零整帧 D2H 回归**（pytest）：编译运行
+`test/test_device_callback.cpp`，校验硬解回调帧数、元数据帧与日志 `d2h_bytes=0`/`device_callback=true`；
+未设 `SAMPLE_MP4` 或未走硬解时 skip：
+
+```bash
+SAMPLE_MP4=/path/sample.mp4 python3 -m pytest test/test_device_callback.py -q
 ```
 
 **`test/bench_vision_sdk_throughput.py` — VisionSDK VDEC 吞吐基准**（多设备同步窗口、D2H 带宽、

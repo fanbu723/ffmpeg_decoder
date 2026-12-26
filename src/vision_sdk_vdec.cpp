@@ -141,6 +141,10 @@ VisionSdkVdec::VisionSdkVdec() = default;
 
 VisionSdkVdec::~VisionSdkVdec() { close(); }
 
+void VisionSdkVdec::set_device_frame_callback(DeviceFrameCallback cb) {
+    device_frame_cb_ = std::move(cb);
+}
+
 bool VisionSdkVdec::set_current_context() {
     if (!context_) return false;
     return aclrtSetCurrentContext(context_) == 0;
@@ -773,7 +777,45 @@ void VisionSdkVdec::worker_loop() {
         AVFrame* f = av_frame_alloc();
         bool ok = false;
         if (f && ws > 0 && hs > 0) {
-          if (device_jpeg_enabled() && frame.v_frame.virt_addr[0]) {
+          if (device_frame_cb_) {
+            // 设备侧帧回调：直接以设备 NV12 地址回调下游，不做整帧 D2H。
+            hi_vdec_frame_type ftype = supp.video_supplement_info.frame_type;
+            DeviceFrameView v;
+            v.device_id = device_id_;
+            v.channel_id = channel_;
+            v.width = static_cast<int>(out_w);
+            v.height = static_cast<int>(out_h);
+            v.width_stride = static_cast<int>(ws);
+            v.height_stride = static_cast<int>(hs);
+            v.pts = static_cast<int64_t>(frame.v_frame.pts);
+            if (ftype == HI_VDEC_FRAME_TYPE_I) {
+                v.pict_type = AV_PICTURE_TYPE_I;
+                v.key = true;
+            } else if (ftype == HI_VDEC_FRAME_TYPE_P) {
+                v.pict_type = AV_PICTURE_TYPE_P;
+            } else if (ftype == HI_VDEC_FRAME_TYPE_B) {
+                v.pict_type = AV_PICTURE_TYPE_B;
+            } else {
+                v.pict_type = AV_PICTURE_TYPE_NONE;
+            }
+            uint8_t* dev = static_cast<uint8_t*>(frame.v_frame.virt_addr[0]);
+            const size_t yb = static_cast<size_t>(ws) * hs;
+            v.y_plane = dev;
+            v.uv_plane = dev + yb;
+            v.y_bytes = yb;
+            v.uv_bytes = yb / 2;
+            try {
+                device_frame_cb_(v);
+                vft.d2h_bytes = 0;   // 回调模式不产生整帧 D2H
+                f->format = AV_PIX_FMT_NONE;
+                f->width = static_cast<int>(out_w);
+                f->height = static_cast<int>(out_h);
+                f->pkt_size = 0;
+                ok = true;
+            } catch (...) {
+                get_error_.fetch_add(1, std::memory_order_relaxed);
+            }
+          } else if (device_jpeg_enabled() && frame.v_frame.virt_addr[0]) {
             const double jt0 = mono_ms();
             AVFrame* jf = encode_jpeg_frame(frame, ws, hs, out_w, out_h);
             vft.device_jpeg_ms = mono_ms() - jt0;

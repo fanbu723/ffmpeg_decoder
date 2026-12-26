@@ -51,7 +51,7 @@ ASCEND_DEC_LOG=frames ASCEND_DEC_LOG_SAMPLE=10 ASCEND_DEC_LOG_SLOW_MS=200 \
   （get_frame 无帧/超时次数，每次约 100ms）、`display_skip`（`need_display=false` 跳过帧数）。
 - **上下文（新增）**：`width`/`height`（源分辨率）、`pix_fmt`、`out_width`/`out_height`
   （请求的 VDEC 输出尺寸，0=原尺寸）、`device_id`、`transport`（tcp/udp）、
-  `device_jpeg`、`jpeg_quality`。
+  `device_jpeg`、`device_callback`（硬解启用设备侧帧回调，无整帧 D2H，`d2h_bytes=0`）、`jpeg_quality`。
 - **漂移统计（新增）**：summary 保留标量 `pkt_drift_ms`/`dec_drift_ms`，另增窗口统计
   `pkt_drift_stats_ms`/`dec_drift_stats_ms`（n/avg/p50/p95/p99/min/max），看短时尖峰与持续漂移。
 - **错误与资源（新增）**：`error_count`（窗口错误数）、`error_total`、`last_error`（最近错误文本）、

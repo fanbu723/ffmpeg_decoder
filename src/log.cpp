@@ -929,6 +929,7 @@ struct DecodeTrace::Impl {
           << ",\"device_id\":" << ctx_.device_id
           << ",\"transport\":\"" << json_escape(ctx_.transport) << "\""
           << ",\"device_jpeg\":" << (ctx_.device_jpeg ? "true" : "false")
+          << ",\"device_callback\":" << (ctx_.device_callback ? "true" : "false")
           << ",\"jpeg_quality\":" << ctx_.jpeg_quality
           << ",\"vdec_frame_ms\":" << stat_json(st_vdec_frame_)
           << ",\"vdec_get_wait_ms\":" << stat_json(st_vdec_get_wait_)

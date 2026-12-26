@@ -110,6 +110,7 @@ void VideoDecoder::trace_sync_context() {
     c.out_h = out_h_;
     c.pix_fmt = static_cast<int>(src_pix_fmt_);
     c.device_jpeg = device_jpeg_active_;
+    c.device_callback = device_frame_cb_active_;
     c.jpeg_quality = jpeg_quality_;
     c.transport = transport_;
     trace_->set_context(c);
@@ -143,6 +144,9 @@ void VideoDecoder::set_display_fps(double fps) {
 void VideoDecoder::set_device_jpeg(bool on, int quality) {
     device_jpeg_ = on;
     jpeg_quality_ = quality;
+}
+void VideoDecoder::set_device_frame_callback(DeviceFrameCallback cb) {
+    device_frame_cb_ = std::move(cb);
 }
 void VideoDecoder::set_verbose(bool v) { verbose_ = v; }
 void VideoDecoder::set_log_prefix(const char* p) { prefix_ = p ? p : ""; }
@@ -195,6 +199,7 @@ void VideoDecoder::close_stream() {
     video_idx_ = -1;
     used_hw_ = false;
     device_jpeg_active_ = false;
+    device_frame_cb_active_ = false;
     decoder_name_ = "none";
     draining_ = false;
     flush_pending_ = false;
@@ -283,12 +288,14 @@ int VideoDecoder::open_decoder() {
         std::string last_err;
         for (int attempt = 0; attempt < max_try; ++attempt) {
             auto vd = std::unique_ptr<VisionSdkVdec>(new VisionSdkVdec());
+            if (device_frame_cb_) vd->set_device_frame_callback(device_frame_cb_);
             std::string verr;
             if (vd->open(par, par->width, par->height, device_id_, channel_id_,
                          decode_mode_active_, vdec_out_w, vdec_out_h,
                          device_jpeg_, jpeg_quality_, &verr)) {
                 used_hw_ = true;
                 device_jpeg_active_ = vd->device_jpeg_enabled();
+                device_frame_cb_active_ = static_cast<bool>(device_frame_cb_);
                 decoder_name_ = (par->codec_id == AV_CODEC_ID_H264)
                                     ? "h264_visionsdk" : "h265_visionsdk";
                 src_w_ = vdec_out_w > 0 ? vdec_out_w : par->width;

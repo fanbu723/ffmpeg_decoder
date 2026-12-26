@@ -275,7 +275,7 @@
 
 ### OPT-114 设备侧 JPEG 编码 / 推理零拷贝路径
 
-- 状态：`partial`
+- 状态：`done`（接口层；业务模型接入在仓库外）
 - 优先级：P1
 - 类别：架构 / 性能（避免整帧 D2H）
 - 证据：CLI 的 `save_frame()` 目前先由解码核心回传完整 host NV12，再用 `swscale` 转码、
@@ -306,8 +306,14 @@
   4. 验证命令：`bash build.sh cli`；`./build/ascend_decoder -i temp/test_1080p25_30s.mp4 -o /tmp/dj
      -f 0 -n 10 --device-jpeg`；`python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4
      --devices 0,1 --parallel 16 --window 3 --device-jpeg --json`；
-  5. 未完成：AI/推理零拷贝路径需要设备侧帧句柄/回调接口及下游消费方（ACL/MindSpore/VisionSDK），
-     当前无推理消费者与接口约束，保留为后续项（OPT-114b）：需提供 device frame handle 并验证不产生整帧 D2H。
+  5. 设备侧帧回调接口（原 OPT-114b 接口层，2026-12-26）：`include/decoder.h` 新增 `DeviceFrameView`
+     / `DeviceFrameCallback` 与 `VideoDecoder::set_device_frame_callback()`（须在 open 前设置）；
+     硬解 worker 直接以设备 NV12 地址回调下游，跳过整帧 D2H；`read_frame()` 返回元数据帧
+     （format=AV_PIX_FMT_NONE、data[0]=nullptr、width/height/pts/pict_type 有效）；回调在 worker
+     线程执行（ACL context 已设置），软解回退时回调不生效（`device_frame_callback_active()==false`）；
+     新增 `test/test_device_callback.cpp/.py`：47 帧硬解样本回调 47 次、meta_frames==frames、
+     日志 `d2h_bytes=0`、`device_callback=true`、`d2h_bytes_per_s=0`；业务模型（ACL/MindSpore/VisionSDK）
+     接入由调用方在回调内消费设备帧完成，不在本仓库范围。
 - 风险与回滚：设备侧编码/推理涉及额外通道与资源竞争（JPEGE 与 VDEC 通道/内存），
   需要做通道释放与多路回归；以可选开关接入，失败回退原 host 路径。
 - 涉及路径：`src/ascend_decoder.cpp`、`include/decoder.h`、`src/decoder.cpp`、`src/vision_sdk_vdec.cpp/.h`、
@@ -442,15 +448,15 @@
 | OPT-111 测试报告与证据合并为 `docs/TEST_REPORT.md` | done | 原 `test-report-fps2-capacity.md` 与 `test-evidence/capacity-fps2-results.txt` 内容已并入；原文件删除 | 2026-12-22 |
 | OPT-112 pinned host buffer + 单次连续 D2H + 池化 | done | 64 路 0/1 1080p：pinned 6587.7 fps / 20.49 GB/s vs pageable 995.3 fps / 3.10 GB/s（6.6×）；MD5 与基线一致；`PY_VIDEODEC_D2H_PINNED=0` 可回退 | 2026-12-25 |
 | OPT-113 VDEC 硬件 resize | done | 16 路 0/1：1080p 6330.4 fps / 19.69 GB/s；720p 7927.7 fps / 10.96 GB/s；360p 8196.0 fps / 2.83 GB/s；输出尺寸正确，`--resize` 非对齐报错 | 2026-12-25 |
-| OPT-114 设备侧 JPEGE / 推理零拷贝 | partial | CLI `--device-jpeg` 已落地：16 路 0/1 3320.4 fps / 0.42 GB/s，平均 126134 B/帧（约 24.7× 回传下降），图像合法；推理零拷贝（OPT-114b）待设备帧句柄/下游接入 | 2026-12-25 |
+| OPT-114 设备侧 JPEGE / 推理零拷贝 | done | CLI `--device-jpeg` 已落地（16 路 0/1 3320.4 fps / 0.42 GB/s，约 24.7× 回传下降）；设备侧帧回调 `set_device_frame_callback` 接口与回归落地（`d2h_bytes=0`、元数据帧、47/47 回调）；业务模型接入由调用方在回调内完成 | 2026-12-26 |
 | OPT-115 D2H 前按 target_fps 选帧 | done | 30s/750 帧样本 `display_fps=2` 返回 60 帧（1/12.5 回传）；CLI `--decode-fps` 与 Python `target_fps` 接入；默认 0 全帧不变 | 2026-12-25 |
 | OPT-116 VisionSDK 吞吐/通道基准脚本 | done | 新增 `test/bench_vision_sdk_throughput.py` + `test/bench_visionsdk.cpp`、`test/probe_vdec_channels.py/.cpp`；JSON 字段齐全；修复 dev1 SYS_NOT_READY 通道跳过 | 2026-12-25 |
 | OPT-117 跨卡 0/2 扩展验证 | done | 64 路 1080p：0/1 同卡 6587.7 fps / 20.49 GB/s；0/2 跨卡 9247.9 fps / 28.76 GB/s（约 1.40×），拓扑已记录 | 2026-12-25 |
 
 ## 待确认问题
 
-- OPT-114b（待下游接口）：设备侧推理零拷贝需要设备帧句柄/回调接口及下游（ACL/MindSpore/VisionSDK）
-  消费方；需先明确目标模型/框架与设备帧生命周期契约后再设计，在此之前不新增无消费方的抽象。
+- 业务侧推理接入（仓库外，原 OPT-114b）：设备侧帧回调接口与回归已就绪（见 OPT-114），
+  需业务按目标模型/框架在回调内消费 `DeviceFrameView`；本仓库不再有未完成接口项。
 - JPEGE 色阶（已确认，2026-12-26）：核对 CANN 8.3.RC1 头文件，`hi_venc_jpeg_param` 仅
   `qfactor`/量化表/`ecs_output_en`，`hi_csc_conf` 仅 `alpha`/`attr[4] reserved`，均无 YUV range
   开关；JPEGE 输出 limited-range 属于当前接口限制（与 swscale full-range 约 14 级色阶差，
@@ -476,6 +482,8 @@
 | 2026-12-26 | 文档同步：`ARCHITECTURE.md` 项目结构补齐 `start_nofar_with_decoder_log.sh`、吞吐基准与 VDEC 通道探针文件；skill 同步新诊断字段与硬解归因；状态快照/基线补充日志校验 | `git diff --check`、skill pytest、`py_compile` |
 | 2026-12-26 | 完成 OPT-005：实机验证同 channel 创建/释放 20 次与并发同 channel 无 `Decode sem_timewait`；新增 `test/test_channel_release.py` 回归用例并同步 TROUBLESHOOTING 5.3 | 默认/固定/并发同 channel 均 0 次 `sem_timewait`，单次释放 < 2s；`bash build.sh cli/py`、`test_channel_release` 2 passed、`git diff --check` |
 | 2026-12-26 | 收口待确认问题：核对 CANN 头文件确认 JPEGE/CSC 无 range 参数（保留 host 路径为逐像素一致方案）；复测 dev1 通道 250/256 与残留 7/13/14/33/37/51；OPT-114b 保留为待下游接口项 | 头文件核对：`hi_venc_jpeg_param`/`hi_csc_conf`；`probe_vdec_channels.py --devices 0,1 --channels 256 --json` 复测 |
+| 2026-12-26 | 完成 OPT-114b 接口层：新增 `DeviceFrameView`/`DeviceFrameCallback` 与 `VideoDecoder::set_device_frame_callback`（硬解回调设备 NV12、跳过整帧 D2H、`read_frame` 返回元数据帧）；日志 summary 新增 `device_callback` 字段；新增 `test/test_device_callback.cpp/.py`；同步 USAGE/ARCHITECTURE/DIAGNOSTICS/skill | `bash build.sh all` 通过；`test_device_callback.py` 1 passed（47 帧回调、meta==frames、日志 `d2h_bytes=0`/`device_callback=true`/`d2h_bytes_per_s=0`）；`test_decoder_smoke.py` 2 passed；skill pytest、py_compile、`git diff --check` 通过 |
+| 2026-12-26 | 修复硬解 EOF 尾帧丢失（单独提交 `fa081eb`）：`VisionSdkVdec::worker_loop` 在 flushing+BUF_EMPTY 时等待连续 200ms 无新帧再结束排空；同步 TROUBLESHOOTING 3.1 | 250 帧 `--hw` 全解 5/5 为 250/250；3s/75 帧 smoke 连续 3 次 2 passed；`bash build.sh cli/py` |
 
 ## 附：开发与提交约定
 
