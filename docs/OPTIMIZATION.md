@@ -121,7 +121,7 @@
 
 ### OPT-005 处理 `Decode sem_timewait = -1` 同 channel 释放超时
 
-- 状态：`proposed`
+- 状态：`done`
 - 优先级：P2
 - 类别：性能（可靠性）
 - 证据：`docs/TROUBLESHOOTING.md` 5.3：同进程多实例复用同一 `channel_id` 时，
@@ -132,8 +132,9 @@
   或在 py 绑定默认拒绝/告警重复 channel。
 - 验收标准与验证命令：同一 device 连续创建/释放 20 次（默认 channel）无 `Decode sem_timewait` 日志
   且释放耗时可控；`bash build.sh cli`、`bash build.sh py` 通过。
-- 风险与回滚：涉及关闭路径，需实机回归；按需回退该提交。
-- 涉及路径：`src/decoder.cpp`、`include/decoder.h`、`src/py_ascend_decoder_bind.cpp`
+- 完成结果：当前 VisionSDK 实现中 `create_channel()` 对占用通道自动向后查找空闲通道，`close()` 先停 worker/清队列再停收流/销毁通道；实测同 device 20 次顺序创建/释放（默认 channel 与固定 `channel_id=5`）及 2 路并发同 `channel_id=5` 均无 `Decode sem_timewait`，单次创建+取帧+释放耗时 0.06~0.25s，释放耗时 < 2s；新增回归用例 `test/test_channel_release.py`（需 `SAMPLE_MP4`，未硬解时 skip）。
+- 风险与回滚：涉及关闭路径，需实机回归；未改动关闭逻辑，仅补回归用例与文档。
+- 涉及路径：`test/test_channel_release.py`（新增）、`docs/TROUBLESHOOTING.md`
 - 发现日期：2026-12-22
 
 ### OPT-006 明确两个容量探针的定位并消除说明重叠
@@ -422,6 +423,7 @@
 | OPT-002 探针文档与默认路径对齐 | done | 移除 `all` 描述；默认清单 `temp/rtsp_url` 缺失报错；生产 `decode_mode=0` 口径已写明 | 2026-12-23 |
 | OPT-003 探针导入路径统一 | done | `probe_ascend_capacity.py` 加入 `build/` 与仓库根；`env -u PYTHONPATH` 导入通过 | 2026-12-23 |
 | OPT-004 运行环境脚本 | done | 新增 `scripts/env.sh`；`ldd` 无 `not found`；文档仅保留一处完整手工命令 | 2026-12-23 |
+| OPT-005 同 channel 释放超时 | done | 同 device 默认 channel / 固定 channel_id=5 各 20 次顺序创建释放、2 路并发同 channel_id=5 均无 `Decode sem_timewait`，释放 < 2s；新增 `test/test_channel_release.py` | 2026-12-26 |
 | OPT-006 两个容量探针定位 | done | `docs/USAGE.md` 与两脚本 docstring 补充适用场景说明 | 2026-12-23 |
 | OPT-007 结构说明从 README 迁至 `docs/ARCHITECTURE.md` | done | README 精简为概览/快速开始/文档导航；项目结构见 `docs/ARCHITECTURE.md`，相关引用已同步 | 2026-12-22 |
 | OPT-008 移除旧 FFmpeg-Ascend 定制前缀依赖 | done | 系统 FFmpeg 4.2.7 构建通过；`ldd` 无 `not found`；旧 `temp/ffmpeg`/`temp/upstream` 已删 | 2026-12-25 |
@@ -447,7 +449,6 @@
 
 ## 待确认问题
 
-- `Decode sem_timewait = -1`（OPT-005）是否安排实机验证与修复排期。
 - OPT-114b：设备侧推理零拷贝需要设备帧句柄/回调接口及下游（ACL/MindSpore/VisionSDK）消费方，
   待明确目标模型/框架接口后排期。
 - 设备侧 JPEGE 输出为 limited-range YUV，与 swscale 全范围路径存在色阶差（PSNR ~19.6~24dB）；
@@ -470,6 +471,7 @@
 | 2026-12-26 | 完成 OPT-009：诊断日志新增硬解阶段拆分（`vdec_frame_ms`/`vdec_get_wait_ms`/`d2h_ms`/`device_jpeg_ms`/`worker_iter_ms`/`queue_wait_ms`/`d2h_bytes`）、D2H 带宽与 VDEC 计数、上下文/漂移统计/错误/资源/`mono_ms`/`schema_v`；同步 DIAGNOSTICS/skill/analyzer | `bash build.sh all` 通过；`py_compile`、skill pytest、`git diff --check`；硬解与软解 CLI 日志校验新字段 |
 | 2026-12-26 | 完成 OPT-010：日志改为 `O_APPEND` 单次 `write()`，新增 `ASCEND_DEC_LOG_MAX_MB` 轮转（`<file>.1`，`flock`）与线程级 CPU 字段，summary 一次性读取 `/proc/self/status` | `bash build.sh all` 通过；skill pytest、`py_compile`、`git diff --check`；轮转与多进程并发日志校验通过 |
 | 2026-12-26 | 文档同步：`ARCHITECTURE.md` 项目结构补齐 `start_nofar_with_decoder_log.sh`、吞吐基准与 VDEC 通道探针文件；skill 同步新诊断字段与硬解归因；状态快照/基线补充日志校验 | `git diff --check`、skill pytest、`py_compile` |
+| 2026-12-26 | 完成 OPT-005：实机验证同 channel 创建/释放 20 次与并发同 channel 无 `Decode sem_timewait`；新增 `test/test_channel_release.py` 回归用例并同步 TROUBLESHOOTING 5.3 | 默认/固定/并发同 channel 均 0 次 `sem_timewait`，单次释放 < 2s；`bash build.sh cli/py`、`test_channel_release` 2 passed、`git diff --check` |
 
 ## 附：开发与提交约定
 

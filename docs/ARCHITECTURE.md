@@ -54,6 +54,7 @@ ascend_decoder/
 │   ├── probe_vdec_channels.cpp   #   通道探针 C++ harness（按需编译）
 │   ├── decoder_utils.py          #   批量开流 open_many（channel_id 按 device 自动分配）
 │   ├── capacity_modes.py         #   fps 定值下三档 decode_mode 容量测试（每 device 分布）
+│   ├── test_channel_release.py   #   同 channel 创建/释放回归（OPT-005，SAMPLE_MP4 可选）
 │   └── test_decoder_smoke.py     #   解码核心样本冒烟测试（pytest，SAMPLE_MP4 可选）
 ├── build/                        # 构建目录（不纳入版本管理）
 │   ├── cpp/                      #   cli / lib 的 CMake 构建树

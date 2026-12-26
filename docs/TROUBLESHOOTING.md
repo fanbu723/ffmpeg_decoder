@@ -401,7 +401,13 @@
 ### 5.3 `Decode sem_timewait = -1`（释放超时）
 
 - **现象**：同进程多实例复用同一 `channel_id` 时，`release()` 偶发等 `eos_sema` 超时。
-- **处理**：多路显式分配互不相同的 `channel_id` 或交由自动分配；优雅 `release()` 而非 `kill -9`。
+- **现状（2026-12-26 实机验证，OPT-005）**：当前实现下已无此现象。
+  `create_channel()` 遇到被占用 `channel_id` 会向后寻找空闲通道；`close()` 按“停 worker → 清队列
+  → 停收流 → 销毁通道”顺序释放。同 device 默认 channel / 固定 `channel_id=5` 各 20 次
+  顺序创建释放、2 路并发同 `channel_id=5` 均 0 次 `Decode sem_timewait`，单次创建+取帧+释放
+  0.06~0.25s；回归用例 `test/test_channel_release.py`（需 `SAMPLE_MP4`）。
+- **处理**：仍建议多路显式分配互不相同的 `channel_id` 或交由自动分配；优雅 `release()` 而非 `kill -9`
+  （避免泄漏 VDEC channel，见 2.3）。
 
 ### 5.4 跳帧/长跑后设备内存耗尽、worker 挂起（`pic_buf` 泄漏）
 

@@ -361,6 +361,13 @@ python3 test/probe_ascend_capacity.py latency-frames --dir /tmp/latency_shots
 SAMPLE_MP4=/path/sample.mp4 python3 -m pytest test/test_decoder_smoke.py -q
 ```
 
+**`test/test_channel_release.py` — 同 channel 创建/释放回归**（pytest）：同 device 默认 channel 与固定
+`channel_id=5` 各顺序创建/释放 20 次，校验 `release()` 耗时与出帧；未设 `SAMPLE_MP4` 或未走硬解时 skip：
+
+```bash
+SAMPLE_MP4=/path/sample.mp4 python3 -m pytest test/test_channel_release.py -q
+```
+
 **`test/bench_vision_sdk_throughput.py` — VisionSDK VDEC 吞吐基准**（多设备同步窗口、D2H 带宽、
 resize、pinned 对比、D2H 前限频/设备 JPEG）：
 
