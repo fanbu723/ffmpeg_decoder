@@ -28,6 +28,7 @@
 | EOF 少尾帧、丢包、mp4 只出部分帧 | 3.1 |
 | `decode_mode=1/2` 降不了 VDEC 负载 | 3.2 |
 | 稀疏模式出帧约 1fps | 3.3 |
+| 设备侧 JPEG 开启失败 / `HI_ERR_VENC_ILLEGAL_PARAM` / 色偏 | 3.4 |
 | 低频取帧画面越来越旧 | 4.1 |
 | 多路启动极慢 / 主线程饿死 | 4.2 |
 | 出图间隔均值 528ms 而非 500ms | 4.3 |
@@ -36,9 +37,13 @@
 | 单路反复出现 2~10s 大间隔 | 4.6 |
 | 结果时延 3~4s 而解码 fps 正常 | 4.7 |
 | 业务「丢帧」计数上升 | 4.8 |
+| 硬解吞吐只有 ~1k fps / D2H 带宽约 3 GB/s | 4.9 |
+| `target_fps` 低频取帧出帧约为 target/2 或回传仍很大 | 4.10 |
 | 长跑内存增长 / 断流重连 / 释放卡住 | 5 |
+| 跳帧/长跑后设备内存耗尽、worker 挂起 | 5.4 |
 | `ASCEND_DEC_LOG` 没输出 / 字段看不懂 | 6 |
 | 探针选型 / `npu-smi` 字段对不上 | 7 |
+| 吞吐基线复现 / harness 崩溃 / 通道上限探测 | 7.4 |
 | `慢于1.00s` 很多 / `解码耗时(取帧)` 1s 是否慢 | 8 |
 | `git push` 报 `Permission denied (publickey)` | 9 |
 
@@ -137,7 +142,14 @@
   3. 被强杀的进程会泄漏低位 channel（0/1/2），导致恒定少几路硬解。
 - **处理**：同 device 每路显式分配唯一 `channel_id`（0..N-1）或交由自动分配；测试用 `--channel-base 100`
   避开泄漏低位；创建失败带退避重试后再回退；必要时重启驱动清理泄漏。
-- **验证**：探针输出每 device `hw/sw` 分布；`--channel-base 100` 后 0 回退。
+  - 另：310P3 dev1 实测有 6 个通道（`7/13/14/33/37/51`）返回
+    `HI_ERR_VDEC_SYS_NOT_READY`（`0xA0058010`，非 `EXIST`）；旧自动找空闲通道逻辑遇到非
+    `EXIST/INVALID_CHN_ID` 错误会提前 `break`，导致指定这些 `channel_id` 的路永远打不开。
+    现 `VisionSdkVdec::create_channel()` 对 `EXIST/INVALID_CHN_ID/SYS_NOT_READY/BUSY` 均继续向后查找。
+- **验证**：探针输出每 device `hw/sw` 分布；`--channel-base 100` 后 0 回退；
+  `python3 test/probe_vdec_channels.py --devices 0,1 --channels 256`：
+  dev0 256/256（压测后偶见 254/256），dev1 250/256、`leaked_hint=[7,13,14,33,37,51]`；
+  0/1 64 路基准 0 错误。
 
 ### 2.4 源端 RTSP 会话上限
 
@@ -177,6 +189,30 @@
 - **原因**：稀疏帧按 GOP 突发到达，worker 固定最小间隔限速会把同一突发的第 2/3 帧砍掉。
 - **处理**：稀疏模式关闭 worker 限速（`worker_max_fps_=0`），由稀疏自然帧率输出。
 - **验证**：单路/多路平均 fps 2.7–3.2（≥ target）。
+
+### 3.4 设备侧 JPEG 开启失败 / `HI_ERR_VENC_ILLEGAL_PARAM` / 色偏
+
+- **现象**：`ascend_decoder --device-jpeg` 打开失败或打印
+  `JPEGE 初始化失败(hi_mpi_venc_create_chn(JPEG) failed, ret=-1610055677)`
+  （`0xA0088003` = `HI_ERR_VENC_ILLEGAL_PARAM`）并回退 host NV12；
+  或 `--jpeg-quality` 改值无效；或设备 JPEG 相对 FFmpeg MJPEG 有轻微色偏（PSNR ~19.6~24dB）。
+- **原因**：
+  1. JPEGE 的 `venc_attr.buf_size` 必须按宽/高 **16 对齐**估算（1080 需按 1088 行）；
+     直接给 `1920*1080*3/2` 会被判非法参数；
+  2. `hi_mpi_venc_set_jpeg_param()` 需先用 `hi_mpi_venc_get_jpeg_param()` 填充默认结构
+     （含内部量化表/保留字段），直接构造空结构体会返回 `HI_ERR_VENC_ILLEGAL_PARAM`；
+  3. JPEGE 输出为 limited-range YUV，而 FFmpeg `swscale → MJPEG` 路径为 full-range，
+     存在约 14 级色阶差异（画面内容/尺寸一致）；
+  4. 设备侧 JPEG 每个硬解实例额外占一个 VENC channel，初始化失败会自动回退 host 路径。
+- **处理**：
+  - `VisionSdkVdec::open_jpeg_encoder()` 按 16 对齐计算 `buf_size`；
+  - `get_jpeg_param` → 改 `qfactor`（1..99，越大越清晰）→ `set_jpeg_param`；
+  - CLI 加 `--device-jpeg --jpeg-quality <1-99>`（默认 90，需硬解，不能与 `--sw` 同用）；
+  - 需要与旧路径逐像素一致或 full-range 输出时使用默认 host NV12 + FFmpeg MJPEG 路径。
+- **验证**：`./build/ascend_decoder -i temp/test_1080p25_30s.mp4 -o /tmp/dj -f 0 -n 10 --device-jpeg`
+  输出 1920x1080 合法 JPEG；`--resize 1280x720` 可输出 1280x720；
+  16 路 0/1 基准 `--device-jpeg --jpeg-quality 90`：平均约 126KB/帧（相对 3.11MB 约 24.7×），
+  3320 fps / 0.42 GB/s，0 错误。
 
 ---
 
@@ -244,6 +280,9 @@
 - **结论**：能出帧上限 64 路；“不积压（实时）”上限约 **40 路**（48 临界）。
 - **处理**：降 `target_fps`；用稀疏 `decode_mode=2`；拆进程/多卡。
   注意每实例 `release` 约 3s，容量测试需计入 teardown 时间。
+- **注**：上表为**优化前**（pageable D2H、未在 D2H 前跳帧）的实时压测结论；
+  引入 pinned D2H（4.9）与 `target_fps` D2H 前跳帧（4.10）后，回传与 CPU 瓶颈已明显缓解，
+  吞吐/最大路数新口径见 4.9；实际 RTSP 常驻路数仍建议用阶梯探针复测。
 
 ### 4.6 单路持续大间隔（单流问题）
 
@@ -270,6 +309,74 @@
   反映上游出帧慢或下游调度积压，不是 VDEC 丢包。
 - **处理**：结合出图间隔与推理队列指标定位；单路丢帧看该路源流（4.6）。
 
+### 4.9 硬解吞吐只有 ~1k fps / D2H 带宽约 3 GB/s
+
+- **现象**：1080p 64 路 0/1 双芯同步 5s 仅约 **1034 fps / 3.22 GB/s**，VDEC 利用率低；
+  增加路数或双芯并行都不线性增长；怀疑 FFmpeg 插件/VDEC 算力问题。
+- **原因**：旧实现每帧 `av_frame_get_buffer()` 分配 pageable host 内存，并对 Y/UV 做两次
+  `aclrtMemcpy(..., D2H)`；pageable 内存触发驱动 staging copy。
+  裸拷贝实测 pageable 约 1.36 GB/s，`aclrtMallocHost` pinned 约 17.92 GB/s。
+  另外 0/1 两颗 310P3 在同一张 Atlas 300I Duo 卡上（Bus-Id `0000:81:00.0`），共享 Host 回传链路约 20~21 GB/s。
+- **处理**：
+  - worker 改用 `aclrtMallocHost` pinned host buffer + **单次连续 NV12 D2H**，通过
+    `av_buffer_create` 自定义回调归还缓冲池（默认池上限 64MB，`PY_VIDEODEC_PINNED_POOL_MB` 可调）；
+  - `PY_VIDEODEC_D2H_PINNED=0` 回退 pageable 做对比/排障；
+  - `close()` 先 `clear_queue()` 再销毁 VDEC/VENC 与 ACL context；
+  - 可用 `--resize WxH`（VDEC resize，宽 16/高 2 对齐、128..4096）减少单帧 D2H 字节，
+    非对齐退回 swscale；
+  - 低频场景用 `--decode-fps` / Python `target_fps` 在 D2H 前选帧（见 4.10）。
+- **实测（1080p，除注明外 0/1）**：
+
+  | 场景 | 聚合 fps | 有效 D2H | 备注 |
+  |---|---|---|---|
+  | 64 路 pinned，5s | **6587.7** | **20.49 GB/s** | dev0 3779.2 / dev1 2882.6 |
+  | 64 路 `--no-pinned`，5s | 995.3 | 3.10 GB/s | 对比基线（约 6.6×） |
+  | 16 路 1080p，3s | 6330.4 | 19.69 GB/s | — |
+  | 16 路 720p（`--resize 1280x720`） | 7927.7 | 10.96 GB/s | 1.38MB/帧 |
+  | 16 路 360p（`--resize 640x360`） | 8196.0 | 2.83 GB/s | 0.35MB/帧 |
+  | 64 路 `devices 0,2`（跨卡） | 9247.9 | 28.76 GB/s | 约 1.40× |
+  | dev0 单独 32 路 | 6709.0 | 20.87 GB/s | 单芯已可吃满共享链路 |
+  | dev1 单独 32~64 路 | 5217~5396 | 16.2~16.8 GB/s | — |
+
+- **最大路数口径**：
+  - 通道硬上限：单芯 256（dev0 256/256，dev1 250/256，6 个异常通道见 2.3）；0+1 可用约 **506**；
+  - 1080p25 全量 D2H 等效约 `6588/25 ≈ 263 路`；720p25 约 317 路；360p25 约 328 路；
+  - 低频 `display_fps=2`（D2H 前跳帧）：0/1 64 路单循环源解码约 **12434.7 fps**，
+    等效 1080p25 约 497 路，受通道/解码能力共同限制。
+- **注意**：合成满载（每路全速解码）时 dev0 并发超过约 41 路曾出现吞吐骤降/超时
+  （43~44 路降到 ~700~900 fps），dev1 可稳定 64 路；满速压测建议 dev0 ≤40 路，
+  实际常驻 RTSP 路数请用 `test/probe_hw_concurrency.py --ladder` 复测。
+- **验证**：
+
+  ```bash
+  source scripts/env.sh
+  python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4 \
+      --devices 0,1 --parallel 64 --window 5
+  python3 test/bench_vision_sdk_throughput.py --input temp/test_1080p25_30s.mp4 \
+      --devices 0,1 --parallel 64 --window 5 --no-pinned
+  ```
+
+### 4.10 `target_fps` 低频取帧出图约为 target/2 或回传仍很大
+
+- **现象**：Python `target_fps=2` 时实际只产出约 1fps；或低频取帧时 D2H 帧数/字节仍与
+  全速 25fps 一样大；高并发低频后挂起（另见 5.4 `pic_buf` 泄漏）。
+- **原因**：
+  1. 旧实现 `target_fps` 只在 worker 转换/发布阶段限速，VDEC 仍对每帧执行完整 NV12 D2H；
+  2. 若解码核心已按 `target_fps` 在 D2H 前选帧，worker 又按同一 `next_due` 限速，
+     两套节拍在 jitter 下叠加，会把帧砍掉近一半（约 target/2）。
+- **处理**：
+  - `VideoDecoder::set_display_fps(fps)` 在送包前按包 PTS/time_base 选帧，不显示的包设置
+    `stream.need_display = HI_FALSE`，worker 对 `need_display == HI_FALSE` 不执行 D2H，仅释放设备帧；
+    参考帧链仍正常解码；
+  - Python 在硬解且 `target_fps>0`（非 `only_key_frame`、非 `decode_mode=2`）时自动启用，
+    并关闭 worker 双重 pacing；软解仍用 worker pacing；CLI 新增 `--decode-fps <fps>`；
+  - 默认 `display_fps=0` 保持全帧输出。
+- **验证**：
+  - 30s/750 帧 1080p 样本：默认返回 750 帧，`--decode-fps 2` 返回 **60 帧**（1/12.5）；
+  - 64 路 0/1 `--display-fps 2 --window 0 --loops 1`：源解码约 12434.7 fps，
+    实际 D2H 仅 3840 帧（~994.8 fps 返回），0 错误；
+  - `SAMPLE_MP4=... python3 -m pytest test/test_decoder_smoke.py -q` 2 passed。
+
 ---
 
 ## 5. 长期运行：内存与资源
@@ -295,6 +402,27 @@
 
 - **现象**：同进程多实例复用同一 `channel_id` 时，`release()` 偶发等 `eos_sema` 超时。
 - **处理**：多路显式分配互不相同的 `channel_id` 或交由自动分配；优雅 `release()` 而非 `kill -9`。
+
+### 5.4 跳帧/长跑后设备内存耗尽、worker 挂起（`pic_buf` 泄漏）
+
+- **现象**：开启 `--decode-fps`/`target_fps` 跳帧后，长时间或多路运行设备内存持续上涨；
+  随后 `hi_mpi_vdec_send_stream` 反复返回 `HI_ERR_VDEC_BUF_FULL`（内部 `usleep` 重试），
+  表现为 worker 卡住、基准 `elapsed` 异常变大；`--display-fps 2` 64 路可稳定复现。
+- **原因**：
+  1. `send_one()` 对 `display=false` 的普通包和 extradata 也分配了 `pic_buf`（3.11MB@1080p）；
+  2. worker 对 `need_display == HI_FALSE` 的跳过帧直接 `hi_mpi_vdec_release_frame()`，
+     未 `hi_mpi_dvpp_free(frame.v_frame.virt_addr[0])`，每跳一帧泄漏一个 `pic_buf`；
+  3. extradata 不产出帧，分配的 `pic_buf` 同样无法回收。
+- **处理**：
+  - `display=false` 的包（含 extradata）不再分配输出图缓冲，`pic.vir_addr=0 / buffer_size=0`；
+  - worker 在错误帧/`need_display==HI_FALSE` 跳过分支中，若 `virt_addr[0]` 非空先
+    `hi_mpi_dvpp_free` 再 `hi_mpi_vdec_release_frame`；
+  - 仍保留正常帧 `hi_mpi_dvpp_free` 归还逻辑。
+- **验证**：
+  - `--hw` 前 3 帧 JPEG MD5 与基线一致（`7ffa733a...`）；
+  - `./build/ascend_decoder -i temp/test_1080p25_30s.mp4 -o /tmp/f2 -f 0 --decode-fps 2` 返回 60 帧；
+  - 64 路 0/1 `--display-fps 2 --window 0 --loops 1` 完成（不再挂起）：3840 帧 D2H、0 错误；
+  - `SAMPLE_MP4=... python3 -m pytest test/test_decoder_smoke.py -q` 2 passed。
 
 ---
 
@@ -372,6 +500,29 @@
 
 - **现象**：某 device 恒定少几路硬解，看似芯片差异。
 - **处理**：用 `--channel-base 100` 复测；恢复全硬解即为泄漏低位 channel（见 2.3）。
+  可用轻量通道探针直接列出异常/残留通道：
+
+  ```bash
+  python3 test/probe_vdec_channels.py --devices 0,1 --channels 256 --json
+  ```
+
+  输出 `existent`/`not_ready`/`leaked_hint`；实测 dev1 `leaked_hint=[7,13,14,33,37,51]`。
+
+### 7.4 吞吐基准复现、harness 崩溃与通道统计
+
+- **脚本**：`test/bench_vision_sdk_throughput.py`（自动按需编译
+  `test/bench_visionsdk.cpp` 到 `build/bench_visionsdk`），支持 `--devices`、`--parallel`、
+  `--window`/`--loops`、`--resize`、`--pinned/--no-pinned`、`--display-fps`、`--device-jpeg`、
+  `--json`；`--json` 含 `fps/total_frames/elapsed/by_device/d2h_bytes_per_s/errors`。
+- **现象**：重新构建/修改 `include/decoder.h` 后运行基准，worker 报
+  `terminate called after throwing an instance of 'std::logic_error'` /
+  `basic_string::_M_construct null not valid`，或行为异常。
+- **原因**：`bench_visionsdk.cpp` 内联了 `VideoDecoder` 类布局，源码未变但头文件/共享库
+  已变更时旧二进制 ABI 不匹配。
+- **处理**：脚本已把 `include/decoder.h`、`include/log.hpp`、`build/libvideodec-c++.so`
+  的 mtime 纳入编译依赖，会自动重编；仍异常时显式加 `--rebuild`。
+- **注意**：`--display-fps >0` 统计的是**实际返回（D2H）帧数**，不是源解码帧数；
+  评估源解码吞吐需按 `750 × workers / elapsed` 折算（全解单循环样本）。
 
 ---
 
