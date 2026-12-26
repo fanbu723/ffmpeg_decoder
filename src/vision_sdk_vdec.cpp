@@ -58,6 +58,13 @@ bool env_disabled(const char* name) {
                  strcmp(v, "off") == 0);
 }
 
+double mono_ms() {
+    using namespace std::chrono;
+    return duration_cast<duration<double, std::milli>>(
+               steady_clock::now().time_since_epoch())
+        .count();
+}
+
 // ---- pinned host buffer 池 ----
 // 每帧 aclrtMallocHost/aclrtFreeHost 约 3.8us；池化后稳态零分配。
 // 上限按字节限制（默认 64MB，PY_VIDEODEC_PINNED_POOL_MB 可调，0=不复用），
@@ -620,11 +627,23 @@ int VisionSdkVdec::send_packet(const AVPacket* pkt, bool display, std::string* e
             pic.pixel_format = HI_PIXEL_FORMAT_YUV_SEMIPLANAR_420;
         }
         const hi_s32 timeout = eos ? -1 : kVdecTimeoutMs;
+        uint64_t retries = 0;
+        uint64_t retry_us = 0;
         do {
+            const double rt0 = mono_ms();
             r = hi_mpi_vdec_send_stream(channel_, &stream, &pic, timeout);
-            if (static_cast<unsigned int>(r) == HI_ERR_VDEC_BUF_FULL) usleep(kVdecSleepUs);
+            if (static_cast<unsigned int>(r) == HI_ERR_VDEC_BUF_FULL) {
+                ++retries;
+                usleep(kVdecSleepUs);
+                retry_us += static_cast<uint64_t>((mono_ms() - rt0) * 1000.0);
+            }
         } while (static_cast<unsigned int>(r) == HI_ERR_VDEC_BUF_FULL);
+        if (retries > 0) {
+            send_buf_full_retry_.fetch_add(retries, std::memory_order_relaxed);
+            send_buf_full_wait_us_.fetch_add(retry_us, std::memory_order_relaxed);
+        }
         if (r != 0) {
+            send_error_.fetch_add(1, std::memory_order_relaxed);
             if (stream_buf) hi_mpi_dvpp_free(stream_buf);
             if (pic_buf) hi_mpi_dvpp_free(pic_buf);
             if (err) *err = "hi_mpi_vdec_send_stream failed, ret=" + std::to_string(r);
@@ -694,21 +713,30 @@ void VisionSdkVdec::worker_loop() {
         return;
     }
     while (running_) {
+        const double iter_t0 = mono_ms();
         hi_video_frame_info frame{};
         hi_vdec_stream stream{};
         hi_vdec_supplement_info supp{};
+        const double get_t0 = mono_ms();
         hi_s32 ret = hi_mpi_vdec_get_frame(channel_, &frame, &supp, &stream, kVdecGetTimeoutMs);
+        const double get_t1 = mono_ms();
         if (ret != 0) {
             if (flushing_ && static_cast<unsigned int>(ret) == HI_ERR_VDEC_BUF_EMPTY) {
                 push_eos();
                 break;
             }
+            if (flushing_) get_error_.fetch_add(1, std::memory_order_relaxed);
+            else get_empty_.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
         if (stream.addr) hi_mpi_dvpp_free(stream.addr);
         const uint32_t dec_result = frame.v_frame.frame_flag;
-        if (dec_result != 0 || frame.v_frame.virt_addr[0] == nullptr ||
-            stream.need_display == HI_FALSE) {
+        const bool need_display = (stream.need_display != HI_FALSE);
+        if (dec_result != 0 || frame.v_frame.virt_addr[0] == nullptr || !need_display) {
+            if (dec_result != 0 || frame.v_frame.virt_addr[0] == nullptr)
+                get_error_.fetch_add(1, std::memory_order_relaxed);
+            else
+                display_skip_.fetch_add(1, std::memory_order_relaxed);
             // 错误帧或 need_display=false 跳过的帧也必须归还输出图缓冲，
             // 否则每次跳帧泄漏一个 pic_buf（多路/长跑会耗尽设备内存）。
             if (frame.v_frame.virt_addr[0]) {
@@ -728,12 +756,18 @@ void VisionSdkVdec::worker_loop() {
         const uint32_t out_w = out_width_ > 0 ? static_cast<uint32_t>(out_width_) : ws;
         const uint32_t out_h = out_height_ > 0 ? static_cast<uint32_t>(out_height_) : hs;
 
+        VdecFrameTiming vft;
+        vft.get_wait_ms = get_t1 - get_t0;
+
         AVFrame* f = av_frame_alloc();
         bool ok = false;
         if (f && ws > 0 && hs > 0) {
           if (device_jpeg_enabled() && frame.v_frame.virt_addr[0]) {
+            const double jt0 = mono_ms();
             AVFrame* jf = encode_jpeg_frame(frame, ws, hs, out_w, out_h);
+            vft.device_jpeg_ms = mono_ms() - jt0;
             if (jf) {
+                vft.d2h_bytes = static_cast<int64_t>(jf->pkt_size);
                 f->format = AV_PIX_FMT_NONE;
                 f->width = static_cast<int>(out_w);
                 f->height = static_cast<int>(out_h);
@@ -756,8 +790,12 @@ void VisionSdkVdec::worker_loop() {
             if (!env_disabled("PY_VIDEODEC_D2H_PINNED")) {
                 void* host = acquire_pinned(device_id_, bytes);
                 if (host) {
-                    if (aclrtMemcpy(host, bytes, dev, bytes,
-                                    ACL_MEMCPY_DEVICE_TO_HOST) == 0) {
+                    const double ct0 = mono_ms();
+                    const int cpr = aclrtMemcpy(host, bytes, dev, bytes,
+                                                ACL_MEMCPY_DEVICE_TO_HOST);
+                    vft.d2h_ms = mono_ms() - ct0;
+                    if (cpr == 0) {
+                        vft.d2h_bytes = static_cast<int64_t>(bytes);
                         PinnedHostRef* ref = new PinnedHostRef{host, bytes, device_id_};
                         AVBufferRef* buf = av_buffer_create(
                             static_cast<uint8_t*>(host), bytes,
@@ -804,11 +842,14 @@ void VisionSdkVdec::worker_loop() {
                         }
                         return true;
                     };
+                    const double ct0 = mono_ms();
                     ready = copy_plane(f->data[0], f->linesize[0], dev, hs);
                     if (ready) {
                         const uint8_t* dev_uv = dev + static_cast<size_t>(ws) * hs;
                         ready = copy_plane(f->data[1], f->linesize[1], dev_uv, hs / 2);
                     }
+                    vft.d2h_ms = mono_ms() - ct0;
+                    if (ready) vft.d2h_bytes = static_cast<int64_t>(bytes);
                 }
             }
 
@@ -839,10 +880,14 @@ void VisionSdkVdec::worker_loop() {
                     f->key_frame = 0;
                     f->pict_type = AV_PICTURE_TYPE_NONE;
                 }
+                vft.worker_iter_ms = mono_ms() - iter_t0;
+                vft.ready_mono_ms = mono_ms();
                 FrameEntry entry;
                 entry.frame = f;
                 {
                     std::lock_guard<std::mutex> lk(queue_mtx_);
+                    entry.timing = vft;
+                    entry.timing.queue_len = static_cast<int>(queue_.size()) + 1;
                     queue_.push_back(entry);
                 }
                 queue_cv_.notify_all();
@@ -866,12 +911,23 @@ int VisionSdkVdec::receive_frame(AVFrame* out, int wait_ms) {
     FrameEntry entry = queue_.front();
     queue_.pop_front();
     lk.unlock();
+    const double recv_mono = mono_ms();
 
     if (entry.eos) {
         if (entry.frame) av_frame_free(&entry.frame);
         return -1;
     }
     if (!entry.frame) return 0;
+    VdecFrameTiming t = entry.timing;
+    if (t.ready_mono_ms >= 0.0 && recv_mono >= t.ready_mono_ms)
+        t.queue_wait_ms = recv_mono - t.ready_mono_ms;
+    t.send_buf_full_retry = send_buf_full_retry_.load(std::memory_order_relaxed);
+    t.send_buf_full_wait_us = send_buf_full_wait_us_.load(std::memory_order_relaxed);
+    t.send_error = send_error_.load(std::memory_order_relaxed);
+    t.get_error = get_error_.load(std::memory_order_relaxed);
+    t.get_empty = get_empty_.load(std::memory_order_relaxed);
+    t.display_skip = display_skip_.load(std::memory_order_relaxed);
+    last_timing_ = t;
     av_frame_unref(out);
     av_frame_move_ref(out, entry.frame);
     av_frame_free(&entry.frame);

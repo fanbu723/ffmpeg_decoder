@@ -41,6 +41,14 @@ SUMMARY_STATS = (
     ("conv_ms", "p95", "conv95"),
     ("slot_age_ms", "p95", "slot95"),
     ("consumer_wait_ms", "p95", "cwait95"),
+    ("vdec_frame_ms", "p95", "vdec95"),
+    ("vdec_get_wait_ms", "p95", "getwait95"),
+    ("d2h_ms", "p95", "d2h95"),
+    ("device_jpeg_ms", "p95", "djpeg95"),
+    ("worker_iter_ms", "p95", "witer95"),
+    ("queue_wait_ms", "p95", "qwait95"),
+    ("pkt_drift_stats_ms", "p95", "pdrift95"),
+    ("dec_drift_stats_ms", "p95", "ddrift95"),
 )
 
 PRODUCER_RE = re.compile(
@@ -385,7 +393,9 @@ def summarize_sessions(sessions, app_info):
         }
         # 上下文取首个 summary（缺失时用 frame 兜底）
         ctx_src = (ss[0] if ss else ff[0])
-        for field in ("decoder", "hw", "decode_mode", "live", "target_fps", "prefix", "src"):
+        for field in ("decoder", "hw", "decode_mode", "live", "target_fps", "prefix", "src",
+                      "width", "height", "pix_fmt", "out_width", "out_height", "device_id",
+                      "device_jpeg", "jpeg_quality", "transport"):
             vals = Counter(r.get(field) for r in ss if r.get(field) is not None)
             m[field] = vals.most_common(1)[0][0] if vals else ctx_src.get(field)
 
@@ -406,6 +416,17 @@ def summarize_sessions(sessions, app_info):
         m["inflight_max"] = max([num_val(w, "inflight_max") for w in ss if num_val(w, "inflight_max") is not None] or [None])
         m["cpu_med"] = median([num_val(w, "cpu_pct") for w in ss if (num_val(w, "cpu_pct") or -1) >= 0])
         m["pkt_gap_med"] = median([num_val(w, "pkt_gap") for w in ss])
+        m["d2h_bps_med"] = median([num_val(w, "d2h_bytes_per_s") for w in ss])
+        m["d2h_gbps_med"] = median([num_val(w, "d2h_gbps") for w in ss])
+        m["vdec_retry"] = sum((num_val(w, "send_buf_full_retry") or 0) for w in ss)
+        m["vdec_retry_wait_ms"] = sum((num_val(w, "send_buf_full_wait_ms") or 0) for w in ss)
+        m["vdec_send_err"] = sum((num_val(w, "send_error") or 0) for w in ss)
+        m["vdec_get_err"] = sum((num_val(w, "get_error") or 0) for w in ss)
+        m["vdec_get_empty"] = sum((num_val(w, "get_empty") or 0) for w in ss)
+        m["vdec_display_skip"] = sum((num_val(w, "display_skip") or 0) for w in ss)
+        m["err_total"] = sum((num_val(w, "error_count") or 0) for w in ss)
+        errs = [w.get("last_error") for w in ss if w.get("last_error")]
+        m["last_error"] = errs[-1] if errs else ""
 
         # 启动 30s 后的 media rate
         rate_vals = []
@@ -895,6 +916,17 @@ def build_markdown(args, rows, meta, sessions, other_kinds, metrics, app_info, f
                fmt(focus_m["stat_med"]["conv95"]), fmt(focus_m["stat_med"]["str95"]), fmt(focus_m["stat_med"]["dcall95"]),
                fmt(focus_m["inflight_med"], 2), fmt(focus_m["inflight_max"], 2),
                fmt(focus_m["dec_fps"], 2), fmt(focus_m["pub_fps"], 2)))
+        sm = focus_m["stat_med"]
+        if any(sm.get(k) is not None for k in ("vdec95", "getwait95", "d2h95", "qwait95")):
+            add("- **硬解阶段（summary 窗口中位数 p95）**：vdec_frame=%s ms；vdec_get_wait=%s ms；d2h=%s ms；device_jpeg=%s ms；worker_iter=%s ms；queue_wait=%s ms；d2h=%s MB/s；send_buf_full_retry=%s（wait=%s ms）；send_error=%s；get_error=%s；get_empty=%s；display_skip=%s；error_count=%s%s"
+                % (fmt(sm.get("vdec95")), fmt(sm.get("getwait95")), fmt(sm.get("d2h95")),
+                   fmt(sm.get("djpeg95")), fmt(sm.get("witer95")), fmt(sm.get("qwait95")),
+                   fmt((focus_m.get("d2h_bps_med") or 0.0) / 1e6, 2),
+                   fmt(focus_m.get("vdec_retry"), 0), fmt(focus_m.get("vdec_retry_wait_ms"), 1),
+                   fmt(focus_m.get("vdec_send_err"), 0), fmt(focus_m.get("vdec_get_err"), 0),
+                   fmt(focus_m.get("vdec_get_empty"), 0), fmt(focus_m.get("vdec_display_skip"), 0),
+                   fmt(focus_m.get("err_total"), 0),
+                   ("；last_error=%s" % focus_m.get("last_error")) if focus_m.get("last_error") else ""))
         fi = focus_m["frame_integrity"]
         add("- **逐帧（采样参考）**：n=%d，e2e p50/p95/p99/max=%s/%s/%s/%s ms；pts_map=false=%d；pts 非单调=%d；key=true=%d；type=%s；采样推断 step=%s，强制慢帧=%d（最小 e2e %s ms）"
             % (fi["e2e_n"], fmt(fi["e2e_p50"], 2), fmt(fi["e2e_p95"], 2), fmt(fi["e2e_p99"], 2), fmt(fi["e2e_max"], 2),

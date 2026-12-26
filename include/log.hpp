@@ -27,6 +27,27 @@ struct DecodeFrameExtra {
     bool key_filtered = false;      // 仅关键帧过滤掉了本帧（Python only_key_frame）
 };
 
+// 硬解（VisionSDK VDEC）单帧阶段耗时与累计计数快照（由 VisionSdkVdec 产生，
+// 解码核心转交日志）。未走硬解或字段不可用时为 -1。计数器为累计值，
+// 日志侧按窗口差分。
+struct DecodeLogVdecTiming {
+    bool valid = false;
+    double get_wait_ms = -1.0;      // hi_mpi_vdec_get_frame 等待耗时
+    double ready_mono_ms = -1.0;    // worker 产出该帧的 CLOCK_MONOTONIC 毫秒
+    double d2h_ms = -1.0;           // D2H 拷贝耗时
+    double device_jpeg_ms = -1.0;   // 设备侧 JPEGE 编码/取流耗时
+    double worker_iter_ms = -1.0;   // worker 单轮总耗时
+    double queue_wait_ms = -1.0;    // worker 产出 -> receive_frame 取走
+    int queue_len = -1;             // 产出时输出队列深度
+    long long d2h_bytes = -1;       // 回传字节数（NV12 或 JPEG 压缩字节）
+    uint64_t send_buf_full_retry = 0;
+    uint64_t send_buf_full_wait_us = 0;
+    uint64_t send_error = 0;
+    uint64_t get_error = 0;
+    uint64_t get_empty = 0;
+    uint64_t display_skip = 0;
+};
+
 // 解码实例上下文（open/reconnect/分辨率变化时由 VideoDecoder 同步）。
 struct DecodeLogContext {
     std::string decoder = "none";
@@ -38,6 +59,15 @@ struct DecodeLogContext {
     int decode_mode = 0;
     double target_fps = 0.0;
     int sparse_tail = -1;
+    int device_id = -1;             // 昇腾 device_id
+    int src_w = 0;
+    int src_h = 0;
+    int out_w = 0;                  // 请求的 VDEC 输出尺寸（0=原尺寸）
+    int out_h = 0;
+    int pix_fmt = -1;               // AVPixelFormat 整型
+    bool device_jpeg = false;       // 硬解实际启用设备侧 JPEG
+    int jpeg_quality = 0;
+    std::string transport;          // tcp / udp
 };
 
 class DecodeTrace {
@@ -54,6 +84,7 @@ public:
     void set_context(const DecodeLogContext& c);
     void on_stream_reset();
     void note_reconnect();
+    void note_error(const std::string& reason);
     void begin_read_frame();
     double now_rel() const;
 
@@ -66,7 +97,8 @@ public:
 
     // ---- 解码输出帧（由 VideoDecoder::read_frame 调用） ----
     void on_frame_received(int64_t frame_pts, int pict_type, bool key,
-                           double tb_sec, bool live);
+                           double tb_sec, bool live,
+                           const DecodeLogVdecTiming* vdec = nullptr);
 
     // ---- worker / CLI / 消费端 ----
     void frame_done(const DecodeFrameExtra& extra);

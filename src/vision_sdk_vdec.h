@@ -25,6 +25,24 @@ extern "C" {
 #include <thread>
 #include <vector>
 
+// 单帧阶段耗时 + 累计计数（供诊断日志使用）。未硬解或不可用时为 -1/0。
+struct VdecFrameTiming {
+    double get_wait_ms = -1.0;
+    double ready_mono_ms = -1.0;
+    double d2h_ms = -1.0;
+    double device_jpeg_ms = -1.0;
+    double worker_iter_ms = -1.0;
+    double queue_wait_ms = -1.0;
+    int queue_len = -1;
+    int64_t d2h_bytes = -1;
+    uint64_t send_buf_full_retry = 0;
+    uint64_t send_buf_full_wait_us = 0;
+    uint64_t send_error = 0;
+    uint64_t get_error = 0;
+    uint64_t get_empty = 0;
+    uint64_t display_skip = 0;
+};
+
 class VisionSdkVdec {
 public:
     VisionSdkVdec();
@@ -60,11 +78,14 @@ public:
     int channel_id() const { return channel_; }
     bool opened() const { return opened_; }
     bool device_jpeg_enabled() const { return device_jpeg_ && venc_chn_ >= 0; }
+    // 最近一次 receive_frame() 成功返回帧的阶段耗时/累计计数快照。
+    const VdecFrameTiming& last_timing() const { return last_timing_; }
 
 private:
     struct FrameEntry {
         AVFrame* frame = nullptr;
         bool eos = false;
+        VdecFrameTiming timing;
     };
 
     bool open_channel(const AVCodecParameters* par, int width, int height,
@@ -110,4 +131,12 @@ private:
     std::mutex queue_mtx_;
     std::condition_variable queue_cv_;
     std::deque<FrameEntry> queue_;
+
+    VdecFrameTiming last_timing_;
+    std::atomic<uint64_t> send_buf_full_retry_{0};
+    std::atomic<uint64_t> send_buf_full_wait_us_{0};
+    std::atomic<uint64_t> send_error_{0};
+    std::atomic<uint64_t> get_error_{0};
+    std::atomic<uint64_t> get_empty_{0};
+    std::atomic<uint64_t> display_skip_{0};
 };

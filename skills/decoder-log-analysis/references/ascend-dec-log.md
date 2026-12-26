@@ -56,7 +56,13 @@ ASCEND_DEC_LOG=frames ASCEND_DEC_LOG_SAMPLE=10 ASCEND_DEC_LOG_SLOW_MS=200 \
 | 转换路径 | `conv_sws` | swscale 转换帧数（昇腾当前仅 swscale 路径） |
 | 消费端 | `consumer_calls`、`consumer_missed_frames`、`consumer_seq_gap_max`、`slot_age_ms`、`consumer_wait_ms` | 消费调用次数、遗漏帧数、最大 seq 间隔、最新帧槽年龄、消费等待耗时（统计对象） |
 | 重连/编码 | `reconnect`、`reconnect_total`、`gop_ms` | 窗口/累计重连次数；最近 GOP 时长（ms） |
-| 资源 | `cpu_pct` | 进程级 CPU 百分比（`-1` 表示首窗口无对比）；设备侧利用率用 `npu-smi` 另看 |
+| 硬解阶段 | `vdec_frame_ms`、`vdec_get_wait_ms`、`d2h_ms`、`device_jpeg_ms`、`worker_iter_ms`、`queue_wait_ms`、`d2h_bytes_per_s`、`d2h_gbps` | 硬解各阶段耗时分布与回传带宽；软解时为 `null`/0；`vdec_frame_ms`=送包→worker 产出（含解码+D2H/JPEG+worker），`queue_wait_ms`=worker 产出→`receive_frame` 取走；`d2h_gbps` 为十进制 GB/s（低带宽看 `d2h_bytes_per_s`） |
+| 硬解计数 | `send_buf_full_retry`、`send_buf_full_wait_ms`、`send_error`、`get_error`、`get_empty`、`display_skip` | 送包缓冲满重试次数/等待、送包/取帧错误、取帧空等（每次约 100ms）、`need_display=false` 跳帧数 |
+| 上下文 | `width`、`height`、`pix_fmt`、`out_width`、`out_height`、`device_id`、`transport`、`device_jpeg`、`jpeg_quality` | 源分辨率/像素格式、VDEC 输出尺寸、设备号、传输协议、设备侧 JPEG 配置 |
+| 漂移统计 | `pkt_drift_stats_ms`、`dec_drift_stats_ms` | 窗口内漂移统计对象；同时保留标量 `pkt_drift_ms`/`dec_drift_ms` |
+| 错误 | `error_count`、`error_total`、`last_error`、`last_error_age_ms` | 窗口/累计错误数、最近错误文本与距现在时间 |
+| 资源 | `cpu_pct`、`rss_mb`、`hwm_mb`、`threads`、`fds` | 进程级 CPU/RSS/HWM、线程数、fd 数；设备侧利用率用 `npu-smi` 另看 |
+| 时间/版本 | `mono_ms`、`schema_v` | CLOCK_MONOTONIC 毫秒（跨进程/多路对齐）；字段集版本（当前 2） |
 
 ### 2.3 `frame` 字段
 
@@ -69,8 +75,13 @@ ASCEND_DEC_LOG=frames ASCEND_DEC_LOG_SAMPLE=10 ASCEND_DEC_LOG_SLOW_MS=200 \
 | 调用方 | `loop_ms`、`conv_ms`、`conv_path`、`encode_ms`、`write_ms`、`save_ms` | 循环/转换/转换路径（`sws`/`none`）/编码/落盘/保存 |
 | 状态 | `published`、`saved`、`pacing_skip`、`pacing_late_reset`、`key_filtered` | 是否发布到最新帧槽、是否保存、限速与过滤状态 |
 | 端到端 | `local_e2e_ms` | 包到达到本帧处理完成（不含摄像头/编码器到应用前延迟） |
+| 硬解阶段 | `vdec_frame_ms`、`vdec_get_wait_ms`、`d2h_ms`、`device_jpeg_ms`、`worker_iter_ms`、`queue_wait_ms`、`vdec_queue_len`、`d2h_bytes` | 同 summary 口径，逐帧值；软解为 `-1` |
+| 时间/版本 | `mono_ms`、`schema_v` | CLOCK_MONOTONIC 毫秒；字段集版本（当前 2） |
 
 ## 3. 口径与常见误判
+
+- 硬解阶段归因：`vdec_frame_ms` 高且 `vdec_get_wait_ms` 高 + `npu-smi` VDEC 高 → 硬件解码慢；`vdec_frame_ms` 高但 `d2h_ms`/`d2h_bytes_per_s` 高 → D2H 回传慢；`device_jpeg_ms` 高 → 设备 JPEGE 慢；`queue_wait_ms`/`vdec_queue_len` 高 → worker/消费侧慢；`send_buf_full_retry` 高 → VDEC 输入缓冲满；`get_empty` 多通常为源端帧不足/停顿或跳帧。
+- `d2h_gbps` 为十进制 GB/s（bytes/s÷1e9），固定两位小数在低带宽下可能显示 0.00，以 `d2h_bytes_per_s` 为准。
 
 - `local_e2e_ms` 只覆盖本进程内“包到达 → 帧处理完成”，不包含摄像头/NVR 编码缓冲与传输前段。
 - `decoded_media_rate` 仅在直播流、窗口有效且经过一定时间后有值；判断是否落后看是否持续 `<1`，不要看 `dec_drift_ms` 的绝对偏移。
@@ -167,7 +178,7 @@ for (pid, inst), items in sessions.items():
 ## 5. 判定核对清单
 
 1. 网络/源端：`demux_wait_ms` 尖峰/大于正常帧间隔，`pkt_iat_ms` p95/max 大，`pkt_gap` 多；`inflight` 稳定、`send_to_recv_ms` 稳定、`npu-smi` VDEC 利用率空闲。
-2. 硬件解码来不及：`demux_wait_ms` 低，`dec_drift_ms` 持续增长，`decoded_media_rate<1`；`inflight` 升高、`send_eagain` 增加、`send_to_recv_ms` 增长；`npu-smi` `DVPP VDEC Usage Rate(%)` 接近 100%。
+2. 硬件解码来不及：`demux_wait_ms` 低，`dec_drift_ms` 持续增长，`decoded_media_rate<1`；`inflight` 升高、`send_eagain` 增加、`send_to_recv_ms` 增长；`npu-smi` `DVPP VDEC Usage Rate(%)` 接近 100%。进一步用 `vdec_frame_ms`/`vdec_get_wait_ms`/`d2h_ms`/`device_jpeg_ms`/`worker_iter_ms`/`queue_wait_ms` 区分硬件解码、D2H、设备 JPEG、worker 排队；`send_buf_full_retry` 高看输入缓冲背压，`get_empty` 多看源端帧不足。
 3. 本地转换/worker 瓶颈：`conv_ms`/`loop_ms` 高、`pacing_skip` 高、CPU 高；`npu-smi` VDEC 利用率不高（随后 `inflight` 升高不要误判为解码慢）。
 4. 消费端慢：`consumer_seq_gap_max>1` 持续而 `slot_age_ms` 小 → 最新帧语义已吸收丢旧帧；`slot_age_ms` 高先查发布频率、`target_fps`、调度/锁。
 5. 稀疏/GOP 固定延迟：`decode_mode=2` + `gop_ms`/`slot_age_ms` 呈 GOP 周期、`dec_drift_ms` 稳定。

@@ -52,6 +52,23 @@ def make_summary(ts_ms, inst, channel, host, *, dt=1.0, inflight=1, e2e=(40.0, 8
         "consumer_wait_ms": {"n": 1, "avg": 500.0, "p50": 500.0, "p95": 500.0, "p99": 500.0, "min": 0.0, "max": 500.0},
         "reconnect": reconnect, "reconnect_total": reconnect, "gop_ms": 2000.0,
         "cpu_pct": cpu,
+        "width": 1920, "height": 1080, "pix_fmt": "nv12",
+        "out_width": 0, "out_height": 0, "device_id": 0, "transport": "tcp",
+        "device_jpeg": False, "jpeg_quality": 90,
+        "vdec_frame_ms": {"n": 1, "avg": 10.0, "p50": 10.0, "p95": 10.0, "p99": 10.0, "min": 0.0, "max": 10.0},
+        "vdec_get_wait_ms": {"n": 1, "avg": 0.2, "p50": 0.2, "p95": 0.2, "p99": 0.2, "min": 0.0, "max": 0.2},
+        "d2h_ms": {"n": 1, "avg": 0.5, "p50": 0.5, "p95": 0.5, "p99": 0.5, "min": 0.0, "max": 0.5},
+        "device_jpeg_ms": None,
+        "worker_iter_ms": {"n": 1, "avg": 0.7, "p50": 0.7, "p95": 0.7, "p99": 0.7, "min": 0.0, "max": 0.7},
+        "queue_wait_ms": {"n": 1, "avg": 2.0, "p50": 2.0, "p95": 2.0, "p99": 2.0, "min": 0.0, "max": 2.0},
+        "d2h_bytes_per_s": 1000000.0, "d2h_gbps": 0.001,
+        "send_buf_full_retry": 0, "send_buf_full_wait_ms": 0.0,
+        "send_error": 0, "get_error": 0, "get_empty": 0, "display_skip": 0,
+        "pkt_drift_stats_ms": {"n": 1, "avg": -1.0, "p50": -1.0, "p95": -1.0, "p99": -1.0, "min": -2.0, "max": 0.0},
+        "dec_drift_stats_ms": {"n": 1, "avg": -1.0, "p50": -1.0, "p95": -1.0, "p99": -1.0, "min": -2.0, "max": 0.0},
+        "error_count": 0, "error_total": 0, "last_error": "", "last_error_age_ms": -1.0,
+        "rss_mb": 120.0, "hwm_mb": 130.0, "threads": 10, "fds": 30,
+        "mono_ms": 1000.0, "schema_v": 2,
     }
 
 
@@ -172,6 +189,8 @@ class AnalyzeDecoderLogTest(unittest.TestCase):
         text = ad.build_markdown(args, rows, meta, sessions, other_kinds, metrics, app, focus, reason)
         self.assertIn("自动分析报告", text)
         self.assertIn("`inflight 1→2` 跳变", text)
+        self.assertIn("硬解阶段", text)
+        self.assertIn("vdec_frame=10.0 ms", text)
         self.assertIn("相机5", text)
         # 应用日志主异常事件 14:10:06 落在停顿窗口附近（±3s 捕获 14:10:05/06/07）
         self.assertIn("源端/到达停顿", text)

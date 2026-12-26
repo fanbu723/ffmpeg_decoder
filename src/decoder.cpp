@@ -103,6 +103,15 @@ void VideoDecoder::trace_sync_context() {
     c.decode_mode = keyframe_only_ ? 2 : decode_mode_active_;
     c.target_fps = target_fps_;
     c.sparse_tail = sparse_tail_;
+    c.device_id = device_id_;
+    c.src_w = src_w_;
+    c.src_h = src_h_;
+    c.out_w = out_w_;
+    c.out_h = out_h_;
+    c.pix_fmt = static_cast<int>(src_pix_fmt_);
+    c.device_jpeg = device_jpeg_active_;
+    c.jpeg_quality = jpeg_quality_;
+    c.transport = transport_;
     trace_->set_context(c);
 }
 
@@ -454,9 +463,27 @@ int VideoDecoder::read_frame() {
             if (r == 1) {
                 last_pkt_key_ = (pending_key_frame_ > 0);
                 if (pending_key_frame_ > 0) pending_key_frame_ = 0;
-                if (trace_)
+                if (trace_) {
+                    const VdecFrameTiming& vt = vd->last_timing();
+                    DecodeLogVdecTiming lt;
+                    lt.valid = true;
+                    lt.get_wait_ms = vt.get_wait_ms;
+                    lt.ready_mono_ms = vt.ready_mono_ms;
+                    lt.d2h_ms = vt.d2h_ms;
+                    lt.device_jpeg_ms = vt.device_jpeg_ms;
+                    lt.worker_iter_ms = vt.worker_iter_ms;
+                    lt.queue_wait_ms = vt.queue_wait_ms;
+                    lt.queue_len = vt.queue_len;
+                    lt.d2h_bytes = vt.d2h_bytes;
+                    lt.send_buf_full_retry = vt.send_buf_full_retry;
+                    lt.send_buf_full_wait_us = vt.send_buf_full_wait_us;
+                    lt.send_error = vt.send_error;
+                    lt.get_error = vt.get_error;
+                    lt.get_empty = vt.get_empty;
+                    lt.display_skip = vt.display_skip;
                     trace_->on_frame_received(frame_->pts, (int)frame_->pict_type,
-                                             last_pkt_key_, trace_tb_sec, trace_live);
+                                             last_pkt_key_, trace_tb_sec, trace_live, &lt);
+                }
                 return 1;
             }
             if (r == -1) {                 // EOS/尾帧已排空
@@ -484,6 +511,7 @@ int VideoDecoder::read_frame() {
                 if (verbose_)
                     fprintf(stderr, "%s解码错误: %s\n", prefix_.c_str(),
                             av_err(r).c_str());
+                if (trace_) trace_->note_error(std::string("decode:") + av_err(r));
             }
 
             if (draining_) {
@@ -525,6 +553,7 @@ int VideoDecoder::read_frame() {
                         if (verbose_)
                             fprintf(stderr, "%sflush 失败: %s\n", prefix_.c_str(),
                                     ferr.c_str());
+                        if (trace_) trace_->note_error(std::string("flush:") + ferr);
                         close_stream();
                         return -1;
                     }
@@ -540,6 +569,7 @@ int VideoDecoder::read_frame() {
                 if (verbose_)
                     fprintf(stderr, "%s读包失败（断流）: %s\n", prefix_.c_str(),
                             av_err(ret).c_str());
+                if (trace_) trace_->note_error(std::string("av_read_frame:") + av_err(ret));
                 av_packet_unref(pkt_);
                 close_stream();
                 return 0;
@@ -605,6 +635,7 @@ int VideoDecoder::read_frame() {
                     if (verbose_)
                         fprintf(stderr, "%s送包失败: %s\n", prefix_.c_str(),
                                 serr.c_str());
+                    if (trace_) trace_->note_error(std::string("send_packet:") + serr);
                     av_packet_unref(pkt_);
                     continue;
                 }
@@ -629,6 +660,7 @@ int VideoDecoder::read_frame() {
             if (verbose_)
                 fprintf(stderr, "%s送包失败: %s\n", prefix_.c_str(),
                         av_err(sr).c_str());
+            if (trace_) trace_->note_error(std::string("avcodec_send_packet:") + av_err(sr));
             pkt_pending_ = false;
             av_packet_unref(pkt_);
             continue;

@@ -167,6 +167,18 @@
 - 涉及路径：`build.sh`、`scripts/env.sh`、`test/`、`docs/`、`README.md`
 - 发现日期：2026-12-25
 
+### OPT-009 拆分硬解阶段耗时并补齐瓶颈定位上下文
+
+- 状态：`done`
+- 优先级：P1
+- 类别：可观测性 / 诊断日志
+- 证据：原 `send_to_recv_ms` 把 VDEC 解码等待、D2H 拷贝、设备侧 JPEG、worker 排队混为一个总数；summary 的 `pkt_drift_ms`/`dec_drift_ms` 仅保留最后值；缺少输出尺寸/像素格式/设备号/错误/资源等上下文，无法区分硬件解码、回传、worker 与消费侧瓶颈。
+- 建议：在 VisionSdkVdec 侧埋点拆分硬解阶段并聚合 D2H 字节/带宽，补 VDEC 计数器、上下文与窗口漂移统计；保持原有 `ASCEND_DEC_LOG*` 与既有字段兼容。
+- 完成结果：新增 `vdec_frame_ms`/`vdec_get_wait_ms`/`d2h_ms`/`device_jpeg_ms`/`worker_iter_ms`/`queue_wait_ms`/`vdec_queue_len`/`d2h_bytes` 与 `d2h_bytes_per_s`/`d2h_gbps`；新增 `send_buf_full_retry`/`send_buf_full_wait_ms`/`send_error`/`get_error`/`get_empty`/`display_skip`、`pkt_drift_stats_ms`/`dec_drift_stats_ms`、`width`/`height`/`pix_fmt`/`out_width`/`out_height`/`device_id`/`transport`/`device_jpeg`/`jpeg_quality`、`error_count`/`error_total`/`last_error`/`last_error_age_ms`、`rss_mb`/`hwm_mb`/`threads`/`fds`、`mono_ms`/`schema_v=2`；同步 `docs/DIAGNOSTICS.md`、skill 字段参考与 analyzer 报告/测试。
+- 风险与回滚：仅新增字段与计数，原有字段与环境变量不变；软解时硬解字段为 -1/0；回滚可删除新增字段与埋点。
+- 涉及路径：`include/log.hpp`、`src/log.cpp`、`src/vision_sdk_vdec.cpp/.h`、`src/decoder.cpp`、`docs/DIAGNOSTICS.md`、`skills/decoder-log-analysis/`
+- 发现日期：2026-12-26
+
 ### OPT-112 使用 pinned host buffer + 单次连续 D2H（消除 pageable 回传瓶颈）
 
 - 状态：`done`
@@ -400,6 +412,7 @@
 | OPT-006 两个容量探针定位 | done | `docs/USAGE.md` 与两脚本 docstring 补充适用场景说明 | 2026-12-23 |
 | OPT-007 结构说明从 README 迁至 `docs/ARCHITECTURE.md` | done | README 精简为概览/快速开始/文档导航；项目结构见 `docs/ARCHITECTURE.md`，相关引用已同步 | 2026-12-22 |
 | OPT-008 移除旧 FFmpeg-Ascend 定制前缀依赖 | done | 系统 FFmpeg 4.2.7 构建通过；`ldd` 无 `not found`；旧 `temp/ffmpeg`/`temp/upstream` 已删 | 2026-12-25 |
+| OPT-009 硬解阶段拆分与瓶颈定位字段 | done | 硬解路径输出 `vdec_frame_ms`/`d2h_ms`/`queue_wait_ms`/`d2h_bytes` 等新字段；软解为 -1；analyzer 报告与自测通过 | 2026-12-26 |
 | OPT-101 出帧完整性（EOF flush / EAGAIN 不丢包 / 本地文件不设 NOBUFFER / 关键帧标记） | done | 50 帧样本 50/50；250 帧快速全解 250/250；见 `docs/TROUBLESHOOTING.md` 3.1 | 2026-12-15 |
 | OPT-102 解复用层稀疏解码（`decode_mode=2`） | done | 250 帧样本 tail0=5、tail5=30；单路负载约 1/8 | 2026-12-15 |
 | OPT-103 稀疏模式关闭 worker 限速 | done | 稀疏出帧 ~1 → 2.7–3.2fps（≥ target） | 2026-12-15 |
@@ -440,6 +453,7 @@
 | 2026-12-25 | 完成 OPT-112/113/115/116/117 与 OPT-114 CLI 设备侧 JPEG；新增 pinned 池/回退、VDEC resize、`--decode-fps`、`--device-jpeg`、吞吐/通道基准脚本；修复 dev1 SYS_NOT_READY 通道自动跳过 | `bash build.sh all` 通过；`test_decoder_smoke` 2 passed；skill pytest 2 passed；`py_compile`、`git diff --check` 通过；bench 基线/对比/跨卡数据见现状快照 |
 | 2026-12-25 | 修复 `need_display=HI_FALSE` 跳帧与 extradata 未归还 `pic_buf` 导致的设备内存泄漏；非显示帧不再分配输出图缓冲 | `--hw` 前 3 帧 MD5 与基线一致；`--decode-fps 2` 返回 60 帧；64 路 0/1 `display_fps=2` 单循环 3840 D2H 帧、0 错误 |
 | 2026-12-25 | 完成 OPT-008：移除旧 FFmpeg-Ascend 工程遗留（`FFMPEG_ASCEND`/`ASCEND_FFMPEG_PREFIX`/`temp/ffmpeg` 前缀查找与文档、测试、旧平台措辞引用），统一使用系统 pkg-config FFmpeg | `bash build.sh all` 通过（系统 FFmpeg 4.2.7）；`source scripts/env.sh` 后 `ldd` 无 `not found`；`bash -n`、`py_compile`、`git diff --check`；CLI 软件解码冒烟成功 |
+| 2026-12-26 | 完成 OPT-009：诊断日志新增硬解阶段拆分（`vdec_frame_ms`/`vdec_get_wait_ms`/`d2h_ms`/`device_jpeg_ms`/`worker_iter_ms`/`queue_wait_ms`/`d2h_bytes`）、D2H 带宽与 VDEC 计数、上下文/漂移统计/错误/资源/`mono_ms`/`schema_v`；同步 DIAGNOSTICS/skill/analyzer | `bash build.sh all` 通过；`py_compile`、skill pytest、`git diff --check`；硬解与软解 CLI 日志校验新字段 |
 
 ## 附：开发与提交约定
 

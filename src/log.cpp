@@ -11,6 +11,7 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/pixdesc.h>
 }
 
 #include <algorithm>
@@ -27,6 +28,7 @@ extern "C" {
 #include <string>
 #include <vector>
 
+#include <dirent.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -98,6 +100,39 @@ const char* conv_path_str(int p) {
     return "none";
 }
 
+// 从 /proc/self/status 读取指定字段（单位 KB），失败返回 -1。
+double proc_status_kb(const char* key) {
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return -1.0;
+    char line[256];
+    double val = -1.0;
+    const size_t klen = strlen(key);
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, key, klen) == 0) {
+            val = atof(line + klen);
+            break;
+        }
+    }
+    fclose(f);
+    return val;
+}
+
+int proc_status_int(const char* key) {
+    const double v = proc_status_kb(key);
+    return v >= 0.0 ? static_cast<int>(v) : -1;
+}
+
+int count_proc_fds() {
+    DIR* d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int n = 0;
+    while (struct dirent* e = readdir(d)) {
+        if (e->d_name[0] != '.') ++n;
+    }
+    closedir(d);
+    return n;
+}
+
 // 进程级共享输出：多实例写 stderr/同一文件时用全局锁串行化，避免行交错。
 void trace_write_line(const std::string& line, const std::string& file) {
     static std::mutex m;
@@ -140,6 +175,7 @@ struct DecodeTrace::Impl {
         double t_pkt_rel = -1.0;
         int64_t arr_wall = -1;
         double t_send_rel = -1.0;
+        double t_send_abs = -1.0;
         double demux_wait_ms = -1.0;
         double pkt_iat_ms = -1.0;
         double pkt_delta_ms = -1.0;
@@ -169,6 +205,14 @@ struct DecodeTrace::Impl {
         double since_key_ms = -1.0;
         int inflight = 0;
         bool pkt_matched = false;
+        double vdec_frame_ms = -1.0;
+        double vdec_get_wait_ms = -1.0;
+        double d2h_ms = -1.0;
+        double device_jpeg_ms = -1.0;
+        double worker_iter_ms = -1.0;
+        double queue_wait_ms = -1.0;
+        int queue_len = -1;
+        long long d2h_bytes = -1;
     };
 
     Mode mode_ = OFF;
@@ -230,6 +274,25 @@ struct DecodeTrace::Impl {
     Stat st_demux_, st_pkt_iat_, st_pkt_delta_, st_pkt_jitter_, st_send_to_recv_, st_decode_call_;
     Stat st_loop_, st_conv_, st_encode_, st_write_, st_save_, st_local_e2e_;
     Stat st_slot_age_, st_consumer_wait_;
+    Stat st_pkt_drift_, st_dec_drift_;
+    Stat st_vdec_frame_, st_vdec_get_wait_, st_d2h_, st_device_jpeg_, st_worker_iter_, st_queue_wait_;
+    long long w_d2h_bytes_ = 0;
+    uint64_t w_send_buf_full_retry_ = 0;
+    double w_send_buf_full_wait_ms_ = 0.0;
+    uint64_t w_send_error_ = 0;
+    uint64_t w_get_error_ = 0;
+    uint64_t w_get_empty_ = 0;
+    uint64_t w_display_skip_ = 0;
+    uint64_t prev_send_buf_full_retry_ = 0;
+    uint64_t prev_send_buf_full_wait_us_ = 0;
+    uint64_t prev_send_error_ = 0;
+    uint64_t prev_get_error_ = 0;
+    uint64_t prev_get_empty_ = 0;
+    uint64_t prev_display_skip_ = 0;
+    uint64_t w_errors_ = 0;
+    uint64_t errors_total_ = 0;
+    std::string last_error_;
+    double last_error_mono_ms_ = -1.0;
     bool cpu_prev_valid_ = false;
     double cpu_prev_s_ = 0.0;
     LastFrame last_frame_;
@@ -286,6 +349,12 @@ struct DecodeTrace::Impl {
         ctx_.src = sanitize_src(ctx_.src);
     }
 
+    static uint64_t delta_u64(uint64_t cur, uint64_t& prev) {
+        const uint64_t d = (cur >= prev) ? (cur - prev) : cur;
+        prev = cur;
+        return d;
+    }
+
     void reset_stream_locked() {
         pending_.clear();
         cur_pkt_valid_ = false;
@@ -303,6 +372,13 @@ struct DecodeTrace::Impl {
         tb_sec_ = 0.0;
         live_ = false;
         last_frame_ = LastFrame{};
+        // 新 VDEC 实例的累计计数从 0 起，重新同步差分基准。
+        prev_send_buf_full_retry_ = 0;
+        prev_send_buf_full_wait_us_ = 0;
+        prev_send_error_ = 0;
+        prev_get_error_ = 0;
+        prev_get_empty_ = 0;
+        prev_display_skip_ = 0;
         epoch_++;
     }
 
@@ -315,6 +391,14 @@ struct DecodeTrace::Impl {
         std::lock_guard<std::mutex> lk(mtx_);
         reconnects_total_++;
         reconnects_interval_++;
+    }
+
+    void note_error(const std::string& reason) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        w_errors_++;
+        errors_total_++;
+        last_error_ = reason.empty() ? "unknown" : reason.substr(0, 200);
+        last_error_mono_ms_ = trace_mono_ms();
     }
 
     void begin_read_frame() {
@@ -352,6 +436,7 @@ struct DecodeTrace::Impl {
                 drift = (now - pkt_anchor_rel_ms_) - (media_ms - pkt_anchor_pts_ms_);
             }
             last_pkt_drift_ms_ = drift;
+            st_pkt_drift_.add_signed(drift);
         } else {
             last_pkt_drift_ms_ = -1.0;
         }
@@ -409,6 +494,7 @@ struct DecodeTrace::Impl {
         const double now = now_rel();
         cur_pkt_.pts = pts;
         cur_pkt_.t_send_rel = now;
+        cur_pkt_.t_send_abs = trace_mono_ms();
         pending_.push_back(cur_pkt_);
         if (pending_.size() > 256) pending_.pop_front();
         cur_pkt_valid_ = false;
@@ -418,7 +504,8 @@ struct DecodeTrace::Impl {
     }
 
     void on_frame_received(int64_t frame_pts, int pict_type, bool key,
-                           double tb_sec, bool live) {
+                           double tb_sec, bool live,
+                           const DecodeLogVdecTiming* vdec) {
         std::lock_guard<std::mutex> lk(mtx_);
         const double now = now_rel();
         if (tb_sec > 0.0) tb_sec_ = tb_sec;
@@ -475,6 +562,7 @@ struct DecodeTrace::Impl {
         } else {
             last_dec_drift_ms_ = -1.0;
         }
+        if (live && pts_ms >= 0.0) st_dec_drift_.add_signed(last_dec_drift_ms_);
 
         const double send_to_recv =
             (pp.t_send_rel >= 0.0 && now >= pp.t_send_rel) ? now - pp.t_send_rel : -1.0;
@@ -503,6 +591,33 @@ struct DecodeTrace::Impl {
         last_frame_.since_key_ms = since_key;
         last_frame_.inflight = inflight;
         last_frame_.pkt_matched = matched;
+
+        if (vdec && vdec->valid) {
+            last_frame_.vdec_get_wait_ms = vdec->get_wait_ms;
+            last_frame_.d2h_ms = vdec->d2h_ms;
+            last_frame_.device_jpeg_ms = vdec->device_jpeg_ms;
+            last_frame_.worker_iter_ms = vdec->worker_iter_ms;
+            last_frame_.queue_wait_ms = vdec->queue_wait_ms;
+            last_frame_.queue_len = vdec->queue_len;
+            last_frame_.d2h_bytes = vdec->d2h_bytes;
+            if (pp.t_send_abs >= 0.0 && vdec->ready_mono_ms >= pp.t_send_abs) {
+                last_frame_.vdec_frame_ms = vdec->ready_mono_ms - pp.t_send_abs;
+                st_vdec_frame_.add(last_frame_.vdec_frame_ms);
+            }
+            st_vdec_get_wait_.add(vdec->get_wait_ms);
+            st_d2h_.add(vdec->d2h_ms);
+            st_device_jpeg_.add(vdec->device_jpeg_ms);
+            st_worker_iter_.add(vdec->worker_iter_ms);
+            st_queue_wait_.add(vdec->queue_wait_ms);
+            if (vdec->d2h_bytes >= 0) w_d2h_bytes_ += vdec->d2h_bytes;
+            w_send_buf_full_retry_ += delta_u64(vdec->send_buf_full_retry, prev_send_buf_full_retry_);
+            w_send_buf_full_wait_ms_ +=
+                static_cast<double>(delta_u64(vdec->send_buf_full_wait_us, prev_send_buf_full_wait_us_)) / 1000.0;
+            w_send_error_ += delta_u64(vdec->send_error, prev_send_error_);
+            w_get_error_ += delta_u64(vdec->get_error, prev_get_error_);
+            w_get_empty_ += delta_u64(vdec->get_empty, prev_get_empty_);
+            w_display_skip_ += delta_u64(vdec->display_skip, prev_display_skip_);
+        }
 
         if (send_to_recv >= 0.0) st_send_to_recv_.add(send_to_recv);
         st_decode_call_.add(decode_call);
@@ -589,6 +704,16 @@ struct DecodeTrace::Impl {
           << ",\"pacing_late_reset\":" << (extra.pacing_late_reset ? "true" : "false")
           << ",\"key_filtered\":" << (extra.key_filtered ? "true" : "false")
           << ",\"local_e2e_ms\":" << e2e
+          << ",\"vdec_frame_ms\":" << last_frame_.vdec_frame_ms
+          << ",\"vdec_get_wait_ms\":" << last_frame_.vdec_get_wait_ms
+          << ",\"d2h_ms\":" << last_frame_.d2h_ms
+          << ",\"device_jpeg_ms\":" << last_frame_.device_jpeg_ms
+          << ",\"worker_iter_ms\":" << last_frame_.worker_iter_ms
+          << ",\"queue_wait_ms\":" << last_frame_.queue_wait_ms
+          << ",\"vdec_queue_len\":" << last_frame_.queue_len
+          << ",\"d2h_bytes\":" << last_frame_.d2h_bytes
+          << ",\"mono_ms\":" << trace_mono_ms()
+          << ",\"schema_v\":2"
           << "}";
         trace_write_line(o.str(), file_);
     }
@@ -615,6 +740,16 @@ struct DecodeTrace::Impl {
             cpu_prev_s_ = cpu_s;
             cpu_prev_valid_ = true;
         }
+        const double rss_kb = proc_status_kb("VmRSS:");
+        const double hwm_kb = proc_status_kb("VmHWM:");
+        const double rss_mb = rss_kb >= 0.0 ? rss_kb / 1024.0 : -1.0;
+        const double hwm_mb = hwm_kb >= 0.0 ? hwm_kb / 1024.0 : -1.0;
+        const int threads = proc_status_int("Threads:");
+        const int fds = count_proc_fds();
+        const char* pix_name = ctx_.pix_fmt >= 0
+            ? av_get_pix_fmt_name(static_cast<AVPixelFormat>(ctx_.pix_fmt)) : nullptr;
+        const double err_age_ms = last_error_mono_ms_ >= 0.0
+            ? (trace_mono_ms() - last_error_mono_ms_) : -1.0;
 
         std::ostringstream o;
         o << std::fixed << std::setprecision(2);
@@ -670,6 +805,41 @@ struct DecodeTrace::Impl {
           << ",\"reconnect_total\":" << reconnects_total_
           << ",\"gop_ms\":" << last_gop_ms_
           << ",\"cpu_pct\":" << cpu_pct
+          << ",\"width\":" << ctx_.src_w
+          << ",\"height\":" << ctx_.src_h
+          << ",\"pix_fmt\":\"" << (pix_name ? pix_name : "none") << "\""
+          << ",\"out_width\":" << ctx_.out_w
+          << ",\"out_height\":" << ctx_.out_h
+          << ",\"device_id\":" << ctx_.device_id
+          << ",\"transport\":\"" << json_escape(ctx_.transport) << "\""
+          << ",\"device_jpeg\":" << (ctx_.device_jpeg ? "true" : "false")
+          << ",\"jpeg_quality\":" << ctx_.jpeg_quality
+          << ",\"vdec_frame_ms\":" << stat_json(st_vdec_frame_)
+          << ",\"vdec_get_wait_ms\":" << stat_json(st_vdec_get_wait_)
+          << ",\"d2h_ms\":" << stat_json(st_d2h_)
+          << ",\"device_jpeg_ms\":" << stat_json(st_device_jpeg_)
+          << ",\"worker_iter_ms\":" << stat_json(st_worker_iter_)
+          << ",\"queue_wait_ms\":" << stat_json(st_queue_wait_)
+          << ",\"d2h_bytes_per_s\":" << (dt_s > 0.0 ? (double)w_d2h_bytes_ / dt_s : 0.0)
+          << ",\"d2h_gbps\":" << (dt_s > 0.0 ? (double)w_d2h_bytes_ / dt_s / 1e9 : 0.0)
+          << ",\"send_buf_full_retry\":" << w_send_buf_full_retry_
+          << ",\"send_buf_full_wait_ms\":" << w_send_buf_full_wait_ms_
+          << ",\"send_error\":" << w_send_error_
+          << ",\"get_error\":" << w_get_error_
+          << ",\"get_empty\":" << w_get_empty_
+          << ",\"display_skip\":" << w_display_skip_
+          << ",\"pkt_drift_stats_ms\":" << stat_json(st_pkt_drift_)
+          << ",\"dec_drift_stats_ms\":" << stat_json(st_dec_drift_)
+          << ",\"error_count\":" << w_errors_
+          << ",\"error_total\":" << errors_total_
+          << ",\"last_error\":\"" << json_escape(last_error_) << "\""
+          << ",\"last_error_age_ms\":" << err_age_ms
+          << ",\"rss_mb\":" << rss_mb
+          << ",\"hwm_mb\":" << hwm_mb
+          << ",\"threads\":" << threads
+          << ",\"fds\":" << fds
+          << ",\"mono_ms\":" << trace_mono_ms()
+          << ",\"schema_v\":2"
           << "}";
         trace_write_line(o.str(), file_);
 
@@ -678,6 +848,9 @@ struct DecodeTrace::Impl {
         st_send_to_recv_.clear(); st_decode_call_.clear();
         st_loop_.clear(); st_local_e2e_.clear(); st_conv_.clear(); st_encode_.clear(); st_write_.clear(); st_save_.clear();
         st_slot_age_.clear(); st_consumer_wait_.clear();
+        st_pkt_drift_.clear(); st_dec_drift_.clear();
+        st_vdec_frame_.clear(); st_vdec_get_wait_.clear(); st_d2h_.clear();
+        st_device_jpeg_.clear(); st_worker_iter_.clear(); st_queue_wait_.clear();
         w_pkts_ = w_pkt_gap_ = w_frames_ = w_published_ = w_saved_ = 0;
         w_pacing_skip_ = w_pacing_late_ = w_key_filtered_ = 0;
         w_conv_sws_ = 0;
@@ -686,6 +859,14 @@ struct DecodeTrace::Impl {
         pts_map_miss_interval_ = 0;
         sparse_dropped_interval_ = 0;
         reconnects_interval_ = 0;
+        w_d2h_bytes_ = 0;
+        w_send_buf_full_retry_ = 0;
+        w_send_buf_full_wait_ms_ = 0.0;
+        w_send_error_ = 0;
+        w_get_error_ = 0;
+        w_get_empty_ = 0;
+        w_display_skip_ = 0;
+        w_errors_ = 0;
         inflight_max_ = (int)pending_.size();
         last_summary_rel_ = now;
     }
@@ -709,6 +890,7 @@ std::unique_ptr<DecodeTrace> DecodeTrace::create_from_env() {
 void DecodeTrace::set_context(const DecodeLogContext& c) { impl_->set_context(c); }
 void DecodeTrace::on_stream_reset() { impl_->on_stream_reset(); }
 void DecodeTrace::note_reconnect() { impl_->note_reconnect(); }
+void DecodeTrace::note_error(const std::string& reason) { impl_->note_error(reason); }
 void DecodeTrace::begin_read_frame() { impl_->begin_read_frame(); }
 double DecodeTrace::now_rel() const { return impl_->now_rel(); }
 
@@ -720,8 +902,9 @@ void DecodeTrace::on_sparse_drop() { impl_->on_sparse_drop(); }
 void DecodeTrace::on_send_eagain() { impl_->on_send_eagain(); }
 void DecodeTrace::on_packet_sent(int64_t pts) { impl_->on_packet_sent(pts); }
 void DecodeTrace::on_frame_received(int64_t frame_pts, int pict_type, bool key,
-                                    double tb_sec, bool live) {
-    impl_->on_frame_received(frame_pts, pict_type, key, tb_sec, live);
+                                    double tb_sec, bool live,
+                                    const DecodeLogVdecTiming* vdec) {
+    impl_->on_frame_received(frame_pts, pict_type, key, tb_sec, live, vdec);
 }
 void DecodeTrace::frame_done(const DecodeFrameExtra& extra) { impl_->frame_done(extra); }
 void DecodeTrace::consumer(int seq_gap, double wait_ms, double slot_age_ms) {

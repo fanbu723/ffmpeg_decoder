@@ -37,6 +37,24 @@ ASCEND_DEC_LOG=frames ASCEND_DEC_LOG_SAMPLE=10 ASCEND_DEC_LOG_SLOW_MS=200 \
   以本机稳态为准）、`send_eagain`、`pkt_gap`（>max(2×帧间隔,100ms) 的间隔计数）、
   `pts_map_miss`、`sparse_dropped`、`pacing_skip`、`pacing_late_reset`（落后超过一个周期后
   重新对齐到期时刻）、`key_filtered`、各类 `*_fps`、`in`/`drop` 计数。
+- **硬解阶段（新增，仅硬解有值，软解为 -1）**：
+  `vdec_frame_ms`（送包 → worker 产出：含 VDEC 解码 + D2H/设备 JPEG + worker 处理）、
+  `vdec_get_wait_ms`（`hi_mpi_vdec_get_frame` 等待）、`d2h_ms`（D2H 拷贝）、
+  `device_jpeg_ms`（设备侧 JPEGE 编码/取流）、`worker_iter_ms`（worker 单轮耗时）、
+  `queue_wait_ms`（worker 产出 → `receive_frame` 取走）、`vdec_queue_len`（产出时输出队列深度）、
+  `d2h_bytes`（单帧回传字节，NV12 或 JPEG）；summary 额外聚合 `d2h_bytes_per_s` / `d2h_gbps`，
+  以及 VDEC 计数器 `send_buf_full_retry`（`HI_ERR_VDEC_BUF_FULL` 重试次数）、
+  `send_buf_full_wait_ms`（重试总等待）、`send_error`、`get_error`、`get_empty`
+  （get_frame 无帧/超时次数，每次约 100ms）、`display_skip`（`need_display=false` 跳过帧数）。
+- **上下文（新增）**：`width`/`height`（源分辨率）、`pix_fmt`、`out_width`/`out_height`
+  （请求的 VDEC 输出尺寸，0=原尺寸）、`device_id`、`transport`（tcp/udp）、
+  `device_jpeg`、`jpeg_quality`。
+- **漂移统计（新增）**：summary 保留标量 `pkt_drift_ms`/`dec_drift_ms`，另增窗口统计
+  `pkt_drift_stats_ms`/`dec_drift_stats_ms`（n/avg/p50/p95/p99/min/max），看短时尖峰与持续漂移。
+- **错误与资源（新增）**：`error_count`（窗口错误数）、`error_total`、`last_error`（最近错误文本）、
+  `last_error_age_ms`；`rss_mb`/`hwm_mb`/`threads`/`fds`。
+- **时间与版本（新增）**：`mono_ms`（CLOCK_MONOTONIC 毫秒，多进程/多路/系统事件对齐用）；
+  `schema_v=2`（当前字段集版本）。
 - **消费端**：`consumer_calls`、`consumer_missed_frames`、`consumer_seq_gap_max`、
   `slot_age_ms`、`consumer_wait_ms`。
 - **上下文**：`src`（已脱敏 `***@`）、`decoder`（如 `h264_visionsdk`/`h265_visionsdk`/`h264`）、
@@ -55,7 +73,15 @@ VDEC 解码负载），详见 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) 7.2。
    `npu-smi` VDEC 利用率空闲 → **网络/源端**。
 2. `demux_wait` 低、`dec_drift` 持续增长、`decoded_media_rate < 1`；`inflight` 升高、
    `send_eagain` 增加、`send_to_recv` 增长；`npu-smi` `DVPP VDEC Usage Rate` 接近 100%
-   → **硬件解码来不及**。
+   → **硬件解码来不及**。硬解阶段进一步区分：
+   - `vdec_frame_ms` 高 + `vdec_get_wait_ms` 高 + `npu-smi` VDEC 高 → 硬件解码/等待慢
+   - `vdec_frame_ms` 高但 `vdec_get_wait_ms` 低、`d2h_ms`/`d2h_bytes_per_s` 高 → D2H 回传瓶颈
+   - `vdec_frame_ms` 高 + `device_jpeg_ms` 高 → 设备侧 JPEGE 慢
+   - `queue_wait_ms`/`vdec_queue_len` 高、`loop_ms` 高 → worker/消费侧慢（帧堆在输出队列）
+   - `send_buf_full_retry` / `send_buf_full_wait_ms` 高 → VDEC 输入缓冲满（送包背压）
+   - `get_empty` 多 → `get_frame` 空等（源端帧不足/停顿或 `target_fps` 跳帧导致）
+   - `display_skip` 应与 `target_fps` 预期一致；`send_error`/`get_error`/`error_count`/
+     `last_error` 非 0 → 看错误类型
 3. `conv_ms/loop_ms` 高、`pacing_skip` 高、CPU 高；`npu-smi` VDEC 利用率不高 →
    **本地转换/worker 瓶颈**（`inflight` 随后也会升高，别误判成解码慢）。
 4. `consumer_seq_gap_max > 1` 持续而 `slot_age_ms` 小 →
