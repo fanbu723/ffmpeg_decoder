@@ -449,12 +449,15 @@
 
 ## 待确认问题
 
-- OPT-114b：设备侧推理零拷贝需要设备帧句柄/回调接口及下游（ACL/MindSpore/VisionSDK）消费方，
-  待明确目标模型/框架接口后排期。
-- 设备侧 JPEGE 输出为 limited-range YUV，与 swscale 全范围路径存在色阶差（PSNR ~19.6~24dB）；
-  是否需要 VPC range 转换以达到逐像素一致待确认。
-- dev1 仍存在 6 个 `SYS_NOT_READY` 残留通道（7/13/14/33/37/51）；是否需要维护窗口重启/重置驱动清理，
-  或统一改用高位 `channel_id`（自动找空闲通道已能跳过）。
+- OPT-114b（待下游接口）：设备侧推理零拷贝需要设备帧句柄/回调接口及下游（ACL/MindSpore/VisionSDK）
+  消费方；需先明确目标模型/框架与设备帧生命周期契约后再设计，在此之前不新增无消费方的抽象。
+- JPEGE 色阶（已确认，2026-12-26）：核对 CANN 8.3.RC1 头文件，`hi_venc_jpeg_param` 仅
+  `qfactor`/量化表/`ecs_output_en`，`hi_csc_conf` 仅 `alpha`/`attr[4] reserved`，均无 YUV range
+  开关；JPEGE 输出 limited-range 属于当前接口限制（与 swscale full-range 约 14 级色阶差，
+  PSNR ~19.6~24dB）。逐像素一致或 full-range 继续使用默认 host NV12 + FFmpeg MJPEG 路径。
+- dev1 残留通道（已知限制，2026-12-26 复测）：`test/probe_vdec_channels.py --devices 0,1 --channels 256`
+  仍为 dev0 256/256、dev1 250/256，`SYS_NOT_READY` 残留通道仍为 7/13/14/33/37/51；
+  用户态通道 API 无法清理，自动找空闲通道已跳过，不影响实际容量，仅在需要 256 全通道时需驱动维护窗口。
 
 ## 变更记录
 
@@ -472,6 +475,7 @@
 | 2026-12-26 | 完成 OPT-010：日志改为 `O_APPEND` 单次 `write()`，新增 `ASCEND_DEC_LOG_MAX_MB` 轮转（`<file>.1`，`flock`）与线程级 CPU 字段，summary 一次性读取 `/proc/self/status` | `bash build.sh all` 通过；skill pytest、`py_compile`、`git diff --check`；轮转与多进程并发日志校验通过 |
 | 2026-12-26 | 文档同步：`ARCHITECTURE.md` 项目结构补齐 `start_nofar_with_decoder_log.sh`、吞吐基准与 VDEC 通道探针文件；skill 同步新诊断字段与硬解归因；状态快照/基线补充日志校验 | `git diff --check`、skill pytest、`py_compile` |
 | 2026-12-26 | 完成 OPT-005：实机验证同 channel 创建/释放 20 次与并发同 channel 无 `Decode sem_timewait`；新增 `test/test_channel_release.py` 回归用例并同步 TROUBLESHOOTING 5.3 | 默认/固定/并发同 channel 均 0 次 `sem_timewait`，单次释放 < 2s；`bash build.sh cli/py`、`test_channel_release` 2 passed、`git diff --check` |
+| 2026-12-26 | 收口待确认问题：核对 CANN 头文件确认 JPEGE/CSC 无 range 参数（保留 host 路径为逐像素一致方案）；复测 dev1 通道 250/256 与残留 7/13/14/33/37/51；OPT-114b 保留为待下游接口项 | 头文件核对：`hi_venc_jpeg_param`/`hi_csc_conf`；`probe_vdec_channels.py --devices 0,1 --channels 256 --json` 复测 |
 
 ## 附：开发与提交约定
 

@@ -143,7 +143,8 @@
 - **处理**：同 device 每路显式分配唯一 `channel_id`（0..N-1）或交由自动分配；测试用 `--channel-base 100`
   避开泄漏低位；创建失败带退避重试后再回退；必要时重启驱动清理泄漏。
   - 另：310P3 dev1 实测有 6 个通道（`7/13/14/33/37/51`）返回
-    `HI_ERR_VDEC_SYS_NOT_READY`（`0xA0058010`，非 `EXIST`）；旧自动找空闲通道逻辑遇到非
+    `HI_ERR_VDEC_SYS_NOT_READY`（`0xA0058010`，非 `EXIST`）；2026-12-26 复测仍为 dev1 250/256
+    （用户态无法通过通道 API 清理，自动跳过已覆盖）；旧自动找空闲通道逻辑遇到非
     `EXIST/INVALID_CHN_ID` 错误会提前 `break`，导致指定这些 `channel_id` 的路永远打不开。
     现 `VisionSdkVdec::create_channel()` 对 `EXIST/INVALID_CHN_ID/SYS_NOT_READY/BUSY` 均继续向后查找。
 - **验证**：探针输出每 device `hw/sw` 分布；`--channel-base 100` 后 0 回退；
@@ -202,7 +203,8 @@
   2. `hi_mpi_venc_set_jpeg_param()` 需先用 `hi_mpi_venc_get_jpeg_param()` 填充默认结构
      （含内部量化表/保留字段），直接构造空结构体会返回 `HI_ERR_VENC_ILLEGAL_PARAM`；
   3. JPEGE 输出为 limited-range YUV，而 FFmpeg `swscale → MJPEG` 路径为 full-range，
-     存在约 14 级色阶差异（画面内容/尺寸一致）；
+     存在约 14 级色阶差异（画面内容/尺寸一致）；CANN 8.3.RC1 的 `hi_venc_jpeg_param` 与
+     `hi_csc_conf` 均无 range 开关（已核对头文件，2026-12-26），属当前接口限制；
   4. 设备侧 JPEG 每个硬解实例额外占一个 VENC channel，初始化失败会自动回退 host 路径。
 - **处理**：
   - `VisionSdkVdec::open_jpeg_encoder()` 按 16 对齐计算 `buf_size`；
