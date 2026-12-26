@@ -29,6 +29,7 @@ constexpr int kDisplayFrameNum = 2;
 constexpr int kVdecTimeoutMs = 1000;
 constexpr int kVdecGetTimeoutMs = 100;
 constexpr int kVdecSleepUs = 1000;
+constexpr int kFlushIdleMs = 200;   // EOS 后无新帧持续这么久才判定排空结束
 constexpr int kWidthAlign = 16;
 constexpr int kHeightAlign = 2;
 constexpr int kMaxChannelNum = 256;
@@ -712,6 +713,7 @@ void VisionSdkVdec::worker_loop() {
         push_eos();
         return;
     }
+    double flush_idle_start = -1.0;
     while (running_) {
         const double iter_t0 = mono_ms();
         hi_video_frame_info frame{};
@@ -722,13 +724,22 @@ void VisionSdkVdec::worker_loop() {
         const double get_t1 = mono_ms();
         if (ret != 0) {
             if (flushing_ && static_cast<unsigned int>(ret) == HI_ERR_VDEC_BUF_EMPTY) {
-                push_eos();
-                break;
+                // EOS 后 VDEC 可能先短暂返回 BUF_EMPTY 再吐出尾部缓冲帧；
+                // 等待一段空闲时间（期间无新帧）后再判定排空结束，避免丢尾帧。
+                const double now = mono_ms();
+                if (flush_idle_start < 0.0) flush_idle_start = now;
+                if (now - flush_idle_start >= kFlushIdleMs) {
+                    push_eos();
+                    break;
+                }
+                usleep(kVdecSleepUs);
+                continue;
             }
             if (flushing_) get_error_.fetch_add(1, std::memory_order_relaxed);
             else get_empty_.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        flush_idle_start = -1.0;
         if (stream.addr) hi_mpi_dvpp_free(stream.addr);
         const uint32_t dec_result = frame.v_frame.frame_flag;
         const bool need_display = (stream.need_display != HI_FALSE);
