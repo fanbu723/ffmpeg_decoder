@@ -12,6 +12,7 @@
 | `ASCEND_DEC_LOG_SAMPLE` | `1` | `frames` 模式每 N 帧输出一条 `frame`（1=每帧） |
 | `ASCEND_DEC_LOG_SLOW_MS` | `0` | 本地端到端慢帧阈值（ms）；>0 时未命中采样也强制输出该帧 |
 | `ASCEND_DEC_LOG_FILE` | 空 | 输出文件（追加写）；空=stderr；建议指定文件避免与普通日志交错 |
+| `ASCEND_DEC_LOG_MAX_MB` | `0` | 单文件大小上限（MB，可小数）；>0 时达到上限轮转为 `<file>.1`；0=不轮转 |
 
 示例：
 
@@ -61,7 +62,7 @@ ASCEND_DEC_LOG=frames ASCEND_DEC_LOG_SAMPLE=10 ASCEND_DEC_LOG_SLOW_MS=200 \
 | 上下文 | `width`、`height`、`pix_fmt`、`out_width`、`out_height`、`device_id`、`transport`、`device_jpeg`、`jpeg_quality` | 源分辨率/像素格式、VDEC 输出尺寸、设备号、传输协议、设备侧 JPEG 配置 |
 | 漂移统计 | `pkt_drift_stats_ms`、`dec_drift_stats_ms` | 窗口内漂移统计对象；同时保留标量 `pkt_drift_ms`/`dec_drift_ms` |
 | 错误 | `error_count`、`error_total`、`last_error`、`last_error_age_ms` | 窗口/累计错误数、最近错误文本与距现在时间 |
-| 资源 | `cpu_pct`、`rss_mb`、`hwm_mb`、`threads`、`fds` | 进程级 CPU/RSS/HWM、线程数、fd 数；设备侧利用率用 `npu-smi` 另看 |
+| 资源 | `cpu_pct`、`decode_thread_cpu_pct`、`consumer_thread_cpu_pct`、`rss_mb`、`hwm_mb`、`threads`、`fds` | 进程级/解码循环线程/消费线程 CPU%、RSS/HWM、线程数、fd 数；线程级 -1 表示未采样；设备侧利用率用 `npu-smi` 另看 |
 | 时间/版本 | `mono_ms`、`schema_v` | CLOCK_MONOTONIC 毫秒（跨进程/多路对齐）；字段集版本（当前 2） |
 
 ### 2.3 `frame` 字段

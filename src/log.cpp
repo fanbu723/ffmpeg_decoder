@@ -28,8 +28,12 @@ extern "C" {
 #include <string>
 #include <vector>
 
+#include <cerrno>
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -100,26 +104,32 @@ const char* conv_path_str(int p) {
     return "none";
 }
 
-// 从 /proc/self/status 读取指定字段（单位 KB），失败返回 -1。
-double proc_status_kb(const char* key) {
+struct ProcStatus {
+    double rss_kb = -1.0;
+    double hwm_kb = -1.0;
+    int threads = -1;
+};
+
+// 一次性读取 /proc/self/status 中的 VmRSS/VmHWM/Threads。
+ProcStatus read_proc_status() {
+    ProcStatus s;
     FILE* f = fopen("/proc/self/status", "r");
-    if (!f) return -1.0;
+    if (!f) return s;
     char line[256];
-    double val = -1.0;
-    const size_t klen = strlen(key);
     while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, key, klen) == 0) {
-            val = atof(line + klen);
-            break;
-        }
+        if (strncmp(line, "VmRSS:", 6) == 0) s.rss_kb = atof(line + 6);
+        else if (strncmp(line, "VmHWM:", 6) == 0) s.hwm_kb = atof(line + 6);
+        else if (strncmp(line, "Threads:", 8) == 0) s.threads = atoi(line + 8);
     }
     fclose(f);
-    return val;
+    return s;
 }
 
-int proc_status_int(const char* key) {
-    const double v = proc_status_kb(key);
-    return v >= 0.0 ? static_cast<int>(v) : -1;
+double thread_cpu_s() {
+    struct rusage ru;
+    if (getrusage(RUSAGE_THREAD, &ru) != 0) return -1.0;
+    return (double)ru.ru_utime.tv_sec + (double)ru.ru_utime.tv_usec / 1e6 +
+           (double)ru.ru_stime.tv_sec + (double)ru.ru_stime.tv_usec / 1e6;
 }
 
 int count_proc_fds() {
@@ -133,24 +143,98 @@ int count_proc_fds() {
     return n;
 }
 
-// 进程级共享输出：多实例写 stderr/同一文件时用全局锁串行化，避免行交错。
+size_t log_max_bytes() {
+    const char* s = getenv("ASCEND_DEC_LOG_MAX_MB");
+    if (!s || !*s) return 0;
+    const double mb = atof(s);
+    if (mb <= 0.0) return 0;
+    return static_cast<size_t>(mb * 1024.0 * 1024.0);
+}
+
+// 单次 write(2) 追加整行（O_APPEND），避免多进程写同一文件时 stdio 缓冲交错。
+void append_line_fd(int fd, const std::string& line) {
+    std::string buf;
+    buf.reserve(line.size() + 1);
+    buf.append(line);
+    buf.push_back('\n');
+    const char* p = buf.data();
+    size_t left = buf.size();
+    while (left > 0) {
+        const ssize_t n = ::write(fd, p, left);
+        if (n > 0) {
+            p += n;
+            left -= static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+// 按大小轮转：file -> file.1（覆盖旧备份）。用 flock 在 .lock 上串行化多进程轮转。
+void rotate_log_if_needed(const std::string& file, size_t max_bytes) {
+    if (max_bytes == 0 || file.empty()) return;
+    const std::string lock_path = file + ".lock";
+    const int lk = ::open(lock_path.c_str(), O_WRONLY | O_CREAT, 0644);
+    if (lk >= 0) ::flock(lk, LOCK_EX);
+    struct stat st;
+    if (::stat(file.c_str(), &st) == 0 &&
+        static_cast<size_t>(st.st_size) >= max_bytes) {
+        const std::string backup = file + ".1";
+        ::rename(file.c_str(), backup.c_str());
+    }
+    if (lk >= 0) {
+        ::flock(lk, LOCK_UN);
+        ::close(lk);
+    }
+}
+
+// 进程级共享输出：多实例写 stderr/同一文件时用全局锁串行化；单次 write 追加。
 void trace_write_line(const std::string& line, const std::string& file) {
     static std::mutex m;
-    static FILE* fp = nullptr;
+    static int fd = -1;
     static std::string opened;
     static bool inited = false;
     std::lock_guard<std::mutex> lk(m);
-    if (!inited || opened != file) {
-        if (fp && fp != stderr) fclose(fp);
-        fp = nullptr;
-        if (!file.empty()) fp = fopen(file.c_str(), "a");
-        if (!fp) fp = stderr;
+    const size_t max_bytes = log_max_bytes();
+
+    auto open_target = [&]() {
+        if (fd >= 0 && fd != STDERR_FILENO) ::close(fd);
+        fd = -1;
         opened = file;
+        if (!file.empty()) {
+            fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd < 0) fd = STDERR_FILENO;
+        } else {
+            fd = STDERR_FILENO;
+        }
         inited = true;
+    };
+
+    if (!inited || opened != file) {
+        open_target();
+    } else if (fd > STDERR_FILENO) {
+        // 其他进程轮转后路径 inode 会变化，跟随重开新文件。
+        struct stat path_st, fd_st;
+        if (::stat(file.c_str(), &path_st) == 0 &&
+            ::fstat(fd, &fd_st) == 0 &&
+            (path_st.st_ino != fd_st.st_ino || path_st.st_dev != fd_st.st_dev)) {
+            open_target();
+        }
     }
-    fwrite(line.data(), 1, line.size(), fp);
-    fputc('\n', fp);
-    fflush(fp);
+
+    if (max_bytes > 0 && fd > STDERR_FILENO) {
+        struct stat st;
+        if (::fstat(fd, &st) == 0 &&
+            static_cast<size_t>(st.st_size) >= max_bytes) {
+            rotate_log_if_needed(file, max_bytes);
+            open_target();
+        }
+    }
+
+    if (fd < 0) fd = STDERR_FILENO;
+    append_line_fd(fd, line);
 }
 
 
@@ -295,6 +379,14 @@ struct DecodeTrace::Impl {
     double last_error_mono_ms_ = -1.0;
     bool cpu_prev_valid_ = false;
     double cpu_prev_s_ = 0.0;
+    double dec_thread_cpu_s_ = 0.0;
+    double dec_thread_cpu_prev_s_ = 0.0;
+    bool dec_thread_cpu_seen_ = false;
+    bool dec_thread_cpu_prev_valid_ = false;
+    double cons_thread_cpu_s_ = 0.0;
+    double cons_thread_cpu_prev_s_ = 0.0;
+    bool cons_thread_cpu_seen_ = false;
+    bool cons_thread_cpu_prev_valid_ = false;
     LastFrame last_frame_;
 
     Impl() {
@@ -628,6 +720,11 @@ struct DecodeTrace::Impl {
     void frame_done(const DecodeFrameExtra& extra) {
         std::lock_guard<std::mutex> lk(mtx_);
         const double now = now_rel();
+        const double tcpu = thread_cpu_s();
+        if (tcpu >= 0.0) {
+            dec_thread_cpu_s_ = tcpu;
+            dec_thread_cpu_seen_ = true;
+        }
         const double e2e = (last_frame_.arr_rel >= 0.0 && now >= last_frame_.arr_rel)
                                ? now - last_frame_.arr_rel : -1.0;
 
@@ -656,6 +753,11 @@ struct DecodeTrace::Impl {
     void consumer(int seq_gap, double wait_ms, double slot_age_ms) {
         std::lock_guard<std::mutex> lk(mtx_);
         const double now = now_rel();
+        const double tcpu = thread_cpu_s();
+        if (tcpu >= 0.0) {
+            cons_thread_cpu_s_ = tcpu;
+            cons_thread_cpu_seen_ = true;
+        }
         w_consumer_calls_++;
         st_consumer_wait_.add(wait_ms);
         st_slot_age_.add(slot_age_ms);
@@ -740,12 +842,24 @@ struct DecodeTrace::Impl {
             cpu_prev_s_ = cpu_s;
             cpu_prev_valid_ = true;
         }
-        const double rss_kb = proc_status_kb("VmRSS:");
-        const double hwm_kb = proc_status_kb("VmHWM:");
-        const double rss_mb = rss_kb >= 0.0 ? rss_kb / 1024.0 : -1.0;
-        const double hwm_mb = hwm_kb >= 0.0 ? hwm_kb / 1024.0 : -1.0;
-        const int threads = proc_status_int("Threads:");
+        const ProcStatus ps = read_proc_status();
+        const double rss_mb = ps.rss_kb >= 0.0 ? ps.rss_kb / 1024.0 : -1.0;
+        const double hwm_mb = ps.hwm_kb >= 0.0 ? ps.hwm_kb / 1024.0 : -1.0;
+        const int threads = ps.threads;
         const int fds = count_proc_fds();
+        double dec_thread_pct = -1.0, cons_thread_pct = -1.0;
+        if (dec_thread_cpu_seen_ && dt_s > 0.0) {
+            if (dec_thread_cpu_prev_valid_)
+                dec_thread_pct = (dec_thread_cpu_s_ - dec_thread_cpu_prev_s_) / dt_s * 100.0;
+            dec_thread_cpu_prev_s_ = dec_thread_cpu_s_;
+            dec_thread_cpu_prev_valid_ = true;
+        }
+        if (cons_thread_cpu_seen_ && dt_s > 0.0) {
+            if (cons_thread_cpu_prev_valid_)
+                cons_thread_pct = (cons_thread_cpu_s_ - cons_thread_cpu_prev_s_) / dt_s * 100.0;
+            cons_thread_cpu_prev_s_ = cons_thread_cpu_s_;
+            cons_thread_cpu_prev_valid_ = true;
+        }
         const char* pix_name = ctx_.pix_fmt >= 0
             ? av_get_pix_fmt_name(static_cast<AVPixelFormat>(ctx_.pix_fmt)) : nullptr;
         const double err_age_ms = last_error_mono_ms_ >= 0.0
@@ -805,6 +919,8 @@ struct DecodeTrace::Impl {
           << ",\"reconnect_total\":" << reconnects_total_
           << ",\"gop_ms\":" << last_gop_ms_
           << ",\"cpu_pct\":" << cpu_pct
+          << ",\"decode_thread_cpu_pct\":" << dec_thread_pct
+          << ",\"consumer_thread_cpu_pct\":" << cons_thread_pct
           << ",\"width\":" << ctx_.src_w
           << ",\"height\":" << ctx_.src_h
           << ",\"pix_fmt\":\"" << (pix_name ? pix_name : "none") << "\""

@@ -13,6 +13,9 @@ CLI 和 Python 模块共用一套 JSONL 诊断日志（`include/log.hpp` + `src/
 | `ASCEND_DEC_LOG_SAMPLE` | `1` | frames 模式每 N 帧输出一条（1=每帧） |
 | `ASCEND_DEC_LOG_SLOW_MS` | `0` | 慢帧阈值（本地端到端 ms）；>0 时未命中采样也强制输出该帧 |
 | `ASCEND_DEC_LOG_FILE` | 空 | 输出文件（追加写），空=stderr；**建议指定文件**避免与普通 stderr 日志交错 |
+| `ASCEND_DEC_LOG_MAX_MB` | `0` | 单文件大小上限（MB，可小数）；>0 时达到上限轮转为 `<file>.1`（覆盖旧备份），0=不轮转 |
+
+> 写盘使用 `O_APPEND` 单次 `write()` 追加整行，多进程写同一文件时避免行交错；轮转通过 `<file>.lock` 上的 `flock` 串行化（进程内仍由全局锁串行化）。
 
 ```bash
 ASCEND_DEC_LOG=summary ASCEND_DEC_LOG_FILE=/tmp/dec.jsonl \
@@ -52,7 +55,9 @@ ASCEND_DEC_LOG=frames ASCEND_DEC_LOG_SAMPLE=10 ASCEND_DEC_LOG_SLOW_MS=200 \
 - **漂移统计（新增）**：summary 保留标量 `pkt_drift_ms`/`dec_drift_ms`，另增窗口统计
   `pkt_drift_stats_ms`/`dec_drift_stats_ms`（n/avg/p50/p95/p99/min/max），看短时尖峰与持续漂移。
 - **错误与资源（新增）**：`error_count`（窗口错误数）、`error_total`、`last_error`（最近错误文本）、
-  `last_error_age_ms`；`rss_mb`/`hwm_mb`/`threads`/`fds`。
+  `last_error_age_ms`；`rss_mb`/`hwm_mb`/`threads`/`fds`；
+  线程级 CPU `decode_thread_cpu_pct`（`frame_done` 所在线程，CLI 主循环/Python worker）
+  与 `consumer_thread_cpu_pct`（`consumer` 所在线程，Python 消费线程）。
 - **时间与版本（新增）**：`mono_ms`（CLOCK_MONOTONIC 毫秒，多进程/多路/系统事件对齐用）；
   `schema_v=2`（当前字段集版本）。
 - **消费端**：`consumer_calls`、`consumer_missed_frames`、`consumer_seq_gap_max`、

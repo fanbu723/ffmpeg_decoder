@@ -179,6 +179,18 @@
 - 涉及路径：`include/log.hpp`、`src/log.cpp`、`src/vision_sdk_vdec.cpp/.h`、`src/decoder.cpp`、`docs/DIAGNOSTICS.md`、`skills/decoder-log-analysis/`
 - 发现日期：2026-12-26
 
+### OPT-010 诊断日志写盘原子化、大小轮转与线程级 CPU
+
+- 状态：`done`
+- 优先级：P2
+- 类别：可观测性 / 日志运维
+- 证据：原 `trace_write_line` 用 `fwrite+fputc+fflush` 写共享文件，多进程写同一文件时 stdio 缓冲可能交错，且 append-only 无上限；`cpu_pct` 仅进程级，无法区分解码循环线程与消费线程开销；每次 summary 需打开 3 次 `/proc/self/status`。
+- 建议：日志写盘改为 `O_APPEND` 单次 `write()`，新增 `ASCEND_DEC_LOG_MAX_MB` 按大小轮转（`<file>.1`，`flock` 串行化）；补充线程级 CPU 字段；summary 的 `/proc/self/status` 一次性读取。
+- 完成结果：`trace_write_line` 改为 `open(O_APPEND)` + 单次 `write()`，支持 `ASCEND_DEC_LOG_MAX_MB` 轮转（含多进程 inode 变化跟随重开与 `<file>.lock`）；summary 新增 `decode_thread_cpu_pct`/`consumer_thread_cpu_pct`；`read_proc_status()` 单次读取 RSS/HWM/Threads；同步 DIAGNOSTICS/skill 字段说明。
+- 风险与回滚：默认 `ASCEND_DEC_LOG_MAX_MB=0` 不轮转，行为与原实现一致；多进程轮转为尽力而为（`.1` 覆盖旧备份）；回滚可恢复原 `fopen/fwrite` 实现。
+- 涉及路径：`src/log.cpp`、`docs/DIAGNOSTICS.md`、`skills/decoder-log-analysis/references/ascend-dec-log.md`
+- 发现日期：2026-12-26
+
 ### OPT-112 使用 pinned host buffer + 单次连续 D2H（消除 pageable 回传瓶颈）
 
 - 状态：`done`
@@ -413,6 +425,7 @@
 | OPT-007 结构说明从 README 迁至 `docs/ARCHITECTURE.md` | done | README 精简为概览/快速开始/文档导航；项目结构见 `docs/ARCHITECTURE.md`，相关引用已同步 | 2026-12-22 |
 | OPT-008 移除旧 FFmpeg-Ascend 定制前缀依赖 | done | 系统 FFmpeg 4.2.7 构建通过；`ldd` 无 `not found`；旧 `temp/ffmpeg`/`temp/upstream` 已删 | 2026-12-25 |
 | OPT-009 硬解阶段拆分与瓶颈定位字段 | done | 硬解路径输出 `vdec_frame_ms`/`d2h_ms`/`queue_wait_ms`/`d2h_bytes` 等新字段；软解为 -1；analyzer 报告与自测通过 | 2026-12-26 |
+| OPT-010 日志原子写/轮转与线程级 CPU | done | 单次 `write(O_APPEND)`、`ASCEND_DEC_LOG_MAX_MB` 轮转、`decode_thread_cpu_pct`/`consumer_thread_cpu_pct`；多进程并发日志校验通过 | 2026-12-26 |
 | OPT-101 出帧完整性（EOF flush / EAGAIN 不丢包 / 本地文件不设 NOBUFFER / 关键帧标记） | done | 50 帧样本 50/50；250 帧快速全解 250/250；见 `docs/TROUBLESHOOTING.md` 3.1 | 2026-12-15 |
 | OPT-102 解复用层稀疏解码（`decode_mode=2`） | done | 250 帧样本 tail0=5、tail5=30；单路负载约 1/8 | 2026-12-15 |
 | OPT-103 稀疏模式关闭 worker 限速 | done | 稀疏出帧 ~1 → 2.7–3.2fps（≥ target） | 2026-12-15 |
@@ -454,6 +467,7 @@
 | 2026-12-25 | 修复 `need_display=HI_FALSE` 跳帧与 extradata 未归还 `pic_buf` 导致的设备内存泄漏；非显示帧不再分配输出图缓冲 | `--hw` 前 3 帧 MD5 与基线一致；`--decode-fps 2` 返回 60 帧；64 路 0/1 `display_fps=2` 单循环 3840 D2H 帧、0 错误 |
 | 2026-12-25 | 完成 OPT-008：移除旧 FFmpeg-Ascend 工程遗留（`FFMPEG_ASCEND`/`ASCEND_FFMPEG_PREFIX`/`temp/ffmpeg` 前缀查找与文档、测试、旧平台措辞引用），统一使用系统 pkg-config FFmpeg | `bash build.sh all` 通过（系统 FFmpeg 4.2.7）；`source scripts/env.sh` 后 `ldd` 无 `not found`；`bash -n`、`py_compile`、`git diff --check`；CLI 软件解码冒烟成功 |
 | 2026-12-26 | 完成 OPT-009：诊断日志新增硬解阶段拆分（`vdec_frame_ms`/`vdec_get_wait_ms`/`d2h_ms`/`device_jpeg_ms`/`worker_iter_ms`/`queue_wait_ms`/`d2h_bytes`）、D2H 带宽与 VDEC 计数、上下文/漂移统计/错误/资源/`mono_ms`/`schema_v`；同步 DIAGNOSTICS/skill/analyzer | `bash build.sh all` 通过；`py_compile`、skill pytest、`git diff --check`；硬解与软解 CLI 日志校验新字段 |
+| 2026-12-26 | 完成 OPT-010：日志改为 `O_APPEND` 单次 `write()`，新增 `ASCEND_DEC_LOG_MAX_MB` 轮转（`<file>.1`，`flock`）与线程级 CPU 字段，summary 一次性读取 `/proc/self/status` | `bash build.sh all` 通过；skill pytest、`py_compile`、`git diff --check`；轮转与多进程并发日志校验通过 |
 
 ## 附：开发与提交约定
 
