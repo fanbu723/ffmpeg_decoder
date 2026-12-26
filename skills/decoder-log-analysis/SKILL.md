@@ -43,7 +43,7 @@ description: '分析视频解码链路的结构化诊断日志（JSONL，summary
 1. **校验与清点**
    - 逐行解析 JSON，统计坏行并列出；忽略空行。
    - 按 `(pid, inst)` 分组，必要时按 `epoch`/时间断档拆段；记录每段时间范围、summary/frame 条数、上下文（`src`、`decoder`、`hw`、`decode_mode`、`target_fps`、`live`）。
-   - 确认日志模式、汇总周期、采样步长与慢帧阈值。
+   - 确认日志模式、汇总周期、采样步长、慢帧阈值与轮转（`ASCEND_DEC_LOG_MAX_MB`）。
 
 2. **硬条件检查**
    - `hw=false` → 已回退软解，先核对 `decoder` 与平台能力；
@@ -55,8 +55,8 @@ description: '分析视频解码链路的结构化诊断日志（JSONL，summary
    - 至少用 2~3 个连续 summary 窗口；同时看中位数与尾部（p95/p99），不要只凭单个 avg。
    - 实时流：看 `dec_drift_ms`/`pkt_drift_ms` 是否持续增长、`decoded_media_rate` 是否持续低于 1；绝对偏移值本身无意义。
    - 吞吐：`pkt_fps`、`decoded_fps` 对比源帧率；`published_fps`/`saved_fps` 对比业务目标。
-   - 挤压：`inflight`/`inflight_max` 是否高于本项目正常水平；`send_eagain`、`send_to_recv_ms` 是否增长。
-   - 各阶段：`demux_wait_ms`、`pkt_iat_ms`、`pkt_gap`、`decode_call_ms`、`loop_ms`、转换/编码/落盘耗时、`local_e2e_ms`、`slot_age_ms`、`consumer_wait_ms`、`cpu_pct`。昇腾设备侧硬件利用率（`DVPP VDEC Usage Rate(%)`）不在本日志内，需要同步用 `npu-smi info -t usages -i <NPU ID> -c <Chip ID>` 另行对照。
+   - 挤压：`inflight`/`inflight_max` 是否高于本项目正常水平；`send_eagain`、`send_buf_full_retry`、`send_to_recv_ms` 是否增长。
+   - 各阶段：`demux_wait_ms`、`pkt_iat_ms`、`pkt_gap`、`decode_call_ms`、`loop_ms`、转换/编码/落盘耗时、`local_e2e_ms`、`slot_age_ms`、`consumer_wait_ms`、`cpu_pct`；硬解阶段 `vdec_frame_ms`/`vdec_get_wait_ms`/`d2h_ms`/`device_jpeg_ms`/`worker_iter_ms`/`queue_wait_ms`、`d2h_bytes_per_s`、`decode_thread_cpu_pct`/`consumer_thread_cpu_pct`、`error_count`/`last_error`。昇腾设备侧硬件利用率（`DVPP VDEC Usage Rate(%)`）不在本日志内，需要同步用 `npu-smi info -t usages -i <NPU ID> -c <Chip ID>` 另行对照。
    - 丢弃与限速：`pts_map_miss`、`sparse_dropped`、`pacing_skip`、`pacing_late_reset`、`key_filtered`、`consumer_seq_gap_max`、`consumer_missed_frames`。
 
 4. **归因（同时给支持证据与反证）**
@@ -66,7 +66,7 @@ description: '分析视频解码链路的结构化诊断日志（JSONL，summary
 
 5. **逐帧下钻（存在 `kind=frame` 时）**
    - 找 `local_e2e_ms` 超阈值或尾部的帧，按 `arr_wall_ms`/`ts_ms` 排时间线；
-   - 检查该帧的解复用等待、包间隔、帧类型（I/P/B/S）、`key`、`since_key_ms`、`inflight`、`decode_call_ms`、`conv_ms`、`loop_ms`、`slot_age_ms`、`consumer_wait_ms`；
+   - 检查该帧的解复用等待、包间隔、帧类型（I/P/B/S）、`key`、`since_key_ms`、`inflight`、`decode_call_ms`、`conv_ms`、`loop_ms`、`slot_age_ms`、`consumer_wait_ms`；硬解帧另看 `vdec_frame_ms`/`vdec_get_wait_ms`/`d2h_ms`/`device_jpeg_ms`/`worker_iter_ms`/`queue_wait_ms`/`vdec_queue_len`/`d2h_bytes`；
    - 检查 `pts` 单调性、类型分布、关键帧间隔与 `pts_map=false` 比例；`pts_map=false` 表示包-帧匹配失败，相关逐帧耗时只能作近似证据；
    - 阈值优先取用户业务目标；没有阈值时报告分位数与 Top-N 慢帧，不硬造通过线。
 
@@ -80,7 +80,7 @@ description: '分析视频解码链路的结构化诊断日志（JSONL，summary
 | 候选原因 | 支持证据 | 反证 / 注意 |
 |---|---|---|
 | 网络/源端 | `demux_wait_ms` 尖峰且大于正常帧间隔；`pkt_iat_ms` p95/max 大；`pkt_gap` 多；`pkt_drift_ms` 增长 | 在途稳定、`send_to_recv_ms` 稳定、`npu-smi` VDEC 利用率空闲；单次毛刺不等于持续问题 |
-| 硬件解码来不及 | `demux_wait_ms` 低；`dec_drift_ms` 持续增长；`decoded_media_rate<1`；`inflight` 升高；`send_eagain` 增长；`npu-smi` `DVPP VDEC Usage Rate(%)` 接近 100% | 先排除转换/循环瓶颈导致的在途升高 |
+| 硬件解码来不及 | `demux_wait_ms` 低；`dec_drift_ms` 持续增长；`decoded_media_rate<1`；`inflight` 升高；`send_eagain`/`send_buf_full_retry` 增长；`vdec_frame_ms`/`vdec_get_wait_ms` 高；`npu-smi` `DVPP VDEC Usage Rate(%)` 接近 100% | 先排除转换/循环瓶颈导致的在途升高；`vdec_frame_ms` 高但 `d2h_ms`/`d2h_bytes_per_s` 高是 D2H 而非硬件解码；`device_jpeg_ms` 高是设备 JPEG；`queue_wait_ms`/`vdec_queue_len` 高看 worker/消费侧 |
 | 本地转换/worker 瓶颈 | `conv_ms`/`loop_ms` 高；`pacing_skip` 高；CPU 高；`npu-smi` VDEC 利用率不高 | 在途随后升高是结果，不要误判为硬解慢 |
 | 消费端慢 | `consumer_seq_gap_max>1` 持续；`consumer_wait_ms` 高 | `slot_age_ms` 小说明最新帧语义已吸收旧帧丢弃；`slot_age` 高先查发布频率、`target_fps`、调度/锁 |
 | 稀疏/GOP 固定延迟 | `decode_mode=2`；`gop_ms`/`slot_age_ms` 呈 GOP 周期；`dec_drift_ms` 稳定 | 延迟随 GOP 周期波动属预期，不按全解延迟口径判慢 |

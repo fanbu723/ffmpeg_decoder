@@ -5,7 +5,7 @@
 
 ## 现状快照
 
-- 最后更新：2026-12-25
+- 最后更新：2026-12-26
 - 分析范围：`visionsdk-ascend` 分支全量（`src/`、`include/`、`test/`、`skills/`、`docs/`、`scripts/`、`build.sh`、`CMakeLists.txt`）
 - 结构说明：`docs/ARCHITECTURE.md`「项目结构」（README 只保留概览、快速开始与文档导航）
 - 基线命令与结果：
@@ -22,6 +22,7 @@
   - `python3 -m pytest skills/decoder-log-analysis/scripts/test_analyze_decoder_log.py -q`：2 passed
   - `python3 -m py_compile test/bench_vision_sdk_throughput.py test/probe_vdec_channels.py test/probe_ascend_capacity.py test/probe_hw_concurrency.py test/decoder_utils.py test/capacity_modes.py test/test_decoder_smoke.py`：通过
   - `git diff --check`：通过
+  - 诊断日志轮转/并发校验：`ASCEND_DEC_LOG_MAX_MB=0.001` 生成 `.1` 且两份 JSON 合法；4 进程并发写同一文件 224 行全部可解析；CLI/Python 线程级 CPU 字段有值
 - 已知约束与风险：
   - 无 CI；`test/test_decoder_smoke.py` 为可选本地样本（`SAMPLE_MP4`）冒烟用例，其余 `test/` 为手动 CLI 脚本。
   - 运行需 `LD_LIBRARY_PATH` 包含昇腾运行库（`libascendcl`、`libacl_dvpp_mpi`；可用 `source scripts/env.sh` 初始化），否则硬解初始化失败回退软解。
@@ -468,6 +469,7 @@
 | 2026-12-25 | 完成 OPT-008：移除旧 FFmpeg-Ascend 工程遗留（`FFMPEG_ASCEND`/`ASCEND_FFMPEG_PREFIX`/`temp/ffmpeg` 前缀查找与文档、测试、旧平台措辞引用），统一使用系统 pkg-config FFmpeg | `bash build.sh all` 通过（系统 FFmpeg 4.2.7）；`source scripts/env.sh` 后 `ldd` 无 `not found`；`bash -n`、`py_compile`、`git diff --check`；CLI 软件解码冒烟成功 |
 | 2026-12-26 | 完成 OPT-009：诊断日志新增硬解阶段拆分（`vdec_frame_ms`/`vdec_get_wait_ms`/`d2h_ms`/`device_jpeg_ms`/`worker_iter_ms`/`queue_wait_ms`/`d2h_bytes`）、D2H 带宽与 VDEC 计数、上下文/漂移统计/错误/资源/`mono_ms`/`schema_v`；同步 DIAGNOSTICS/skill/analyzer | `bash build.sh all` 通过；`py_compile`、skill pytest、`git diff --check`；硬解与软解 CLI 日志校验新字段 |
 | 2026-12-26 | 完成 OPT-010：日志改为 `O_APPEND` 单次 `write()`，新增 `ASCEND_DEC_LOG_MAX_MB` 轮转（`<file>.1`，`flock`）与线程级 CPU 字段，summary 一次性读取 `/proc/self/status` | `bash build.sh all` 通过；skill pytest、`py_compile`、`git diff --check`；轮转与多进程并发日志校验通过 |
+| 2026-12-26 | 文档同步：`ARCHITECTURE.md` 项目结构补齐 `start_nofar_with_decoder_log.sh`、吞吐基准与 VDEC 通道探针文件；skill 同步新诊断字段与硬解归因；状态快照/基线补充日志校验 | `git diff --check`、skill pytest、`py_compile` |
 
 ## 附：开发与提交约定
 

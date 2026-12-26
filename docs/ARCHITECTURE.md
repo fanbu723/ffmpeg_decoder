@@ -39,7 +39,8 @@ ascend_decoder/
 │   ├── TEST_REPORT.md            # 测试报告（容量 / 实时性 / 限速验证）
 │   └── OPTIMIZATION.md           # 优化建议、已完成项与后续规划
 ├── scripts/
-│   └── env.sh                    # 运行环境初始化（检测 toolkit 并导出 LD_LIBRARY_PATH/PYTHONPATH）
+│   ├── env.sh                    # 运行环境初始化（检测 toolkit 并导出 LD_LIBRARY_PATH/PYTHONPATH）
+│   └── start_nofar_with_decoder_log.sh  # 现场启动（开启 ASCEND_DEC_LOG* 诊断）
 ├── skills/
 │   └── decoder-log-analysis/     # 诊断日志分析 skill（流程 + 字段口径 + 报告脚本 + 自测）
 ├── test/                         # 测试 / 压测脚本
@@ -47,6 +48,10 @@ ascend_decoder/
 │   ├── repro_py_videodec_ascend.py  #   现场复现 / 出帧验证（直连或现申请 RTSP）
 │   ├── probe_hw_concurrency.py   #   硬解通道容量探针（并发 / 阶梯保持 / channel_id 验证）
 │   ├── probe_ascend_capacity.py  #   容量/延迟/内存探针（info/latency/capacity/latency-frames）
+│   ├── bench_vision_sdk_throughput.py  # VisionSDK VDEC 吞吐基准（多设备/同步窗口/D2H）
+│   ├── bench_visionsdk.cpp       #   吞吐基准 C++ harness（由上一脚本按需编译）
+│   ├── probe_vdec_channels.py    #   轻量 VDEC 通道上限/泄漏探针
+│   ├── probe_vdec_channels.cpp   #   通道探针 C++ harness（按需编译）
 │   ├── decoder_utils.py          #   批量开流 open_many（channel_id 按 device 自动分配）
 │   ├── capacity_modes.py         #   fps 定值下三档 decode_mode 容量测试（每 device 分布）
 │   └── test_decoder_smoke.py     #   解码核心样本冒烟测试（pytest，SAMPLE_MP4 可选）
