@@ -42,7 +42,8 @@ ascend_decoder/
 │   ├── env.sh                    # 运行环境初始化（检测 toolkit 并导出 LD_LIBRARY_PATH/PYTHONPATH）
 │   └── start_nofar_with_decoder_log.sh  # 现场启动（开启 ASCEND_DEC_LOG* 诊断）
 ├── skills/
-│   └── decoder-log-analysis/     # 诊断日志分析 skill（流程 + 字段口径 + 报告脚本 + 自测）
+│   ├── decoder-log-analysis/     # 诊断日志分析 skill（流程 + 字段口径 + 报告脚本 + 自测）
+│   └── nvr-verify-stage-a/       # 源端/NVR 阶段 A 基线取证 skill（流程 + 抓包/采样脚本 + 事件模板）
 ├── test/                         # 测试 / 压测脚本
 │   ├── stress_decode.py          #   多路压测 + 断流注入 + RSS 观测
 │   ├── repro_py_videodec_ascend.py  #   现场复现 / 出帧验证（直连或现申请 RTSP）

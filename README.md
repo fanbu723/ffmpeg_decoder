@@ -51,6 +51,7 @@ PY
 - `test/`：多路压测、容量/延迟探针与现场复现脚本
 - `scripts/env.sh`：运行环境初始化（检测 toolkit，导出 `LD_LIBRARY_PATH`、`PYTHONPATH`）
 - `skills/decoder-log-analysis/`：诊断日志分析 skill
+- `skills/nvr-verify-stage-a/`：源端/NVR 侧基线取证 skill（验证流程阶段 A：抓包/协议栈采样与事件记录）
 - `docs/`：详细文档（见「文档导航」）
 
 依赖与完整构建方式见 [`docs/USAGE.md`](docs/USAGE.md)；完整目录结构见
