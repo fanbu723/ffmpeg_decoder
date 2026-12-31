@@ -545,3 +545,6 @@
 - 不提交构建产物与本地日志（`build/`、`temp/`、`logs/` 已在 `.gitignore`）。
 - 提交前自检：`bash build.sh cli`、`bash build.sh py` 与相关测试通过；
   文档改动跑 `git diff --check`。
+- 版本与 tag：默认只递增最小版本号（PATCH），升 MINOR / MAJOR 需用户明确同意；
+  版本号改动单独一笔提交（`chore(release): 版本号升至 X.Y.Z`），在其上打附注 tag `vX.Y.Z`
+  并推送，发版后在 `docs/CHANGELOG.md` 补记版本与提交 hash。

@@ -37,7 +37,8 @@ ascend_decoder/
 │   ├── DIAGNOSTICS.md            # 诊断日志字段、判读与离线分析
 │   ├── TROUBLESHOOTING.md        # 故障排查（症状 / 原因 / 处理 / 验证）
 │   ├── TEST_REPORT.md            # 测试报告（容量 / 实时性 / 限速验证）
-│   └── OPTIMIZATION.md           # 优化建议、已完成项与后续规划
+│   ├── OPTIMIZATION.md           # 优化建议、已完成项与后续规划
+│   └── CHANGELOG.md              # 版本记录、tag 对应提交与版本号递增口径
 ├── scripts/
 │   ├── env.sh                    # 运行环境初始化（检测 toolkit 并导出 LD_LIBRARY_PATH/PYTHONPATH）
 │   └── start_nofar_with_decoder_log.sh  # 现场启动（开启 ASCEND_DEC_LOG* 诊断）

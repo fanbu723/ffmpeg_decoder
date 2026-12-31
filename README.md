@@ -44,6 +44,7 @@ PY
 | [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md) | 故障排查（症状 → 原因 → 处理 → 验证） |
 | [`docs/TEST_REPORT.md`](docs/TEST_REPORT.md) | 容量、实时性与限速测试报告 |
 | [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md) | 优化建议、已完成项与后续规划 |
+| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | 版本记录、tag 对应提交与版本号递增口径 |
 
 ## 目录概览
 
