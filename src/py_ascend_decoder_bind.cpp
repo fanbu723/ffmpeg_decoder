@@ -22,6 +22,11 @@
 #include <cstring>
 #include <stdexcept>
 
+#ifdef PY_VIDEODEC_HAVE_OPENCV
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#endif
+
 namespace {
 
 [[noreturn]] void fail(const std::string& msg) {
@@ -38,6 +43,55 @@ int64_t steady_us_now() {
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
+
+#ifdef PY_VIDEODEC_HAVE_OPENCV
+bool opencv_disabled() {
+    const char* v = getenv("PY_VIDEODEC_OPENCV");
+    return v && (strcmp(v, "0") == 0 || strcmp(v, "false") == 0 ||
+                 strcmp(v, "off") == 0);
+}
+
+void init_opencv_threads() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        int threads = 1;   // 默认单线程：多路/多进程并发时避免每个进程 64 线程过订阅
+        if (const char* s = getenv("PY_VIDEODEC_OPENCV_THREADS")) {
+            const int v = atoi(s);
+            if (v > 0) threads = v;
+        }
+        cv::setNumThreads(threads);
+    });
+}
+
+// 仅处理与 swscale 输出尺寸相同的连续 NV12 → BGR24；其余格式/尺寸返回 false 走
+// VideoDecoder::convert_into() 的 swscale 路径。
+bool convert_bgr_opencv(const AVFrame* f, int req_w, int req_h,
+                        std::vector<uint8_t>& dst, int* out_w, int* out_h) {
+    if (!f || opencv_disabled() || f->format != AV_PIX_FMT_NV12) return false;
+    int dst_w = req_w > 0 ? req_w : (f->width & ~1);
+    int dst_h = req_h > 0 ? req_h : (f->height & ~1);
+    if (dst_w <= 0) dst_w = f->width & ~1;
+    if (dst_h <= 0) dst_h = f->height & ~1;
+    if (dst_w <= 0 || dst_h <= 0) return false;
+    if (dst_w != f->width || dst_h != f->height) return false;
+    if ((f->width & 1) || (f->height & 1)) return false;
+    const int ls = f->linesize[0];
+    if (ls < f->width || f->linesize[1] != ls) return false;
+    if (!f->data[0] || !f->data[1]) return false;
+    if (f->data[1] != f->data[0] + (size_t)ls * (size_t)f->height) return false;
+
+    init_opencv_threads();
+    const size_t bytes = (size_t)dst_w * (size_t)dst_h * 3u;
+    if (dst.size() < bytes) dst.resize(bytes);
+    cv::Mat nv12(f->height * 3 / 2, f->width, CV_8UC1,
+                 const_cast<uint8_t*>(f->data[0]), (size_t)ls);
+    cv::Mat bgr(dst_h, dst_w, CV_8UC3, dst.data());
+    cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+    if (out_w) *out_w = dst_w;
+    if (out_h) *out_h = dst_h;
+    return true;
+}
+#endif
 
 }  // namespace
 
@@ -164,8 +218,6 @@ void RtspDecoder::release() {
 }
 
 void RtspDecoder::worker_loop() {
-    const uint8_t* data = nullptr;
-    int w = 0, h = 0;
     // 转 BGR/送槽限速（worker_max_fps_>0 时生效；<=0 则每帧都转=旧行为）：
     // 用固定到期时刻（deadline）节拍。到期时刻按固定 1/fps 步进，不再从
     // “上次转换开始”累加，避免转换耗时/取帧量化逐帧把输出间隔推长。
@@ -233,19 +285,31 @@ void RtspDecoder::worker_loop() {
         double conv_ms = -1.0;
         bool published = false;
         if (should) {
+            int ow = 0, oh = 0;
             const auto conv_t0 = tracing ? std::chrono::steady_clock::now()
                                          : std::chrono::steady_clock::time_point{};
-            const bool conv_ok = decoder_->convert(f, AV_PIX_FMT_BGR24,
-                                                   output_width_, output_height_,
-                                                   &data, nullptr, &w, &h);
+            const bool conv_ok = [&]() -> bool {
+#ifdef PY_VIDEODEC_HAVE_OPENCV
+                if (convert_bgr_opencv(f, output_width_, output_height_,
+                                       pending_bgr_, &ow, &oh)) {
+                    return true;
+                }
+#endif
+                return decoder_->convert_into(
+                    f, AV_PIX_FMT_BGR24, output_width_, output_height_,
+                    pending_bgr_, nullptr, &ow, &oh);
+            }();
             conv_attempted = true;
             if (tracing) conv_ms = ms_between(conv_t0, std::chrono::steady_clock::now());
-            if (conv_ok) {
+            if (conv_ok && ow > 0 && oh > 0 &&
+                pending_bgr_.size() >= (size_t)ow * (size_t)oh * 3u) {
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
-                    latest_bgr_.assign(data, data + (size_t)w * (size_t)h * 3u);
-                    latest_w_ = w;
-                    latest_h_ = h;
+                    // 交换指针/容量，不整帧拷贝：pending_bgr_ 接收上一帧 latest 缓冲，
+                    // 下一帧 convert_into() 继续复用它的容量。
+                    latest_bgr_.swap(pending_bgr_);
+                    latest_w_ = ow;
+                    latest_h_ = oh;
                     latest_publish_us_ = steady_us_now();
                     latest_seq_++;
                     cv_.notify_all();
@@ -272,38 +336,72 @@ void RtspDecoder::worker_loop() {
 
 py::object RtspDecoder::decode_frame() {
     // 返回“最新一帧”：后台线程持续全速消费（socket 不积压），画面接近实时，
-    // 低频调用也不会因读取积压旧帧而滞后。等待期间释放 GIL，多路互不阻塞。
+    // 低频调用也不会因读取积压旧帧而滞后。
+    // 槽位采用 swap + 直接 memcpy 到 numpy：避免旧实现的 latest_bgr_ 二次整帧拷贝。
+    // 三段式：整帧 memcpy 全程不持 GIL（否则多路 Python 线程互相卡死），
+    // 持锁只做元数据校验与拷贝，不把 numpy 分配夹在锁内。
     const auto wait_t0 = std::chrono::steady_clock::now();
     bool empty = false;
-    std::vector<uint8_t> out;
+    py::array_t<uint8_t> arr;
     int w = 0, h = 0;
     int seq_gap = 0;
     int64_t publish_us = 0;
-    {
-        py::gil_scoped_release rel;   // 释放 GIL（析构时自动重获）
-        std::unique_lock<std::mutex> lk(mtx_);
-        if (released_) {
-            empty = true;
-        } else {
-            while (latest_seq_ == last_returned_seq_) {
-                if (!running_) {        // worker 已停（release / 重连耗尽）
-                    empty = true;
-                    break;
+    for (;;) {
+        // 1) 释放 GIL 等新帧，并取当前槽尺寸（供下一步分配 numpy 数组）
+        {
+            py::gil_scoped_release rel;   // 释放 GIL（析构时自动重获）
+            std::unique_lock<std::mutex> lk(mtx_);
+            if (released_) {
+                empty = true;
+            } else {
+                while (latest_seq_ == last_returned_seq_) {
+                    if (!running_) {        // worker 已停（release / 重连耗尽）
+                        empty = true;
+                        break;
+                    }
+                    cv_.wait(lk);           // 等新帧；不占 GIL，60 路互不饿死
+                    if (released_) { empty = true; break; }
                 }
-                cv_.wait(lk);           // 等新帧；不占 GIL，60 路互不饿死
-                if (released_) { empty = true; break; }
             }
             if (!empty) {
-                const uint64_t prev_seq = last_returned_seq_;
-                last_returned_seq_ = latest_seq_;
-                seq_gap = (int)(latest_seq_ - prev_seq);
-                publish_us = latest_publish_us_;
                 w = latest_w_;
                 h = latest_h_;
-                out = latest_bgr_;
             }
+        }  // 重新获取 GIL
+        if (empty) break;
+        if (w <= 0 || h <= 0) { empty = true; break; }
+        const size_t bytes = (size_t)w * (size_t)h * 3u;
+
+        // 2) 持 GIL 分配输出数组（不持锁）
+        arr = py::array_t<uint8_t>(
+            {static_cast<py::ssize_t>(h), static_cast<py::ssize_t>(w),
+             static_cast<py::ssize_t>(3)});
+
+        // 3) 释放 GIL 整帧拷贝：不占 GIL，也让 worker 发布不必等 Python 侧
+        bool copied = false;
+        {
+            py::gil_scoped_release rel;
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (released_) {
+                empty = true;
+            } else if (latest_seq_ != last_returned_seq_ &&
+                       latest_w_ == w && latest_h_ == h) {
+                if (latest_bgr_.size() < bytes) {
+                    empty = true;           // 槽数据不完整，按旧行为不下发
+                } else {
+                    const uint64_t prev_seq = last_returned_seq_;
+                    last_returned_seq_ = latest_seq_;
+                    seq_gap = (int)(latest_seq_ - prev_seq);
+                    publish_us = latest_publish_us_;
+                    std::memcpy(arr.mutable_data(), latest_bgr_.data(), bytes);
+                    copied = true;
+                }
+            }
+            // 其余情况（并发消费者抢先取走 / 尺寸在两步之间变化）重试：
+            // 回到第 1 步重新取尺寸，不会丢帧也不会忙等（等帧条件仍生效）。
         }
-    }  // 重新获取 GIL
+        if (empty || copied) break;
+    }
 
     if (empty) {
         bool fatal = false;
@@ -316,18 +414,12 @@ py::object RtspDecoder::decode_frame() {
         if (fatal) throw std::runtime_error(reason);
         return py::none();
     }
-    if (w <= 0 || h <= 0) return py::none();
     {
         const double wait_ms = ms_between(wait_t0, std::chrono::steady_clock::now());
         const double slot_age_ms = publish_us > 0
             ? (double)(steady_us_now() - publish_us) / 1000.0 : -1.0;
         decoder_->trace_consumer(seq_gap, wait_ms, slot_age_ms);
     }
-
-    py::array_t<uint8_t> arr(
-        {static_cast<py::ssize_t>(h), static_cast<py::ssize_t>(w),
-         static_cast<py::ssize_t>(3)});
-    std::memcpy(arr.mutable_data(), out.data(), out.size());
     return arr;
 }
 

@@ -421,6 +421,57 @@
 - 涉及路径：`test/`、`docs/OPTIMIZATION.md`
 - 发现日期：2026-12-25
 
+### OPT-118 py_videodec 端到端 BGR 降拷贝 + 转换加速（P0）
+
+- 状态：`done`
+- 优先级：P0
+- 类别：性能（py_videodec / BGR 转换与拷贝）
+- 证据：同一 1080p H.264 样本（`target_fps=0`）实测：旧 `py_videodec.so` 单进程约 45.7~48.6fps；
+  当前仓库优化前单进程仅约 38.1fps、23 进程聚合约 451.2fps。
+  代码里 `worker_loop()` 每帧 `swscale → sws_buf_ → latest_bgr_.assign → decode_frame out=latest_bgr_ → numpy memcpy`
+  有 3 次整帧 BGR 拷贝；且 `convert` 使用 `SWS_BILINEAR`（旧 `.so` 反汇编确认使用 `SWS_FAST_BILINEAR`）。
+  分层计时确认单帧 `sws_scale` 占主导；OpenCV 4.2 `cv::cvtColor(NV12→BGR)` 单线程约 5.1ms/1080p，
+  系统 swscale `SWS_FAST_BILINEAR` 约 15ms/1080p。
+- 问题与影响：端到端 BGR 路径先被多余拷贝拖慢，又被 swscale 参数拖慢；吞吐与延迟都达不到
+  VDEC/D2H 已提供的硬件能力。
+- 建议：
+  1. 新增 `VideoDecoder::convert_into()` 直写调用方连续缓冲（align=1），避免内部临时缓冲二次拷贝；
+  2. `py_videodec` 使用 `pending_bgr_`/`latest_bgr_` 双缓冲 swap，`decode_frame()` 直接从槽读入 numpy，
+     消除中间向量拷贝；
+  3. BGR 预览转换沿用旧 `.so` 的 `SWS_FAST_BILINEAR`（`convert()` CLI JPEG 路径仍保留 `SWS_BILINEAR`
+     以保持输出一致）；
+  4. 可选 OpenCV 快路径：`py_videodec` 在 CMake 找到 `OpenCV core/imgproc` 时用
+     `cv::cvtColor(COLOR_YUV2BGR_NV12)`；其余格式/尺寸/非连续帧回退 `convert_into()`；
+     可用 `PY_VIDEODEC_OPENCV=0` 关闭、`PY_VIDEODEC_OPENCV_THREADS` 调线程（默认 1）。
+- 验收标准与验证命令：`bash build.sh all` 通过；
+  `SAMPLE_MP4=temp/test_1080p25.mp4 python3 -m pytest test/test_decoder_smoke.py -q` 2 passed；
+  同一样本 100 帧 `py_videodec` 单进程吞吐提升；输出 shape/dtype/连续性与帧数正确。
+- 完成结果：
+  1. `include/decoder.h` / `src/decoder.cpp`：新增 `convert_into()`（直写紧密 BGR，自动 resize/复用）+ `ensure_sws(..., flags)`；
+     `convert()` 保持 `SWS_BILINEAR`，`convert_into()` 用 `SWS_FAST_BILINEAR`；
+  2. `include/py_ascend_decoder_bind.hpp` / `src/py_ascend_decoder_bind.cpp`：
+     `pending_bgr_` 直写 + swap 最新槽；`decode_frame()` 直接 memcpy 到 numpy（取消 `out=latest_bgr_` 拷贝）；
+     `decode_frame()` 改三段式：释放 GIL 等帧/取槽尺寸 → 持 GIL 分配 numpy 数组（不持锁）→
+     释放 GIL 后在锁内校验序号/尺寸并整帧 memcpy，整帧拷贝全程不占 GIL（多路 Python 线程互不阻塞）；
+  3. 可选 OpenCV：`CMakeLists.txt` 对 `py_videodec` 增加 `ASCEND_USE_OPENCV`（默认 ON）+ `find_package(OpenCV QUIET COMPONENTS core imgproc)`，
+     找到时定义 `PY_VIDEODEC_HAVE_OPENCV=1` 并链接；未找到/`-DASCEND_USE_OPENCV=OFF` 自动回退 swscale；
+  4. 实测（同一 1080p 100 帧样本、target_fps=0）：
+     - 优化前当前仓库单进程：约 38.1fps（约 26.2ms/帧）；
+     - 加 FAST_BILINEAR/去拷贝（`PY_VIDEODEC_OPENCV=0`）：约 41.8~45.6fps；
+     - OpenCV 单线程（默认 `PY_VIDEODEC_OPENCV_THREADS=1`）：**131~153fps**（约 6.5~7.6ms/帧）；
+     - OpenCV 多线程（`PY_VIDEODEC_OPENCV_THREADS=64`）：单进程约 422.6fps（会占用更多 CPU）；
+     - 与 sws `SWS_FAST_BILINEAR` 输出对比 PSNR≈37.4dB、平均差约 2.9 级（色度插值/舍入差异）；
+       需要与旧 `.so` 对齐时置 `PY_VIDEODEC_OPENCV=0`；
+  5. 验证命令：`ASCEND_TOOLKIT_HOME=/home/supervisor/Ascend/ascend-toolkit/latest bash build.sh all`；
+     `SAMPLE_MP4=temp/test_1080p25.mp4 python3 -m pytest test/test_decoder_smoke.py -q` 2 passed（35.8s）；
+     `PYTHONPATH=build LD_LIBRARY_PATH=build:... python3 temp/cur_one.py 100 0`（临时基准，已清理）。
+- 风险与回滚：OpenCV 为可选编译依赖（找不到回退 swscale）；运行时可用 `PY_VIDEODEC_OPENCV=0` 回退；
+  OpenCV 默认将进程线程池设为 1（可用 `PY_VIDEODEC_OPENCV_THREADS` 调整）；如需严格逐像素一致，
+  使用 sws 回退路径；`convert()` / CLI JPEG 路径未改 flags，保持既有输出。
+- 涉及路径：`CMakeLists.txt`、`include/decoder.h`、`src/decoder.cpp`、`include/py_ascend_decoder_bind.hpp`、
+  `src/py_ascend_decoder_bind.cpp`、`docs/USAGE.md`、`docs/OPTIMIZATION.md`
+- 发现日期：2026-12-28
+
 ## 已完成 / 已否决
 
 | 编号 | 结果 | 证据或原因 | 日期 |
@@ -452,6 +503,7 @@
 | OPT-115 D2H 前按 target_fps 选帧 | done | 30s/750 帧样本 `display_fps=2` 返回 60 帧（1/12.5 回传）；CLI `--decode-fps` 与 Python `target_fps` 接入；默认 0 全帧不变 | 2026-12-25 |
 | OPT-116 VisionSDK 吞吐/通道基准脚本 | done | 新增 `test/bench_vision_sdk_throughput.py` + `test/bench_visionsdk.cpp`、`test/probe_vdec_channels.py/.cpp`；JSON 字段齐全；修复 dev1 SYS_NOT_READY 通道跳过 | 2026-12-25 |
 | OPT-117 跨卡 0/2 扩展验证 | done | 64 路 1080p：0/1 同卡 6587.7 fps / 20.49 GB/s；0/2 跨卡 9247.9 fps / 28.76 GB/s（约 1.40×），拓扑已记录 | 2026-12-25 |
+| OPT-118 py_videodec BGR 降拷贝 + 转换加速 | done | 单进程 1080p 38.1 → 131~153fps（OpenCV 单线程）；sws 回退 41.8~45.6fps；smoke 2 passed；OpenCV 可选/可关 | 2026-12-28 |
 
 ## 待确认问题
 
@@ -484,6 +536,7 @@
 | 2026-12-26 | 收口待确认问题：核对 CANN 头文件确认 JPEGE/CSC 无 range 参数（保留 host 路径为逐像素一致方案）；复测 dev1 通道 250/256 与残留 7/13/14/33/37/51；OPT-114b 保留为待下游接口项 | 头文件核对：`hi_venc_jpeg_param`/`hi_csc_conf`；`probe_vdec_channels.py --devices 0,1 --channels 256 --json` 复测 |
 | 2026-12-26 | 完成 OPT-114b 接口层：新增 `DeviceFrameView`/`DeviceFrameCallback` 与 `VideoDecoder::set_device_frame_callback`（硬解回调设备 NV12、跳过整帧 D2H、`read_frame` 返回元数据帧）；日志 summary 新增 `device_callback` 字段；新增 `test/test_device_callback.cpp/.py`；同步 USAGE/ARCHITECTURE/DIAGNOSTICS/skill | `bash build.sh all` 通过；`test_device_callback.py` 1 passed（47 帧回调、meta==frames、日志 `d2h_bytes=0`/`device_callback=true`/`d2h_bytes_per_s=0`）；`test_decoder_smoke.py` 2 passed；skill pytest、py_compile、`git diff --check` 通过 |
 | 2026-12-26 | 修复硬解 EOF 尾帧丢失（单独提交 `fa081eb`）：`VisionSdkVdec::worker_loop` 在 flushing+BUF_EMPTY 时等待连续 200ms 无新帧再结束排空；同步 TROUBLESHOOTING 3.1 | 250 帧 `--hw` 全解 5/5 为 250/250；3s/75 帧 smoke 连续 3 次 2 passed；`bash build.sh cli/py` |
+| 2026-12-28 | 完成 OPT-118（P0）：`convert_into()` 直写 BGR + latest/pending swap 消除倒拷贝；`decode_frame()` 整帧拷贝移出 GIL；BGR 预览切 `SWS_FAST_BILINEAR`；`py_videodec` 增加可选 OpenCV `cvtColor` 快路径与 `PY_VIDEODEC_OPENCV*` 开关 | `bash build.sh all` 通过；smoke 2 passed；同 1080p 样本单进程 38.1 → 131~153fps（OpenCV 单线程），sws 回退 ~42fps |
 
 ## 附：开发与提交约定
 

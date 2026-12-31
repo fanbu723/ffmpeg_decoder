@@ -99,6 +99,20 @@ if(BUILD_PY_MODULE)
     find_package(pybind11 CONFIG REQUIRED)
     pybind11_add_module(py_videodec src/py_ascend_decoder_bind.cpp)
     target_link_libraries(py_videodec PRIVATE ascend_core)
+    # 可选 OpenCV 快路径：NV12→BGR24（py 预览）用 cv::cvtColor 可比 swscale
+    # 单线程快约 3×；未安装 OpenCV 或 -DASCEND_USE_OPENCV=OFF 时自动回退 swscale。
+    option(ASCEND_USE_OPENCV "Use OpenCV fast NV12->BGR path in py_videodec if available" ON)
+    if(ASCEND_USE_OPENCV)
+        find_package(OpenCV QUIET COMPONENTS core imgproc)
+    endif()
+    if(OpenCV_FOUND)
+        target_include_directories(py_videodec PRIVATE ${OpenCV_INCLUDE_DIRS})
+        target_link_libraries(py_videodec PRIVATE ${OpenCV_LIBS})
+        target_compile_definitions(py_videodec PRIVATE PY_VIDEODEC_HAVE_OPENCV=1)
+        message(STATUS "py_videodec OpenCV fast path: ${OpenCV_VERSION}")
+    else()
+        message(STATUS "OpenCV not found; py_videodec uses swscale fallback")
+    endif()
     # 去掉 pybind11 默认的 Python ABI 后缀（.cpython-38-aarch64-linux-gnu.so），
     # 固定输出为 py_videodec.so（与旧模块同名，便于按固定文件名部署/替换）。
     set_target_properties(py_videodec PROPERTIES

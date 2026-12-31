@@ -27,6 +27,7 @@ extern "C" {
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 // 解码器选择策略
 enum class DecoderChoice {
@@ -128,6 +129,13 @@ public:
     bool convert(const AVFrame* src, AVPixelFormat fmt, int req_w, int req_h,
                  const uint8_t** data, int* linesize, int* out_w, int* out_h);
 
+    // 与 convert() 相同，但直接写入调用方提供的连续缓冲区（按需 resize/复用），
+    // 避免 swscale 结果先落内部临时缓冲、再整帧拷贝到调用方槽位的开销。
+    // 成功返回 true，输出每行字节数与实际输出宽高；dst_buf 不足时自动扩容。
+    bool convert_into(const AVFrame* src, AVPixelFormat fmt, int req_w, int req_h,
+                      std::vector<uint8_t>& dst_buf, int* linesize,
+                      int* out_w, int* out_h);
+
     // ---- 诊断日志（ASCEND_DEC_LOG=off|summary|frames，默认 off）----
     // 控制项：
     //   ASCEND_DEC_LOG           off|summary|frames（默认 off）
@@ -158,6 +166,8 @@ private:
     bool should_display_packet(const AVPacket* pkt);   // D2H 前按 display_fps 选帧
     void close_stream();           // 释放解码资源（保留网络引用）
     void free_sws();
+    bool ensure_sws(const AVFrame* src, AVPixelFormat fmt, int dst_w, int dst_h,
+                   int flags);
     void trace_sync_context();
 
     // 配置
@@ -217,6 +227,7 @@ private:
     AVPixelFormat sws_src_fmt_ = AV_PIX_FMT_NONE;
     int sws_dst_w_ = 0, sws_dst_h_ = 0;
     AVPixelFormat sws_dst_fmt_ = AV_PIX_FMT_NONE;
+    int sws_flags_ = 0;
     uint8_t* sws_buf_ = nullptr;   // av_malloc，SIMD 对齐
     size_t sws_buf_size_ = 0;
 

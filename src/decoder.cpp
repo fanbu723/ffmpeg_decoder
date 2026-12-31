@@ -221,6 +221,7 @@ void VideoDecoder::free_sws() {
     sws_src_fmt_ = AV_PIX_FMT_NONE;
     sws_dst_w_ = sws_dst_h_ = 0;
     sws_dst_fmt_ = AV_PIX_FMT_NONE;
+    sws_flags_ = 0;
     if (sws_buf_) { av_free(sws_buf_); sws_buf_ = nullptr; }
     sws_buf_size_ = 0;
 }
@@ -695,6 +696,28 @@ bool VideoDecoder::reconnect() {
     return false;
 }
 
+bool VideoDecoder::ensure_sws(const AVFrame* src, AVPixelFormat fmt,
+                              int dst_w, int dst_h, int flags) {
+    if (!src || dst_w <= 0 || dst_h <= 0) return false;
+    const int src_w = src->width, src_h = src->height;
+    // 懒创建 sws，src/dst/flags 任一变化时重建（重连后分辨率可能变化）
+    if (!sws_ || sws_src_w_ != src_w || sws_src_h_ != src_h ||
+        sws_src_fmt_ != src->format || sws_dst_w_ != dst_w ||
+        sws_dst_h_ != dst_h || sws_dst_fmt_ != fmt || sws_flags_ != flags) {
+        free_sws();
+        sws_ = sws_getContext(src_w, src_h, (AVPixelFormat)src->format,
+                              dst_w, dst_h, fmt, flags,
+                              nullptr, nullptr, nullptr);
+        if (!sws_) return false;
+        sws_src_w_ = src_w; sws_src_h_ = src_h;
+        sws_src_fmt_ = (AVPixelFormat)src->format;
+        sws_dst_w_ = dst_w; sws_dst_h_ = dst_h;
+        sws_dst_fmt_ = fmt;
+        sws_flags_ = flags;
+    }
+    return true;
+}
+
 bool VideoDecoder::convert(const AVFrame* src, AVPixelFormat fmt,
                            int req_w, int req_h,
                            const uint8_t** data, int* linesize,
@@ -712,20 +735,7 @@ bool VideoDecoder::convert(const AVFrame* src, AVPixelFormat fmt,
     const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(fmt);
     if (!desc) return false;
 
-    // 懒创建 sws，src/dst 任一变化时重建（重连后分辨率可能变化）
-    if (!sws_ || sws_src_w_ != src_w || sws_src_h_ != src_h ||
-        sws_src_fmt_ != src->format || sws_dst_w_ != dst_w ||
-        sws_dst_h_ != dst_h || sws_dst_fmt_ != fmt) {
-        free_sws();
-        sws_ = sws_getContext(src_w, src_h, (AVPixelFormat)src->format,
-                              dst_w, dst_h, fmt, SWS_BILINEAR,
-                              nullptr, nullptr, nullptr);
-        if (!sws_) return false;
-        sws_src_w_ = src_w; sws_src_h_ = src_h;
-        sws_src_fmt_ = (AVPixelFormat)src->format;
-        sws_dst_w_ = dst_w; sws_dst_h_ = dst_h;
-        sws_dst_fmt_ = fmt;
-    }
+    if (!ensure_sws(src, fmt, dst_w, dst_h, SWS_BILINEAR)) return false;
     // 注意：planar 输出（YUV420P/YUVJ420P 等）有多个平面，必须按格式计算
     // 总缓冲并按平面排布，否则 sws_scale 写 U/V 平面时会越界。
     const size_t size = (size_t)av_image_get_buffer_size(fmt, dst_w, dst_h, 32);
@@ -741,6 +751,39 @@ bool VideoDecoder::convert(const AVFrame* src, AVPixelFormat fmt,
         return false;
     sws_scale(sws_, src->data, src->linesize, 0, src_h, dst, dst_ls);
     if (data) *data = sws_buf_;
+    if (linesize) *linesize = dst_ls[0];
+    if (out_w) *out_w = dst_w;
+    if (out_h) *out_h = dst_h;
+    return true;
+}
+
+bool VideoDecoder::convert_into(const AVFrame* src, AVPixelFormat fmt,
+                                int req_w, int req_h,
+                                std::vector<uint8_t>& dst_buf, int* linesize,
+                                int* out_w, int* out_h) {
+    if (!src) return false;
+    if (!av_pix_fmt_desc_get((AVPixelFormat)src->format)) return false;
+    const int src_w = src->width, src_h = src->height;
+    int dst_w = req_w > 0 ? req_w : (src_w & ~1);
+    int dst_h = req_h > 0 ? req_h : (src_h & ~1);
+    if (dst_w <= 0) dst_w = src_w & ~1;
+    if (dst_h <= 0) dst_h = src_h & ~1;
+    if (dst_w <= 0) dst_w = 2;
+    if (dst_h <= 0) dst_h = 2;
+    if (!av_pix_fmt_desc_get(fmt)) return false;
+
+    // py_videodec BGR 预览与旧 py_videodec.so 保持一致，使用 SWS_FAST_BILINEAR
+    //（实测比 SWS_BILINEAR 快约 1.4~1.5×；不缩放时仅影响 NV12→BGR 色度插值）。
+    if (!ensure_sws(src, fmt, dst_w, dst_h, SWS_FAST_BILINEAR)) return false;
+    // align=1：按紧密内存布局输出（BGR24 即 w*h*3），便于直接暴露给 numpy。
+    const int size = av_image_get_buffer_size(fmt, dst_w, dst_h, 1);
+    if (size <= 0) return false;
+    if (dst_buf.size() < (size_t)size) dst_buf.resize((size_t)size);
+    uint8_t* dst[4] = {nullptr, nullptr, nullptr, nullptr};
+    int dst_ls[4] = {0, 0, 0, 0};
+    if (av_image_fill_arrays(dst, dst_ls, dst_buf.data(), fmt, dst_w, dst_h, 1) < 0)
+        return false;
+    sws_scale(sws_, src->data, src->linesize, 0, src_h, dst, dst_ls);
     if (linesize) *linesize = dst_ls[0];
     if (out_w) *out_w = dst_w;
     if (out_h) *out_h = dst_h;

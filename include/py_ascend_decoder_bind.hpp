@@ -87,5 +87,8 @@ private:
     uint64_t last_returned_seq_ = 0;// 上次 decode_frame 返回序号
     int64_t latest_publish_us_ = 0; // 槽最近一次发布时间（steady_clock 微秒）
     std::vector<uint8_t> latest_bgr_;
+    // worker 独占的写入缓冲：convert_into() 直写后与 latest_bgr_ 交换，
+    // 避免 sws_buf_ → latest_bgr_ 的整帧拷贝；解码线程退出时随对象析构。
+    std::vector<uint8_t> pending_bgr_;
     int latest_w_ = 0, latest_h_ = 0;
 };

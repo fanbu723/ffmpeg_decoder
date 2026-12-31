@@ -272,6 +272,8 @@ decoder.release()
 | `PY_VIDEODEC_D2H_PINNED` | `0`/`false`/`off` 时关闭 pinned host buffer，回退 pageable D2H（对比/排障） | 开启 |
 | `PY_VIDEODEC_PINNED_POOL_MB` | pinned host buffer 池上限（MB，`0`=不复用）；默认 64MB 限制多路常驻内存 | `64` |
 | `PY_VIDEODEC_VDEC_RESIZE` | `0` 时禁用 VDEC 硬件 resize，仅用 swscale | 开启 |
+| `PY_VIDEODEC_OPENCV` | `0`/`false`/`off` 关闭 `py_videodec` 的 OpenCV NV12→BGR 快路径，回退 swscale（仅编译时找到 OpenCV 时有效） | 开启 |
+| `PY_VIDEODEC_OPENCV_THREADS` | OpenCV 转换线程数（`>0`；默认 `1`，避免多路/多进程过订阅） | `1` |
 
 > 说明：环境变量名沿用旧 `PY_VIDEODEC_*`，保持不变。
 > 诊断日志环境变量 `ASCEND_DEC_LOG*` 见 [DIAGNOSTICS.md](DIAGNOSTICS.md)。现场启动可直接使用 [`scripts/start_nofar_with_decoder_log.sh`](../scripts/start_nofar_with_decoder_log.sh)。
