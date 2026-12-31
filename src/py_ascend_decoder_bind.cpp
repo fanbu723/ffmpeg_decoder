@@ -436,7 +436,7 @@ std::string RtspDecoder::decoder_name() {
 PYBIND11_MODULE(py_videodec, m) {
     m.doc() = "昇腾硬解码 py_videodec 实现（pybind11），沿用旧 py_videodec 模块名/API，"
               "修复海康 openUrl 单轨 PLAY 500（不限制 allowed_media_types）";
-    m.attr("__version__") = "2.1.0";
+    m.attr("__version__") = "2.1.1";
 
     // 60 路并发时 FFmpeg 的 swscaler 等 WARNING 会刷屏；只保留 ERROR。
     av_log_set_level(AV_LOG_ERROR);
